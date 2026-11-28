@@ -152,6 +152,30 @@ cd ../zhurongshuo
 
 性能数字用 `scripts/bench-build.py`（默认给支持的二进制加 `--full`，保持与基线同口径；加 `--incremental` 专测增量）和 `scripts/bench-dev.py` 测，同时记录 load1。
 
+## 合并前剩余两项（2026-11-28 17:30+08:00）
+
+### 1. 回放 zhurongshuo 近期提交
+
+`scripts/replay-verify.py` 把站点近期的源码提交逐个检出到临时克隆里，每步用 `build --verify` 与干净全量构建对拍，最后再对最后一个提交做一次不改任何内容的重建，并列出每步增量构建实际重写了哪些文件。站点仓库本身不会被改动（临时克隆 + 发布目录重定向到克隆之外）。脚本自测 `python3 -I scripts/replay_verify_test.py` 已在虚拟机通过（8 项，用假的二进制）；真实回放需要在 Mac 上跑：
+
+```bash
+go build -o /tmp/huan-new ./cmd/huan && bash scripts/build-plugins.sh
+python3 scripts/replay-verify.py --site ../zhurongshuo --bin /tmp/huan-new \
+  --plugins release/plugins --commits 20 --summary /tmp/huan-replay-summary.json
+```
+
+判定：退出码为 0 且每一步都是 `PASS`。第一步是全量（`no_snapshot`），之后应为增量。最后的「no-change rebuild」一步列出的文件，就是无改动时每次仍被重写的那几个文件。
+
+### 2. dev 浏览器验收
+
+```bash
+cd ../zhurongshuo && /tmp/huan-new dev --plugins ../baseline/huan/release/plugins
+```
+
+- 保存一篇文章：浏览器只刷新一次，内容为最新。
+- 连续快速保存同一篇文章三四次：最终显示最后一次保存的内容。
+- 把一个模板改坏：页面显示带错误信息的 503；改回后自动恢复。
+
 ## 风险与回滚
 
 - 风险：代码未经编译，Mac 上可能出现编译错误或测试失败。缓解：按上面的顺序逐步跑，问题会在最早的一步暴露。
