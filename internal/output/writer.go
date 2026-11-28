@@ -89,7 +89,7 @@ func (w *Writer) Write(relPath, content string) error {
 
 	fullPath := PathToFilePath(relPath, w.publishDir)
 	if w.recorder != nil {
-		return w.recordFailure(w.writeRecorded(relPath, fullPath, recordedPayload{str: content, isStr: true}))
+		return w.recordPathFailure(relPath, w.writeRecorded(relPath, fullPath, recordedPayload{str: content, isStr: true}))
 	}
 	dir := filepath.Dir(fullPath)
 	if err := w.ensureDir(dir); err != nil {
@@ -159,7 +159,7 @@ func (w *Writer) WriteBytesPath(relPath string, data []byte) error {
 	defer lock.Unlock()
 	fullPath := PathToFilePath(relPath, w.publishDir)
 	if w.recorder != nil {
-		return w.recordFailure(w.writeRecorded(relPath, fullPath, recordedPayload{bytes: data}))
+		return w.recordPathFailure(relPath, w.writeRecorded(relPath, fullPath, recordedPayload{bytes: data}))
 	}
 	dir := filepath.Dir(fullPath)
 	if err := w.ensureDir(dir); err != nil {
@@ -184,7 +184,7 @@ func (w *Writer) WriteBytes(relPath string, data []byte) error {
 
 	fullPath := PathToFilePath(relPath, w.publishDir)
 	if w.recorder != nil {
-		return w.recordFailure(w.writeRecorded(relPath, fullPath, recordedPayload{bytes: data}))
+		return w.recordPathFailure(relPath, w.writeRecorded(relPath, fullPath, recordedPayload{bytes: data}))
 	}
 	dir := filepath.Dir(fullPath)
 	if err := w.ensureDir(dir); err != nil {
@@ -286,7 +286,7 @@ func (w *Writer) copyFile(src, relPath string) error {
 
 	dst := PathToFilePath(relPath, w.publishDir)
 	if w.recorder != nil {
-		return w.recordFailure(w.copyFileRecorded(src, relPath, dst))
+		return w.recordPathFailure(relPath, w.copyFileRecorded(src, relPath, dst))
 	}
 	if err := w.ensureDir(filepath.Dir(dst)); err != nil {
 		return err

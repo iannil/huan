@@ -27,6 +27,7 @@ type fakeRecorder struct {
 	coreCalls   []coreCall
 	staticCalls []staticCall
 	staleCalls  []string
+	failedCalls []string
 }
 
 type coreCall struct {
@@ -75,6 +76,12 @@ func (f *fakeRecorder) StalePath(relPath string) bool {
 	defer f.mu.Unlock()
 	f.staleCalls = append(f.staleCalls, relPath)
 	return f.stale[relPath]
+}
+
+func (f *fakeRecorder) WriteFailed(relPath string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failedCalls = append(f.failedCalls, relPath)
 }
 
 func (f *fakeRecorder) corePaths() []string {

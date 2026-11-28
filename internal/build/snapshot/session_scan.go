@@ -384,7 +384,7 @@ func (l *LangSession) ScanAfterHooks() error {
 	if err != nil {
 		return err
 	}
-	derived, err := l.hashDerived(l.derivedJobs(found))
+	derived, err := l.hashDerived(l.dropProducedAliases(l.derivedJobs(found)))
 	if err != nil {
 		return err
 	}
@@ -420,12 +420,18 @@ func (l *LangSession) producedJobs() []scanJob {
 }
 
 // applyScan stores a produced path's final state. It returns false when the
-// file no longer exists and the path was dropped.
+// file no longer exists and the path was dropped. A path whose write failed
+// is dropped without reporting it as vanished.
 func (s *Session) applyScan(code, key string, st fileState, exists bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec := s.produced[key]
 	if rec == nil || rec.lang != code {
+		return true
+	}
+	if rec.failed {
+		rec.dropped = true
+		rec.scanned = false
 		return true
 	}
 	if !exists {
@@ -519,6 +525,36 @@ func (l *LangSession) derivedJobs(found []string) []scanJob {
 		jobs = append(jobs, job)
 	}
 	return jobs
+}
+
+// dropProducedAliases removes derived candidates that are the same file as a
+// path produced this run under another spelling: the file system folded the
+// case or Unicode normalization of a directory name, so new output landed in
+// the old directory. A clean build would spell the path as produced, so such
+// a run saves no snapshot (the next build is full and its clean normalizes
+// the directory name).
+func (l *LangSession) dropProducedAliases(jobs []scanJob) []scanJob {
+	if len(jobs) == 0 {
+		return jobs
+	}
+	s := l.s
+	aliases := &aliasIndex{s: s}
+	logged := false
+	kept := jobs[:0]
+	for _, job := range jobs {
+		if info, err := os.Lstat(s.fullPath(job.key)); err == nil {
+			if produced, ok := aliases.find(job.key, info); ok {
+				if !logged {
+					logged = true
+					s.logf("snapshot: %s is the same file as %s produced this run (case or Unicode alias of a directory); no snapshot will be saved and the next build will be full", job.key, produced)
+				}
+				s.Invalidate()
+				continue
+			}
+		}
+		kept = append(kept, job)
+	}
+	return kept
 }
 
 func (l *LangSession) hashDerived(jobs []scanJob) ([]*Entry, error) {

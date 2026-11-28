@@ -59,6 +59,7 @@ type outputRecord struct {
 	srcModNS     int64
 	staticWrites int
 	written      bool // some Check call for the path returned write=true this run
+	failed       bool // the Writer reported that writing the path failed
 	scanned      bool // final holds the on-disk state after hooks
 	dropped      bool // the file no longer existed when hooks had run
 	final        fileState
@@ -411,6 +412,7 @@ func (s *Session) recordLocked(l *LangSession, key string, src Source, h Hash, s
 	rec.srcSize = srcSize
 	rec.srcModNS = srcModNS
 	rec.written = rec.written || write
+	rec.failed = false
 	rec.scanned = false
 	rec.dropped = false
 }
@@ -538,6 +540,26 @@ func (l *LangSession) skipStaticByStat(key string, srcSize, srcModNS int64) bool
 	}
 	s.recordLocked(l, key, SourceStatic, pe.CoreHash, srcSize, srcModNS, false)
 	return true
+}
+
+// WriteFailed records that the Writer failed to write relPath. The run saves
+// no snapshot, and the path is neither an error for ScanAfterHooks (its
+// output did not vanish, it was never written) nor part of any snapshot.
+func (l *LangSession) WriteFailed(relPath string) {
+	s := l.s
+	if s.disabled {
+		return
+	}
+	key, ok := l.keyOf(relPath)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hookFailed = true
+	if rec := s.produced[key]; rec != nil && rec.lang == l.code {
+		rec.failed = true
+	}
 }
 
 // Tracked reports whether the language's output dir maps inside the publish

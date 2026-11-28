@@ -33,6 +33,9 @@ type Recorder interface {
 	// StalePath reports whether a path that blocks a write (a file where a
 	// directory is needed, or the reverse) is a leftover the Writer may remove.
 	StalePath(relPath string) bool
+	// WriteFailed reports that the recorded write or copy of relPath returned
+	// an error: the path may be missing or hold older bytes on disk.
+	WriteFailed(relPath string)
 }
 
 // tempFilePrefix names the in-directory temp files used by atomic writes.
@@ -73,6 +76,15 @@ func (w *Writer) recordFailure(err error) error {
 		w.mu.Unlock()
 	}
 	return err
+}
+
+// recordPathFailure is recordFailure for the write or copy of relPath; it
+// also tells the recorder which path failed.
+func (w *Writer) recordPathFailure(relPath string, err error) error {
+	if err != nil && w.recorder != nil {
+		w.recorder.WriteFailed(recorderPath(relPath))
+	}
+	return w.recordFailure(err)
 }
 
 // recordedPayload is the exact byte sequence a recorded write emits: either a
