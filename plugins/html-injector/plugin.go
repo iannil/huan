@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/iannil/huan/pkg/plugin"
@@ -21,12 +24,48 @@ func collectHTMLFiles(outputDir string) ([]string, error) {
 		if err != nil {
 			return err
 		}
-		if !d.IsDir() && strings.HasSuffix(strings.ToLower(d.Name()), ".html") {
+		if !d.IsDir() && isHTMLName(d.Name()) {
 			files = append(files, path)
 		}
 		return nil
 	})
 	return files, err
+}
+
+// isHTMLName is the eligibility filter shared by the full walk
+// (collectHTMLFiles) and the incremental selection (changedHTMLFiles).
+func isHTMLName(name string) bool {
+	return strings.HasSuffix(strings.ToLower(name), ".html")
+}
+
+// changedHTMLFiles maps delta.Changed (slash paths relative to outputDir) to
+// the absolute paths a full walk would also have returned. Paths that no
+// longer exist or are directories are skipped; any other stat error keeps
+// the path so processFile reports it.
+func changedHTMLFiles(outputDir string, changed []string) []string {
+	var files []string
+	for _, rel := range changed {
+		if !isHTMLName(path.Base(rel)) {
+			continue
+		}
+		filePath := filepath.Join(outputDir, filepath.FromSlash(rel))
+		info, err := os.Stat(filePath)
+		if errors.Is(err, fs.ErrNotExist) || (err == nil && info.IsDir()) {
+			continue
+		}
+		files = append(files, filePath)
+	}
+	return files
+}
+
+// relSlash returns filePath relative to outputDir as a slash path, the form
+// OutputReport.Unsettled expects.
+func relSlash(outputDir, filePath string) string {
+	rel, err := filepath.Rel(outputDir, filePath)
+	if err != nil {
+		return filepath.ToSlash(filePath)
+	}
+	return filepath.ToSlash(rel)
 }
 
 // Config is the HTML injector configuration from huan.yaml plugins.html_injector.*
@@ -148,34 +187,85 @@ func (p *HTMLInjector) ConfigSchema() plugin.Schema {
 // OnOutputWritten scans the output directory for HTML files and injects
 // custom head/body HTML snippets.
 func (p *HTMLInjector) OnOutputWritten(ctx context.Context, outputDir string) error {
+	_, _ = p.processAll(ctx, outputDir)
+	return nil // collection-not-interruption: failures are logged only
+}
+
+// ProcessOutput implements plugin.IncrementalPostBuildHook. A full delta runs
+// the same code as OnOutputWritten. An incremental delta processes only the
+// changed HTML files: the result for one file depends only on its bytes, its
+// path relative to outputDir and the config, so unchanged files still hold
+// the previous build's result. The plugin derives no files of its own, so
+// delta.Removed needs no action. Files that could not be processed are
+// reported as unsettled.
+func (p *HTMLInjector) ProcessOutput(ctx context.Context, outputDir string, delta plugin.OutputDelta) (plugin.OutputReport, error) {
+	if delta.Full {
+		unsettled, err := p.processAll(ctx, outputDir)
+		return plugin.OutputReport{Unsettled: unsettled}, err
+	}
+	if !p.hasSnippets() {
+		return plugin.OutputReport{}, nil
+	}
+	unsettled, err := p.processFiles(ctx, outputDir, changedHTMLFiles(outputDir, delta.Changed))
+	if err != nil {
+		p.logf("html-injector: cancelled\n")
+	}
+	return plugin.OutputReport{Unsettled: unsettled}, err
+}
+
+// hasSnippets reports whether any fragment is configured; without one the
+// plugin changes nothing.
+func (p *HTMLInjector) hasSnippets() bool {
+	return len(p.cfg.Head) > 0 || len(p.cfg.BodyEnd) > 0
+}
+
+// processAll is the full run shared by OnOutputWritten and a full
+// ProcessOutput: walk outputDir and process every HTML file. It returns the
+// files that could not be processed and a non-nil error when the scan failed
+// or ctx was cancelled.
+func (p *HTMLInjector) processAll(ctx context.Context, outputDir string) ([]string, error) {
 	p.logf("html-injector: starting injection in %s\n", outputDir)
 	p.logf("html-injector: head=%v bodyEnd=%v include=%v exclude=%v\n",
 		p.cfg.Head, p.cfg.BodyEnd, p.cfg.IncludeKinds, p.cfg.ExcludeKinds)
 
-	if len(p.cfg.Head) == 0 && len(p.cfg.BodyEnd) == 0 {
+	if !p.hasSnippets() {
 		p.logf("html-injector: no snippets configured, skipping\n")
-		return nil
+		return nil, nil
 	}
 
 	entries, err := collectHTMLFiles(outputDir)
 	if err != nil {
 		p.logf("html-injector: scan %s: %v\n", outputDir, err)
-		return nil
+		return nil, fmt.Errorf("scan %s: %w", outputDir, err)
 	}
 
-	for _, filePath := range entries {
+	unsettled, err := p.processFiles(ctx, outputDir, entries)
+	if err != nil {
+		p.logf("html-injector: cancelled\n")
+	}
+	return unsettled, err
+}
+
+// processFiles runs processFile over files in order. It returns the files
+// whose processing failed, as sorted slash paths relative to outputDir, and
+// ctx.Err() when ctx was cancelled before all files were processed.
+func (p *HTMLInjector) processFiles(ctx context.Context, outputDir string, files []string) ([]string, error) {
+	var failed []string
+	for _, filePath := range files {
 		select {
 		case <-ctx.Done():
-			p.logf("html-injector: cancelled\n")
-			return nil
+			sort.Strings(failed)
+			return failed, ctx.Err()
 		default:
 		}
 
 		if err := p.processFile(filePath, outputDir); err != nil {
 			p.logf("html-injector: %s: %v\n", filePath, err)
+			failed = append(failed, relSlash(outputDir, filePath))
 		}
 	}
-	return nil
+	sort.Strings(failed)
+	return failed, nil
 }
 
 // processFile reads, injects, and writes a single HTML file.
@@ -269,3 +359,4 @@ func contains(slice []string, target string) bool {
 // Ensure compile-time interface satisfaction.
 var _ plugin.Plugin = (*HTMLInjector)(nil)
 var _ plugin.SchemaProvider = (*HTMLInjector)(nil)
+var _ plugin.IncrementalPostBuildHook = (*HTMLInjector)(nil)

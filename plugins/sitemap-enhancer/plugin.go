@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/iannil/huan/pkg/plugin"
@@ -141,14 +144,43 @@ func (p *SitemapEnhancer) ConfigSchema() plugin.Schema {
 	return p.cfg.ConfigSchema()
 }
 
+// sitemapFile is the only output file the plugin reads or rewrites, as a
+// slash path relative to the output directory.
+const sitemapFile = "sitemap.xml"
+
 // OnOutputWritten enhances the sitemap.xml in the output directory.
 func (p *SitemapEnhancer) OnOutputWritten(ctx context.Context, outputDir string) error {
-	sitemapPath := filepath.Join(outputDir, "sitemap.xml")
+	p.enhanceFile(outputDir)
+	return nil // collection-not-interruption
+}
+
+// ProcessOutput implements plugin.IncrementalPostBuildHook. A full delta runs
+// the same code as OnOutputWritten. The result depends only on the bytes of
+// sitemap.xml and the config, so an incremental delta acts only when
+// sitemap.xml is in delta.Changed; otherwise the enhanced file on disk from
+// the previous build is still right. The plugin derives no files, so
+// delta.Removed needs no action. A sitemap that exists but could not be read
+// or written is reported as unsettled.
+func (p *SitemapEnhancer) ProcessOutput(ctx context.Context, outputDir string, delta plugin.OutputDelta) (plugin.OutputReport, error) {
+	if !delta.Full && !slices.Contains(delta.Changed, sitemapFile) {
+		return plugin.OutputReport{}, nil
+	}
+	if failed := p.enhanceFile(outputDir); failed {
+		return plugin.OutputReport{Unsettled: []string{sitemapFile}}, nil
+	}
+	return plugin.OutputReport{}, nil
+}
+
+// enhanceFile rewrites outputDir/sitemap.xml with missing priority and
+// changefreq values. It reports whether the sitemap exists but could not be
+// read or written; a missing sitemap is not a failure.
+func (p *SitemapEnhancer) enhanceFile(outputDir string) (failed bool) {
+	sitemapPath := filepath.Join(outputDir, filepath.FromSlash(sitemapFile))
 
 	data, err := os.ReadFile(sitemapPath)
 	if err != nil {
 		p.logf("sitemap-enhancer: read %s: %v\n", sitemapPath, err)
-		return nil // collection-not-interruption
+		return !errors.Is(err, fs.ErrNotExist)
 	}
 
 	opts := &EnhanceOptions{
@@ -158,15 +190,15 @@ func (p *SitemapEnhancer) OnOutputWritten(ctx context.Context, outputDir string)
 
 	result := EnhanceSitemap(string(data), opts)
 	if result == string(data) {
-		return nil // no changes
+		return false // no changes
 	}
 
 	if err := os.WriteFile(sitemapPath, []byte(result), 0644); err != nil {
 		p.logf("sitemap-enhancer: write %s: %v\n", sitemapPath, err)
-		return nil
+		return true
 	}
 
-	return nil
+	return false
 }
 
 // ─────────────────────────────────────────────
@@ -295,3 +327,6 @@ func GuessKindFromURL(loc string) string {
 	// Multiple segments → page (e.g. /posts/my-post/, /2024/01/post/)
 	return "page"
 }
+
+// Ensure compile-time interface satisfaction.
+var _ plugin.IncrementalPostBuildHook = (*SitemapEnhancer)(nil)
