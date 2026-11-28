@@ -23,7 +23,10 @@ type ServerOptions struct {
 	Port         string         // ":0" or "0" makes the OS pick a free port
 	Hub          *LiveReloadHub // optional; if nil, /livereload route returns 404
 	AdminHandler http.Handler   // optional; if non-nil, mounted at /admin/
-	Logf         func(format string, args ...any)
+	// Gate, when non-nil, holds back site content requests while a rebuild
+	// is pending or running; the routes isGateBypass names never wait.
+	Gate *Gate
+	Logf func(format string, args ...any)
 }
 
 // Server serves the built site over HTTP.
@@ -81,13 +84,17 @@ func (s *Server) Run(ctx context.Context) error {
 	// exists in OutputDir, serve that with status 404. Mirrors Hugo's
 	// behavior.
 	fileServer := http.FileServer(http.Dir(s.opts.OutputDir))
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	var content http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if pathResolvesToFile(s.opts.OutputDir, r.URL.Path) {
 			fileServer.ServeHTTP(w, r)
 			return
 		}
 		serveNotFoundHTML(w, r, s.opts.OutputDir)
 	})
+	if s.opts.Gate != nil {
+		content = s.opts.Gate.Middleware(content, isGateBypass)
+	}
+	mux.Handle("/", content)
 
 	httpSrv := &http.Server{Handler: mux}
 
@@ -134,6 +141,23 @@ func (s *Server) Run(ctx context.Context) error {
 	err = httpSrv.Shutdown(shutdownCtx)
 	signal.Stop(sigCh)
 	return err
+}
+
+// isGateBypass reports whether r targets a dev route that must never wait
+// for a rebuild: the LiveReload script and endpoint registered in Run, and
+// the admin UI, its API and the admin dev proxy, all mounted under /admin/.
+// The mux sends those routes to their own handlers, so only the site content
+// handler is gated; the predicate also covers them when they reach it, e.g.
+// /livereload without a hub or /admin without the trailing slash.
+func isGateBypass(r *http.Request) bool {
+	p := r.URL.Path
+	switch {
+	case p == "/livereload.js", p == "/livereload":
+		return true
+	case p == "/admin", strings.HasPrefix(p, "/admin/"):
+		return true
+	}
+	return false
 }
 
 // pathResolvesToFile reports whether a request for urlPath under outputDir

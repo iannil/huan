@@ -22,25 +22,34 @@ import (
 // Bound retained Markdown data independently of the site size.
 const devMarkdownCacheBytes = 128 << 20
 
-var devCmd = &cobra.Command{
-	Use:   "dev",
-	Short: "Start the development server",
-	Long:  "Start the development server with LiveReload, file watching, and admin panel.",
-	RunE:  runDev,
+// devGateMaxWait bounds how long a site request waits for a rebuild.
+const devGateMaxWait = 30 * time.Second
+
+var devCmd = newDevCmd()
+
+// newDevCmd builds the dev command with its flags; tests build their own.
+func newDevCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "dev",
+		Short: "Start the development server",
+		Long:  "Start the development server with LiveReload, file watching, and admin panel.",
+		RunE:  runDev,
+	}
+	addBuildCacheFlags(cmd)
+	cmd.Flags().String("port", "1313", "port to serve on")
+	cmd.Flags().String("bind", "127.0.0.1", "interface to bind")
+	cmd.Flags().BoolP("buildDrafts", "D", false, "include draft content")
+	cmd.Flags().Bool("disableLiveReload", false, "disable browser auto-refresh")
+	cmd.Flags().Duration("debounce", 400*time.Millisecond, "file change debounce delay")
+	cmd.Flags().Bool("timings", false, "report build stage durations")
+	cmd.Flags().Bool("disableWatch", false, "do not watch files for changes")
+	cmd.Flags().String("adminDev", "", "admin UI Vite dev server URL (e.g. http://localhost:5173) for hot reload")
+	cmd.Flags().String("plugins", "", "path to plugins directory (overrides sourceDir/plugins/)")
+	return cmd
 }
 
 func init() {
 	rootCmd.AddCommand(devCmd)
-	addBuildCacheFlags(devCmd)
-	devCmd.Flags().String("port", "1313", "port to serve on")
-	devCmd.Flags().String("bind", "127.0.0.1", "interface to bind")
-	devCmd.Flags().BoolP("buildDrafts", "D", false, "include draft content")
-	devCmd.Flags().Bool("disableLiveReload", false, "disable browser auto-refresh")
-	devCmd.Flags().Duration("debounce", 400*time.Millisecond, "file change debounce delay")
-	devCmd.Flags().Bool("timings", false, "report build stage durations")
-	devCmd.Flags().Bool("disableWatch", false, "do not watch files for changes")
-	devCmd.Flags().String("adminDev", "", "admin UI Vite dev server URL (e.g. http://localhost:5173) for hot reload")
-	devCmd.Flags().String("plugins", "", "path to plugins directory (overrides sourceDir/plugins/)")
 }
 
 func runDev(cmd *cobra.Command, args []string) (devErr error) {
@@ -167,41 +176,66 @@ func runDev(cmd *cobra.Command, args []string) (devErr error) {
 		return nil
 	}
 
-	startupErr = runBuild(buildOpts)
+	var swapper build.BuildDirSwapper
+	nextDir := tmpDir + ".next"
+	defer os.RemoveAll(nextDir)
+	rebuilder := &devRebuilder{
+		cmd:           cmd,
+		sourceDir:     sourceDir,
+		liveDir:       tmpDir,
+		nextDir:       nextDir,
+		pluginsDir:    pluginsDir,
+		reg:           reg,
+		themeMgr:      themeMgr,
+		includeDrafts: includeDrafts,
+		injectLR:      injectLR,
+		lrURL:         lrURL,
+		baseURL:       devBaseURL,
+		swapper:       &swapper,
+		runBuild:      runBuild,
+	}
+
+	startupErr = rebuilder.startup(buildOpts)
 	reportTimings(cmd, startupTimings, "build total", startupStart, startupErr)
 	startupReported = true
 	if startupErr != nil {
 		return startupErr
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	parent := cmd.Context()
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
+	// The gate holds back site requests from the first change event until
+	// the rebuild of that change is served, so a browser never reads stale
+	// or half-updated output.
+	gate := dev.NewGate(devGateMaxWait)
+	gate.SetLiveReloadURL(lrURL)
+	if devStartHook != nil {
+		devStartHook(gate, tmpDir)
+	}
+
 	var watcherWG sync.WaitGroup
-	var swapper build.BuildDirSwapper
-	nextDir := tmpDir + ".next"
-	defer os.RemoveAll(nextDir)
 	queue := dev.NewRebuildQueue(func(paths []string) {
+		gen := gate.Generation()
 		if !devMarkdownOnlyChanges(sourceDir, paths) {
 			buildOpts.MarkdownCache.Clear()
 		}
 		fmt.Println("[watch] change detected, rebuilding...")
 		start := time.Now()
-		_ = os.RemoveAll(nextDir)
 		opts := buildOpts
-		opts.OutputDir = nextDir
 		opts.Timings = commandTimings(cmd)
 		before := opts.MarkdownCache.Stats()
 		rebuildErr := func() (err error) {
 			defer func() { reportTimings(cmd, opts.Timings, "rebuild total", start, err) }()
-			if err = runBuild(opts); err != nil {
-				return err
-			}
-			return opts.Timings.Measure("cli", "directory swap", func() error { return swapper.Swap(tmpDir, nextDir) })
+			return rebuilder.rebuild(opts)
 		}()
 		if rebuildErr != nil {
-			_ = os.RemoveAll(nextDir)
 			fmt.Printf("[watch] rebuild error: %v\n", rebuildErr)
+			gate.Fail(gen, rebuildErr)
 			if hub != nil {
 				hub.BroadcastAlert(fmt.Sprintf("huan rebuild error: %v", rebuildErr))
 			}
@@ -210,7 +244,7 @@ func runDev(cmd *cobra.Command, args []string) (devErr error) {
 		after := opts.MarkdownCache.Stats()
 		fmt.Printf("[watch] markdown cache: %d hits, %d misses, %.1f MiB\n", after.Hits-before.Hits, after.Misses-before.Misses, float64(after.Bytes)/(1<<20))
 		fmt.Printf("[watch] rebuild complete in %v\n", time.Since(start))
-		if hub != nil {
+		if gate.Open(gen) && hub != nil {
 			hub.BroadcastReload()
 		}
 	})
@@ -221,13 +255,17 @@ func runDev(cmd *cobra.Command, args []string) (devErr error) {
 		queue.Wait()
 		swapper.Wait()
 	}()
-	doRebuild := func() { queue.Submit(nil) }
+	doRebuild := func() {
+		gate.Dirty()
+		queue.Submit(nil)
+	}
 
 	if !disableWatch {
 		watcherOpts := dev.WatcherOptions{
 			SourceDir: sourceDir,
 			Debounce:  debounce,
 			OnChanges: queue.Submit,
+			OnDirty:   func() { gate.Dirty() },
 			Logf:      func(format string, a ...any) { fmt.Printf(format, a...) },
 		}
 		// The publish dir is build output, not input: a concurrent
@@ -238,6 +276,9 @@ func runDev(cmd *cobra.Command, args []string) (devErr error) {
 		if dir := commandCacheDir(cmd); dir != "" {
 			watcherOpts.IgnoreDirs = append(watcherOpts.IgnoreDirs, dir)
 		}
+		// A concurrent `huan build` writes its snapshot under
+		// <source>/.huan (relative IgnoreDirs are taken from SourceDir).
+		watcherOpts.IgnoreDirs = append(watcherOpts.IgnoreDirs, ".huan")
 		watcher, err := dev.NewWatcher(watcherOpts)
 		if err != nil {
 			fmt.Printf("WARNING: file watcher unavailable: %v\n", err)
@@ -286,6 +327,7 @@ func runDev(cmd *cobra.Command, args []string) (devErr error) {
 		Port:         port,
 		Hub:          hub,
 		AdminHandler: adminHandler,
+		Gate:         gate,
 		Logf:         func(format string, a ...any) { fmt.Printf(format, a...) },
 	})
 	return srv.Run(ctx)

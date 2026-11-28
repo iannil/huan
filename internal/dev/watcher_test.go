@@ -427,3 +427,122 @@ func TestWatcherLogsChangedPaths(t *testing.T) {
 		t.Error("no changed-path log emitted")
 	}
 }
+
+func TestWatcherCallsOnDirtyBeforeDebounce(t *testing.T) {
+	dir := t.TempDir()
+	const debounce = 100 * time.Millisecond
+	dirtyAt := make(chan time.Time, 4)
+	changesAt := make(chan time.Time, 4)
+	w, err := NewWatcher(WatcherOptions{
+		SourceDir: dir,
+		Debounce:  debounce,
+		OnDirty:   func() { trySendTime(dirtyAt) },
+		OnChanges: func([]string) { trySendTime(changesAt) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go w.Run(ctx) //nolint:errcheck
+
+	if err := os.WriteFile(filepath.Join(dir, "page.md"), []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var dirty, changed time.Time
+	select {
+	case dirty = <-dirtyAt:
+	case <-time.After(3 * time.Second):
+		t.Fatal("OnDirty not called")
+	}
+	select {
+	case changed = <-changesAt:
+	case <-time.After(3 * time.Second):
+		t.Fatal("OnChanges not called")
+	}
+	if !dirty.Before(changed) {
+		t.Fatalf("OnDirty at %v is not before OnChanges at %v", dirty, changed)
+	}
+	if gap := changed.Sub(dirty); gap < debounce/2 {
+		t.Fatalf("OnDirty only %v before OnChanges, want at least %v", gap, debounce/2)
+	}
+	// The next burst calls OnDirty again.
+	for len(dirtyAt) > 0 {
+		<-dirtyAt
+	}
+	if err := os.WriteFile(filepath.Join(dir, "page.md"), []byte("v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-dirtyAt:
+	case <-time.After(3 * time.Second):
+		t.Fatal("OnDirty not called for the second burst")
+	}
+}
+
+func TestWatcherIgnoresHuanDir(t *testing.T) {
+	dir := t.TempDir()
+	var dirty atomic.Int32
+	changes := make(chan []string, 4)
+	w, err := NewWatcher(WatcherOptions{
+		SourceDir:  dir,
+		Debounce:   50 * time.Millisecond,
+		IgnoreDirs: []string{".huan"}, // as `huan dev` configures it
+		OnDirty:    func() { dirty.Add(1) },
+		OnChanges: func(paths []string) {
+			select {
+			case changes <- paths:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go w.Run(ctx) //nolint:errcheck
+
+	snapDir := filepath.Join(dir, ".huan", "snapshots")
+	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snapDir, "x"), []byte("snapshot"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case paths := <-changes:
+		t.Fatalf("OnChanges(%v) for a write under .huan", paths)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if n := dirty.Load(); n != 0 {
+		t.Fatalf("OnDirty called %d times for writes under .huan", n)
+	}
+
+	// The watcher still works: a content write is delivered without any
+	// .huan path.
+	if err := os.WriteFile(filepath.Join(dir, "page.md"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case paths := <-changes:
+		for _, p := range paths {
+			if strings.Contains(p, ".huan") {
+				t.Fatalf("delivered ignored path %q", p)
+			}
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("content write not delivered")
+	}
+	if dirty.Load() == 0 {
+		t.Fatal("OnDirty not called for the content write")
+	}
+}
+
+// trySendTime records the current time without ever blocking the watcher.
+func trySendTime(ch chan time.Time) {
+	select {
+	case ch <- time.Now():
+	default:
+	}
+}

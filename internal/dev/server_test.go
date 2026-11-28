@@ -274,3 +274,60 @@ func TestServer404FallbackWithout404HTML(t *testing.T) {
 		t.Errorf("body = %q, want Go default 404 text", string(body))
 	}
 }
+
+func TestServerGatesSiteContentOnly(t *testing.T) {
+	tmp := t.TempDir()
+	writeStaticFixture(t, tmp)
+	gate := NewGate(5 * time.Second)
+	admin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("admin")) })
+	srv := New(ServerOptions{OutputDir: tmp, Bind: "127.0.0.1", Port: "0", AdminHandler: admin, Gate: gate})
+	addrCh := make(chan string, 1)
+	srv.addrCh = addrCh
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go srv.Run(ctx) //nolint:errcheck
+	var addr string
+	select {
+	case addr = <-addrCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not start within 2s")
+	}
+
+	gen := gate.Dirty()
+	for _, p := range []string{"/admin/", "/livereload.js"} {
+		resp, err := http.Get("http://" + addr + p)
+		if err != nil {
+			t.Fatalf("get %s: %v", p, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d while the gate is closed", p, resp.StatusCode)
+		}
+	}
+
+	done := make(chan string, 1)
+	go func() {
+		resp, err := http.Get("http://" + addr + "/")
+		if err != nil {
+			done <- "error: " + err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		done <- string(body)
+	}()
+	select {
+	case body := <-done:
+		t.Fatalf("site content served while the gate is closed: %q", body)
+	case <-time.After(50 * time.Millisecond):
+	}
+	gate.Open(gen)
+	select {
+	case body := <-done:
+		if !strings.Contains(body, "hello") {
+			t.Fatalf("body = %q", body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("site content still blocked after Open")
+	}
+}
