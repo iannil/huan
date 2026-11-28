@@ -51,6 +51,26 @@ func (w *Writer) Counts() (written, skipped int) {
 	return w.written - w.skipped, w.skipped
 }
 
+// Failures reports how many writes and static copies failed while a recorder
+// was set. A failed write may leave an older file on disk that the recorder
+// already counts as current, so a caller must not trust such a build's
+// record. Always 0 without a recorder.
+func (w *Writer) Failures() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.failures
+}
+
+// recordFailure counts err when a recorder is set and returns it unchanged.
+func (w *Writer) recordFailure(err error) error {
+	if err != nil && w.recorder != nil {
+		w.mu.Lock()
+		w.failures++
+		w.mu.Unlock()
+	}
+	return err
+}
+
 // recordedPayload is the exact byte sequence a recorded write emits: either a
 // string (Write) or a byte slice (WriteBytes, WriteBytesPath).
 type recordedPayload struct {

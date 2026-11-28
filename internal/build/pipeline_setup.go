@@ -38,6 +38,7 @@ func sameDir(a, b string) bool {
 // i18nFunc reads the right bundle), and BEFORE any template that calls
 // `i18n` is executed.
 func (p *pipeline) setupTemplatesAndWriter() error {
+	p.bindSnapshot()
 	if p.cfg.ShouldCleanPublishDir() && !sameDir(p.opts.OutputDir, p.opts.SourceDir) && p.snapshotAllowsClean() {
 		if err := p.opts.Timings.Measure(p.timingScope, "setup templates + writer/cleanup", func() error { return p.cleanPublishDir() }); err != nil {
 			return fmt.Errorf("clean publish dir: %w", err)

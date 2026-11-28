@@ -124,7 +124,7 @@ func BuildMultiSite(opts Options) (*MultiSiteResult, error) {
 	if opts.ParallelLanguages && len(specs) > 1 {
 		// Staging dirs lie outside the publish dir, which a snapshot session
 		// cannot map: parallel language builds never record a snapshot.
-		detachSnapshot(specs)
+		detachSnapshot(opts.Snapshot, specs)
 		if err := opts.Timings.Measure("multi", "parallel language builds", func() error {
 			return buildLanguagesParallel(opts, specs, inputs, masterCfg)
 		}); err != nil {

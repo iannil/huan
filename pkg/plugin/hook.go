@@ -52,5 +52,10 @@ type IncrementalPostBuildHook interface {
 	// ProcessOutput post-processes outputDir. In incremental builds it must
 	// handle every path in delta.Changed and delta.Removed; files it derived
 	// from a removed path are its own to delete.
+	//
+	// In a multi-language build outputDir may contain other languages'
+	// subtrees (for the default language, the publish root holds e.g. en/)
+	// left by the previous build. Hooks must ignore them: only
+	// delta.Changed and delta.Removed are authoritative.
 	ProcessOutput(ctx context.Context, outputDir string, delta OutputDelta) (OutputReport, error)
 }

@@ -53,15 +53,32 @@ func (p *pipeline) snapshotAllowsClean() bool {
 	return p.opts.Snapshot == nil || !p.opts.Snapshot.Incremental()
 }
 
-// attachSnapshot binds this language's session to the writer. It must run
-// after the writer is created and before anything is written.
-func (p *pipeline) attachSnapshot() {
+// bindSnapshot obtains this language's session. It runs first in
+// setupTemplatesAndWriter, before the clean decision. A language whose
+// output dir lies outside the publish dir cannot be tracked: the session is
+// invalidated and this pipeline continues exactly as without a session
+// (clean as today, hooks get Full, no recorder).
+func (p *pipeline) bindSnapshot() {
 	if p.opts.Snapshot == nil {
 		return
 	}
 	ls := p.opts.Snapshot.Lang(p.opts.snapshotLang, p.opts.OutputDir)
+	if !ls.Tracked() {
+		p.logf("  Snapshot:     output dir %s is outside the publish dir; building without a snapshot\n", p.opts.OutputDir)
+		p.opts.Snapshot.Invalidate()
+		p.opts.Snapshot = nil
+		return
+	}
 	p.snap = ls
-	p.writer.SetRecorder(ls)
+}
+
+// attachSnapshot attaches the bound session to the writer. It must run
+// after the writer is created and before anything is written.
+func (p *pipeline) attachSnapshot() {
+	if p.snap == nil {
+		return
+	}
+	p.writer.SetRecorder(p.snap)
 	if p.opts.Snapshot.Incremental() {
 		p.logf("  Snapshot:     incremental (language %q)\n", p.opts.snapshotLang)
 	} else {
@@ -101,6 +118,19 @@ func (p *pipeline) scanOutputAfterHooks() error {
 		}
 		return nil
 	})
+}
+
+// invalidateOnWriteFailures refuses to save a snapshot after any recorded
+// write failed: the session already counts the new content as current while
+// the old bytes may still be on disk, and the next build would skip them.
+func (p *pipeline) invalidateOnWriteFailures() {
+	if p.snap == nil {
+		return
+	}
+	if n := p.writer.Failures(); n > 0 {
+		p.logf("  Snapshot:     %d output writes failed; no snapshot will be saved\n", n)
+		p.opts.Snapshot.Invalidate()
+	}
 }
 
 // outputDelta is what an IncrementalPostBuildHook must process: everything
@@ -165,8 +195,12 @@ func registerSnapshotLanguages(s *snapshot.Session, specs []languageSpec) {
 	}
 }
 
-// detachSnapshot clears the session from every language build.
-func detachSnapshot(specs []languageSpec) {
+// detachSnapshot invalidates s and clears it from every language build, so a
+// caller's Finish(nil) cannot save a snapshot that describes nothing.
+func detachSnapshot(s *snapshot.Session, specs []languageSpec) {
+	if s != nil {
+		s.Invalidate()
+	}
 	for i := range specs {
 		specs[i].opts.Snapshot = nil
 	}

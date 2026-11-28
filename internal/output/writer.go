@@ -31,6 +31,7 @@ type Writer struct {
 	written    int
 	bytes      int64
 	skipped    int // produced files the recorder let us skip; guarded by mu
+	failures   int // failed writes and copies with a recorder set; guarded by mu
 }
 
 // NewWriter creates a new Writer targeting publishDir without minification.
@@ -88,7 +89,7 @@ func (w *Writer) Write(relPath, content string) error {
 
 	fullPath := PathToFilePath(relPath, w.publishDir)
 	if w.recorder != nil {
-		return w.writeRecorded(relPath, fullPath, recordedPayload{str: content, isStr: true})
+		return w.recordFailure(w.writeRecorded(relPath, fullPath, recordedPayload{str: content, isStr: true}))
 	}
 	dir := filepath.Dir(fullPath)
 	if err := w.ensureDir(dir); err != nil {
@@ -158,7 +159,7 @@ func (w *Writer) WriteBytesPath(relPath string, data []byte) error {
 	defer lock.Unlock()
 	fullPath := PathToFilePath(relPath, w.publishDir)
 	if w.recorder != nil {
-		return w.writeRecorded(relPath, fullPath, recordedPayload{bytes: data})
+		return w.recordFailure(w.writeRecorded(relPath, fullPath, recordedPayload{bytes: data}))
 	}
 	dir := filepath.Dir(fullPath)
 	if err := w.ensureDir(dir); err != nil {
@@ -183,7 +184,7 @@ func (w *Writer) WriteBytes(relPath string, data []byte) error {
 
 	fullPath := PathToFilePath(relPath, w.publishDir)
 	if w.recorder != nil {
-		return w.writeRecorded(relPath, fullPath, recordedPayload{bytes: data})
+		return w.recordFailure(w.writeRecorded(relPath, fullPath, recordedPayload{bytes: data}))
 	}
 	dir := filepath.Dir(fullPath)
 	if err := w.ensureDir(dir); err != nil {
@@ -210,7 +211,7 @@ func (w *Writer) CopyStatic(srcDir string, excludes []string) error {
 		return nil
 	}
 	if err != nil {
-		return err
+		return w.recordFailure(err)
 	}
 	if !info.IsDir() {
 		return nil
@@ -270,7 +271,7 @@ func (w *Writer) CopyStatic(srcDir string, excludes []string) error {
 	wg.Wait()
 
 	if walkErr != nil {
-		return walkErr
+		return w.recordFailure(walkErr)
 	}
 	if firstErr != nil {
 		return firstErr
@@ -285,7 +286,7 @@ func (w *Writer) copyFile(src, relPath string) error {
 
 	dst := PathToFilePath(relPath, w.publishDir)
 	if w.recorder != nil {
-		return w.copyFileRecorded(src, relPath, dst)
+		return w.recordFailure(w.copyFileRecorded(src, relPath, dst))
 	}
 	if err := w.ensureDir(filepath.Dir(dst)); err != nil {
 		return err

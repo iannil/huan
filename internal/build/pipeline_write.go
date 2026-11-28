@@ -24,6 +24,7 @@ func (p *pipeline) copyStaticAndFinalize() error {
 	if err := p.scanOutputAfterHooks(); err != nil {
 		return err
 	}
+	p.invalidateOnWriteFailures()
 
 	// Integrity gates run once every file is on disk: a language may never
 	// ship a page that references an asset it did not write, and the parallel

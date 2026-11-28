@@ -575,3 +575,43 @@ func TestWriterConcurrentWritesUnderStaleFile(t *testing.T) {
 		assertNoTempFiles(t, dir)
 	})
 }
+
+// TestWriterCountsFailuresWithRecorder: a write that fails after the
+// recorder was consulted must be visible to the caller, which then refuses
+// to save the record. Without a recorder nothing is counted.
+func TestWriterCountsFailuresWithRecorder(t *testing.T) {
+	entries := []struct {
+		name string
+		emit func(w *Writer, src string) error
+	}{
+		{"Write", func(w *Writer, _ string) error { return w.Write("a/index.html", "<p>x</p>") }},
+		{"WriteBytes", func(w *Writer, _ string) error { return w.WriteBytes("a/index.html", []byte("x")) }},
+		{"WriteBytesPath", func(w *Writer, _ string) error { return w.WriteBytesPath("a/index.html", []byte("x")) }},
+		{"CopyStatic", func(w *Writer, src string) error { return w.CopyStatic(src, nil) }},
+	}
+	for _, e := range entries {
+		for _, withRecorder := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/recorder=%v", e.name, withRecorder), func(t *testing.T) {
+				src := t.TempDir()
+				mustWrite(t, filepath.Join(src, "a", "index.html"), "x")
+				dst := t.TempDir()
+				// A non-empty directory where the file must go: the write
+				// fails, and the recorder does not call it stale.
+				mustWrite(t, filepath.Join(dst, "a", "index.html", "keep.txt"), "keep")
+
+				w := NewWriter(dst)
+				want := 0
+				if withRecorder {
+					w.SetRecorder(&fakeRecorder{})
+					want = 1
+				}
+				if err := e.emit(w, src); err == nil {
+					t.Fatal("expected the write to fail")
+				}
+				if got := w.Failures(); got != want {
+					t.Fatalf("Failures() = %d, want %d", got, want)
+				}
+			})
+		}
+	}
+}

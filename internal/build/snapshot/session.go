@@ -239,6 +239,13 @@ func langPrefix(publishDir, dir string) (string, bool) {
 
 // HookFailed records that a hook returned an error; Finish then saves nothing.
 func (s *Session) HookFailed() {
+	s.Invalidate()
+}
+
+// Invalidate prevents this run from saving a snapshot; the in-progress
+// marker stays so the next build is full. It shares HookFailed's effect on
+// Finish.
+func (s *Session) Invalidate() {
 	s.mu.Lock()
 	s.hookFailed = true
 	s.mu.Unlock()
@@ -451,6 +458,11 @@ func (s *Session) skipStaticByStat(code, key string, srcSize, srcModNS int64) bo
 	s.recordLocked(code, key, SourceStatic, pe.CoreHash, srcSize, srcModNS, false)
 	return true
 }
+
+// Tracked reports whether the language's output dir maps inside the publish
+// dir. An untracked language records nothing: every file is written, nothing
+// is removed and Delta is always empty.
+func (l *LangSession) Tracked() bool { return l.valid }
 
 // Atomic reports whether writes must go through temp file + rename.
 func (l *LangSession) Atomic() bool { return l.s.incremental }

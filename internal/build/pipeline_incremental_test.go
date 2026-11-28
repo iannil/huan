@@ -524,6 +524,11 @@ func TestMultiSiteIncrementalDeltasArePerLanguage(t *testing.T) {
 	if !slices.Contains(zh.Changed, "posts/zhonly/index.html") {
 		t.Errorf("zh Changed = %v, want posts/zhonly/index.html", zh.Changed)
 	}
+	for _, rel := range zh.Changed {
+		if strings.HasPrefix(rel, "en/") {
+			t.Errorf("zh Changed = %v contains the en subtree path %s", zh.Changed, rel)
+		}
+	}
 	en, ok := deltas[enDir]
 	if !ok {
 		t.Fatalf("hook not called for en; calls: %v", deltas)
@@ -569,5 +574,79 @@ func TestAssetGateNotSatisfiedByStaleOtherLanguage(t *testing.T) {
 	_, err = BuildMultiSite(Options{SourceDir: srcDir, OutputDir: cleanOut, Logf: snapQuietLogf})
 	if err == nil || !strings.Contains(err.Error(), "/en/css/x.css") {
 		t.Fatalf("clean full build: want the asset gate to fail on /en/css/x.css, got %v", err)
+	}
+}
+
+func TestFailedWriteBlocksSnapshot(t *testing.T) {
+	srcDir, outDir := snapWriteSite(t)
+	snapDir := t.TempDir()
+	snapBuild(t, srcDir, outDir, snapDir, nil)
+
+	writeFile(t, srcDir, filepath.Join("content", "posts", "alpha.md"),
+		"---\ntitle: \"Alpha\"\ndate: 2026-07-01T00:00:00Z\n---\nUpdated alpha body.\n")
+	s := snapOpen(t, snapDir, outDir, nil)
+	if !s.Incremental() {
+		t.Fatalf("fixture: build is not incremental: %s", s.Reason())
+	}
+	// After Open has verified the disk, put a non-empty directory where the
+	// changed alpha page must go (a full build's clean would remove it): the
+	// write fails, the build only warns and still returns nil.
+	alpha := filepath.Join(outDir, "posts", "alpha", "index.html")
+	if err := os.Remove(alpha); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, alpha, "keep.txt", "keep")
+
+	res, err := BuildSite(Options{SourceDir: srcDir, OutputDir: outDir, Snapshot: s, Logf: snapQuietLogf})
+	if ferr := s.Finish(err); ferr != nil {
+		t.Fatalf("Finish: %v", ferr)
+	}
+	if err != nil {
+		t.Fatalf("a failed page write must not fail the build: %v", err)
+	}
+	if res.Errors == 0 {
+		t.Fatal("fixture: the alpha page write was expected to fail")
+	}
+	if s.Result() != nil {
+		t.Error("Finish saved a snapshot after a failed write")
+	}
+	next := snapOpen(t, snapDir, outDir, nil)
+	defer func() { _ = next.Finish(errors.New("stop")) }()
+	if next.Incremental() {
+		t.Error("the build after a failed write must be full")
+	}
+	if next.Reason() != snapshot.ReasonInProgress {
+		t.Errorf("next Reason() = %q, want %q", next.Reason(), snapshot.ReasonInProgress)
+	}
+}
+
+func TestUntrackedLanguageDirFallsBackToFull(t *testing.T) {
+	srcDir, outDir := snapWriteSite(t)
+	snapDir := t.TempDir()
+	publishDir := t.TempDir() // the session tracks a different dir than OutputDir
+	stray := filepath.Join(outDir, "stray.txt")
+	writeFile(t, outDir, "stray.txt", "old")
+	hook := &snapDeltaHook{name: "delta_hook"}
+	reg := snapRegistry(t, hook)
+
+	s := snapOpen(t, snapDir, publishDir, reg)
+	_, err := BuildSite(Options{SourceDir: srcDir, OutputDir: outDir, PluginRegistry: reg, Snapshot: s, Logf: snapQuietLogf})
+	if ferr := s.Finish(err); ferr != nil {
+		t.Fatalf("Finish: %v", ferr)
+	}
+	if err != nil {
+		t.Fatalf("BuildSite: %v", err)
+	}
+	if _, err := os.Stat(stray); !os.IsNotExist(err) {
+		t.Errorf("stray file must be cleaned as without a session, stat err=%v", err)
+	}
+	if d := hook.lastDelta(t); !d.Full {
+		t.Errorf("hook delta = %+v, want Full", d)
+	}
+	if s.Result() != nil {
+		t.Error("Finish saved a snapshot for an untracked language dir")
+	}
+	if _, err := snapshot.Load(snapDir); err == nil {
+		t.Error("a snapshot file exists for an untracked language dir")
 	}
 }

@@ -764,6 +764,50 @@ func TestFinishKeepsMarkerOnError(t *testing.T) {
 	}
 }
 
+func TestInvalidateBlocksSave(t *testing.T) {
+	env := newSessionEnv(t)
+	buildSite(t, env, map[string]string{"a.html": "A"})
+	s := env.open(t, Blockers{})
+	wantReason(t, s, "")
+	l := s.Lang("zh", env.pub)
+	emitCore(t, l, env.pub, "new.html", "N")
+	scanOK(t, l)
+	s.Invalidate()
+	finishOK(t, s)
+	if s.Result() != nil {
+		t.Fatal("Result() must be nil after Invalidate")
+	}
+	if !InProgress(env.dir) {
+		t.Fatal("marker must stay after Invalidate")
+	}
+	if _, ok := loadSnap(t, env.dir).Entries["new.html"]; ok {
+		t.Fatal("an invalidated run must not save a snapshot")
+	}
+	next := env.open(t, Blockers{})
+	wantReason(t, next, ReasonInProgress)
+	if err := next.Finish(errors.New("stop")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTrackedFalseOutsidePublishDir(t *testing.T) {
+	env := newSessionEnv(t)
+	s := env.open(t, Blockers{})
+	defer func() { _ = s.Finish(errors.New("stop")) }()
+	if !s.Lang("zh", env.pub).Tracked() {
+		t.Error("the publish root must be tracked")
+	}
+	if !s.Lang("en", filepath.Join(env.pub, "en")).Tracked() {
+		t.Error("a dir below the publish root must be tracked")
+	}
+	if s.Lang("fr", t.TempDir()).Tracked() {
+		t.Error("a dir outside the publish root must not be tracked")
+	}
+	if s.Lang("de", filepath.Join(env.pub, "..", "elsewhere")).Tracked() {
+		t.Error("a sibling of the publish root must not be tracked")
+	}
+}
+
 func TestOpenWhenLockedIsDisabled(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("locking only supported on linux and darwin")
