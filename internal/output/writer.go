@@ -26,8 +26,10 @@ type Writer struct {
 	minifier   *Minifier
 	canonOpts  *CanonifyOptions
 	dirs       sync.Map // directories already created by MkdirAll
+	recorder   Recorder // optional; nil keeps the plain write path
 	written    int
 	bytes      int64
+	skipped    int // produced files the recorder let us skip; guarded by mu
 }
 
 // NewWriter creates a new Writer targeting publishDir without minification.
@@ -84,6 +86,9 @@ func (w *Writer) Write(relPath, content string) error {
 	}
 
 	fullPath := PathToFilePath(relPath, w.publishDir)
+	if w.recorder != nil {
+		return w.writeRecorded(relPath, fullPath, recordedPayload{str: content, isStr: true})
+	}
 	dir := filepath.Dir(fullPath)
 	if err := w.ensureDir(dir); err != nil {
 		return fmt.Errorf("mkdir %s: %w", dir, err)
@@ -112,8 +117,9 @@ func writeStringFile(path, content string, perm fs.FileMode) error {
 }
 
 // ensureDir creates dir once per Writer lifetime; subsequent calls with the
-// same dir skip the MkdirAll syscall chain. Directories are never removed
-// during a build, so a created dir stays valid for the Writer's lifetime.
+// same dir skip the MkdirAll syscall chain. Without a recorder directories are
+// never removed during a build, so a created dir stays valid for the Writer's
+// lifetime; with one, forgetDirsUnder drops entries for removed stale dirs.
 func (w *Writer) ensureDir(dir string) error {
 	if _, ok := w.dirs.Load(dir); ok {
 		return nil
@@ -150,6 +156,9 @@ func (w *Writer) WriteBytesPath(relPath string, data []byte) error {
 	lock.Lock()
 	defer lock.Unlock()
 	fullPath := PathToFilePath(relPath, w.publishDir)
+	if w.recorder != nil {
+		return w.writeRecorded(relPath, fullPath, recordedPayload{bytes: data})
+	}
 	dir := filepath.Dir(fullPath)
 	if err := w.ensureDir(dir); err != nil {
 		return fmt.Errorf("mkdir %s: %w", dir, err)
@@ -172,6 +181,9 @@ func (w *Writer) WriteBytes(relPath string, data []byte) error {
 	}
 
 	fullPath := PathToFilePath(relPath, w.publishDir)
+	if w.recorder != nil {
+		return w.writeRecorded(relPath, fullPath, recordedPayload{bytes: data})
+	}
 	dir := filepath.Dir(fullPath)
 	if err := w.ensureDir(dir); err != nil {
 		return fmt.Errorf("mkdir %s: %w", dir, err)
@@ -271,6 +283,9 @@ func (w *Writer) copyFile(src, relPath string) error {
 	defer lock.Unlock()
 
 	dst := PathToFilePath(relPath, w.publishDir)
+	if w.recorder != nil {
+		return w.copyFileRecorded(src, relPath, dst)
+	}
 	if err := w.ensureDir(filepath.Dir(dst)); err != nil {
 		return err
 	}
