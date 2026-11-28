@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/iannil/huan/internal/build/cache"
+	"github.com/iannil/huan/internal/build/snapshot"
 	"github.com/iannil/huan/internal/config"
 	"github.com/iannil/huan/internal/content"
 	"github.com/iannil/huan/internal/i18n"
@@ -71,6 +72,10 @@ type pipeline struct {
 	// assetRefs collects root-relative asset URLs seen in rendered pages so
 	// the post-write asset gate can verify each one exists in this output.
 	assetRefs *assetRefs
+
+	// snap is this language's snapshot session; nil when opts.Snapshot is nil.
+	// See pipeline_incremental.go.
+	snap *snapshot.LangSession
 
 	// Stage 4 (buildContext)
 	siteCtx *tmpl.SiteContext
@@ -144,15 +149,23 @@ func (p *pipeline) runOnOutputWritten() {
 		return
 	}
 	for _, h := range p.opts.PluginRegistry.All() {
+		// Incremental-capable hooks (build.Hook or .so) use ProcessOutput
+		// instead of OnOutputWritten, in full builds too.
+		if ih, ok := h.(pkgplugin.IncrementalPostBuildHook); ok {
+			p.runProcessOutput(ih)
+			continue
+		}
 		if hook, ok := h.(Hook); ok {
 			if err := p.opts.Timings.Measure(p.timingScope, "static + finalize/hook "+hook.Name(), func() error { return hook.OnOutputWritten(context.Background(), p.opts.OutputDir) }); err != nil {
 				p.logf("  WARN: hook %s OnOutputWritten: %v\n", hook.Name(), err)
+				p.noteHookFailure()
 			}
 			continue
 		}
 		if pbh, ok := h.(pkgplugin.PostBuildHook); ok {
 			if err := p.opts.Timings.Measure(p.timingScope, "static + finalize/hook "+pbh.Name(), func() error { return pbh.OnOutputWritten(context.Background(), p.opts.OutputDir) }); err != nil {
 				p.logf("  WARN: hook %s OnOutputWritten: %v\n", pbh.Name(), err)
+				p.noteHookFailure()
 			}
 		}
 	}

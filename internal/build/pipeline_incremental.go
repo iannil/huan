@@ -1,0 +1,173 @@
+package build
+
+// pipeline_incremental.go: wiring of the snapshot session (Options.Snapshot)
+// and the incremental output-hook contract into the pipeline. Other pipeline
+// files only hold the call sites.
+//
+// Per language the order is fixed (see copyStaticAndFinalize):
+//
+//	static copy → removeStaleOutput → hooks → scanOutputAfterHooks → asset gates
+//
+// With Options.Snapshot == nil every helper here is a no-op and the build
+// behaves exactly as before.
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/iannil/huan/internal/build/snapshot"
+	"github.com/iannil/huan/internal/plugin"
+	pkgplugin "github.com/iannil/huan/pkg/plugin"
+)
+
+// NonIncrementalOutputPlugin returns the name of the first registered plugin
+// that post-processes output without implementing IncrementalPostBuildHook.
+func NonIncrementalOutputPlugin(reg *plugin.Registry) string {
+	if reg == nil {
+		return ""
+	}
+	for _, h := range reg.All() {
+		if _, ok := h.(pkgplugin.IncrementalPostBuildHook); ok {
+			continue
+		}
+		_, isHook := h.(Hook)
+		_, isPostBuild := h.(pkgplugin.PostBuildHook)
+		if isHook || isPostBuild {
+			return h.Name()
+		}
+	}
+	return ""
+}
+
+// snapshotIncremental reports whether this build may skip unchanged output.
+func (p *pipeline) snapshotIncremental() bool {
+	return p.snap != nil && p.opts.Snapshot.Incremental()
+}
+
+// snapshotAllowsClean reports whether cleanPublishDir may run: only without
+// a session or when the session builds full. An incremental build keeps the
+// previous output and removes stale files itself (removeStaleOutput).
+func (p *pipeline) snapshotAllowsClean() bool {
+	return p.opts.Snapshot == nil || !p.opts.Snapshot.Incremental()
+}
+
+// attachSnapshot binds this language's session to the writer. It must run
+// after the writer is created and before anything is written.
+func (p *pipeline) attachSnapshot() {
+	if p.opts.Snapshot == nil {
+		return
+	}
+	ls := p.opts.Snapshot.Lang(p.opts.snapshotLang, p.opts.OutputDir)
+	p.snap = ls
+	p.writer.SetRecorder(ls)
+	if p.opts.Snapshot.Incremental() {
+		p.logf("  Snapshot:     incremental (language %q)\n", p.opts.snapshotLang)
+	} else {
+		p.logf("  Snapshot:     full build (language %q, reason %s)\n", p.opts.snapshotLang, p.opts.Snapshot.Reason())
+	}
+}
+
+// removeStaleOutput deletes this language's files the previous build wrote
+// and this build did not. It runs before the hooks so they see the final
+// core output; RemoveStale is a no-op outside incremental mode.
+func (p *pipeline) removeStaleOutput() error {
+	if p.snap == nil {
+		return nil
+	}
+	return p.opts.Timings.Measure(p.timingScope, "snapshot/remove stale", func() error {
+		removed, err := p.snap.RemoveStale()
+		if len(removed) > 0 {
+			p.logf("  Snapshot:     removed %d stale files\n", len(removed))
+		}
+		if err != nil {
+			return fmt.Errorf("snapshot remove stale output: %w", err)
+		}
+		return nil
+	})
+}
+
+// scanOutputAfterHooks records the final on-disk state of this language's
+// output once every hook has run. It runs whenever a session exists, in
+// full builds too, so the saved snapshot describes what is on disk.
+func (p *pipeline) scanOutputAfterHooks() error {
+	if p.snap == nil {
+		return nil
+	}
+	return p.opts.Timings.Measure(p.timingScope, "snapshot/scan after hooks", func() error {
+		if err := p.snap.ScanAfterHooks(); err != nil {
+			return fmt.Errorf("snapshot scan output: %w", err)
+		}
+		return nil
+	})
+}
+
+// outputDelta is what an IncrementalPostBuildHook must process: everything
+// (Full) unless this build is incremental.
+func (p *pipeline) outputDelta() pkgplugin.OutputDelta {
+	if !p.snapshotIncremental() {
+		return pkgplugin.OutputDelta{Full: true}
+	}
+	changed, removed := p.snap.Delta()
+	return pkgplugin.OutputDelta{Changed: changed, Removed: removed}
+}
+
+// runProcessOutput calls an incremental-capable output hook and hands the
+// paths it reports as unsettled to the session. Collection-not-interruption:
+// an error logs a warning and prevents the snapshot from being saved.
+func (p *pipeline) runProcessOutput(h pkgplugin.IncrementalPostBuildHook) {
+	delta := p.outputDelta()
+	var report pkgplugin.OutputReport
+	err := p.opts.Timings.Measure(p.timingScope, "static + finalize/hook "+h.Name(), func() error {
+		var err error
+		report, err = h.ProcessOutput(context.Background(), p.opts.OutputDir, delta)
+		return err
+	})
+	if err != nil {
+		p.logf("  WARN: hook %s ProcessOutput: %v\n", h.Name(), err)
+		p.noteHookFailure()
+	}
+	if p.snap != nil && len(report.Unsettled) > 0 {
+		p.snap.MarkUnsettled(report.Unsettled)
+	}
+}
+
+// noteHookFailure tells the session a hook failed, so Finish saves nothing.
+func (p *pipeline) noteHookFailure() {
+	if p.opts.Snapshot != nil {
+		p.opts.Snapshot.HookFailed()
+	}
+}
+
+// outputHasFile is the asset gates' existence test for rel, a slash path
+// relative to this language's output dir. An incremental build asks the
+// session, because files of the previous build are still on disk; otherwise
+// the file system is checked as before.
+func (p *pipeline) outputHasFile(rel string) bool {
+	if p.snapshotIncremental() {
+		return p.snap.Present(rel)
+	}
+	info, err := os.Stat(filepath.Join(p.opts.OutputDir, filepath.FromSlash(rel)))
+	return err == nil && !info.IsDir()
+}
+
+// registerSnapshotLanguages creates every language's session up front, so
+// each language already knows the others' output dirs (their files are never
+// taken as its own derived output, nor their dirs pruned) before the first
+// language's hooks run.
+func registerSnapshotLanguages(s *snapshot.Session, specs []languageSpec) {
+	if s == nil {
+		return
+	}
+	for i := range specs {
+		s.Lang(specs[i].opts.snapshotLang, specs[i].opts.OutputDir)
+	}
+}
+
+// detachSnapshot clears the session from every language build.
+func detachSnapshot(specs []languageSpec) {
+	for i := range specs {
+		specs[i].opts.Snapshot = nil
+	}
+}

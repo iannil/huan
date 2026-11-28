@@ -15,7 +15,15 @@ import (
 // the result. This is the last stage — after it, BuildSite returns.
 func (p *pipeline) copyStaticAndFinalize() error {
 	p.measureVoid("static copy", p.copyStatic)
+	// Snapshot order is fixed: stale files go before the hooks run, and the
+	// final on-disk state is recorded after them (pipeline_incremental.go).
+	if err := p.removeStaleOutput(); err != nil {
+		return err
+	}
 	p.finalize()
+	if err := p.scanOutputAfterHooks(); err != nil {
+		return err
+	}
 
 	// Integrity gates run once every file is on disk: a language may never
 	// ship a page that references an asset it did not write, and the parallel

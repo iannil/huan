@@ -31,7 +31,13 @@ func GenerateContentAPI(outputDir string, site *content.Site, cfg *config.Config
 	if err := os.MkdirAll(apiDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir api: %w", err)
 	}
+	return GenerateContentAPIWith(dirWriteFunc(outputDir), site, cfg, includeDrafts, includeFuture, includeExpired, now)
+}
 
+// GenerateContentAPIWith is GenerateContentAPI writing each api/{section}.json
+// through write. It creates no directory of its own: write must create
+// parent directories as needed (Writer.WriteBytesPath does).
+func GenerateContentAPIWith(write WriteFileFunc, site *content.Site, cfg *config.Config, includeDrafts, includeFuture, includeExpired bool, now time.Time) error {
 	// Group pages by section
 	sections := map[string][]ContentItem{}
 	for _, p := range site.Pages {
@@ -68,9 +74,9 @@ func GenerateContentAPI(outputDir string, site *content.Site, cfg *config.Config
 		if err != nil {
 			return fmt.Errorf("marshal %s: %w", section, err)
 		}
-		path := filepath.Join(apiDir, section+".json")
-		if err := os.WriteFile(path, data, 0o644); err != nil {
-			return fmt.Errorf("write %s: %w", path, err)
+		rel := "api/" + section + ".json"
+		if err := write(rel, data); err != nil {
+			return fmt.Errorf("write %s: %w", rel, err)
 		}
 	}
 

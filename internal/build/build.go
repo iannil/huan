@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/iannil/huan/internal/build/snapshot"
 	"github.com/iannil/huan/internal/config"
 	"github.com/iannil/huan/internal/content"
 	"github.com/iannil/huan/internal/output"
@@ -101,6 +102,14 @@ type Options struct {
 	// dirs. Off by default: page rendering already saturates all cores, so
 	// two concurrent language pipelines contend instead of going faster.
 	ParallelLanguages bool
+
+	// Snapshot, when non-nil, enables snapshot recording and (when the
+	// session is incremental) skipping of unchanged output. Nil keeps today's behavior.
+	Snapshot *snapshot.Session
+
+	// snapshotLang is the language code this build records its output under
+	// in Snapshot; "" for single-language builds. Set by BuildMultiSite.
+	snapshotLang string
 }
 
 // RenderPageFunc is the callback signature for single-page rendering.

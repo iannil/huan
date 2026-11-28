@@ -116,9 +116,7 @@ func (p *pipeline) checkReferencedAssets() error {
 			clean = clean[:i]
 		}
 		clean = strings.TrimPrefix(unescapeURLPath(clean), "/")
-		full := filepath.Join(p.opts.OutputDir, filepath.FromSlash(clean))
-		info, err := os.Stat(full)
-		if err != nil || info.IsDir() {
+		if !p.outputHasFile(clean) {
 			missing = append(missing, ref)
 		}
 	}
@@ -160,9 +158,7 @@ func (p *pipeline) checkStaticParity() error {
 	}
 	var missing []string
 	for _, rel := range expected {
-		full := filepath.Join(p.opts.OutputDir, filepath.FromSlash(rel))
-		info, err := os.Stat(full)
-		if err != nil || info.IsDir() {
+		if !p.outputHasFile(rel) {
 			missing = append(missing, rel)
 		}
 	}

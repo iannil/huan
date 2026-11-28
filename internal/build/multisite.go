@@ -122,12 +122,16 @@ func BuildMultiSite(opts Options) (*MultiSiteResult, error) {
 	}
 
 	if opts.ParallelLanguages && len(specs) > 1 {
+		// Staging dirs lie outside the publish dir, which a snapshot session
+		// cannot map: parallel language builds never record a snapshot.
+		detachSnapshot(specs)
 		if err := opts.Timings.Measure("multi", "parallel language builds", func() error {
 			return buildLanguagesParallel(opts, specs, inputs, masterCfg)
 		}); err != nil {
 			return result, err
 		}
 	} else {
+		registerSnapshotLanguages(opts.Snapshot, specs)
 		for i := range specs {
 			built, err := buildSiteWithInputs(specs[i].opts, inputs)
 			if err != nil {
@@ -194,6 +198,7 @@ func makeLanguageSpec(opts Options, masterCfg *config.Config, entry config.Langu
 	// versions must correspond file-for-file, never borrow each other's assets.
 	langOpts.CheckStaticParity = true
 	langOpts.PageFilter = makeLanguagePageFilter(code, defaultCode, isDefault, lang)
+	langOpts.snapshotLang = code
 
 	return languageSpec{code: code, isDefault: isDefault, urlPrefix: urlPrefix, opts: langOpts}
 }

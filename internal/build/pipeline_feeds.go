@@ -185,7 +185,9 @@ func (p *pipeline) renderSearchIndex() {
 // is at defaults — see ADR 0001 §3 ("甚至更好登记簿").
 func (p *pipeline) renderAIOutputs() {
 	if p.cfg.AI.LlmsTxt {
-		if err := output.GenerateLlmsTxt(p.opts.OutputDir, p.opts.SourceDir, p.cfg); err != nil {
+		// Written through the Writer so the file is recorded like any other
+		// output (a direct os.WriteFile would be invisible to the snapshot).
+		if err := output.GenerateLlmsTxtWith(p.writer.WriteBytesPath, p.opts.SourceDir, p.cfg); err != nil {
 			p.logf("  WARN: llms.txt: %v\n", err)
 		}
 	}
@@ -196,7 +198,7 @@ func (p *pipeline) renderAIOutputs() {
 		// would leak unpublished content to the public and to AI crawlers.
 		// IncludeFuture / IncludeExpired are schedule-based filters, not
 		// dev-preview flags, so they are honored as configured.
-		if err := output.GenerateContentAPI(p.opts.OutputDir, p.site, p.cfg,
+		if err := output.GenerateContentAPIWith(p.writer.WriteBytesPath, p.site, p.cfg,
 			false, p.opts.IncludeFuture, p.opts.IncludeExpired, p.now); err != nil {
 			p.logf("  WARN: content api: %v\n", err)
 		}
