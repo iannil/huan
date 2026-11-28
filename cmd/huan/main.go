@@ -26,8 +26,8 @@ func init() {
 	rootCmd.PersistentFlags().StringVarP(&sourceDir, "source", "s", ".", "source directory containing huan.yaml and content/")
 }
 
-func main() {
-
+// newBuildCmd returns the `build` command with all of its flags.
+func newBuildCmd() *cobra.Command {
 	buildCmd := &cobra.Command{
 		Use:   "build",
 		Short: "Build the site",
@@ -42,6 +42,11 @@ func main() {
 	buildCmd.Flags().Bool("timings", false, "report build stage durations")
 	buildCmd.Flags().Bool("minify", false, "minify output (overrides config)")
 	buildCmd.Flags().String("plugins", "", "path to plugins directory (overrides sourceDir/plugins/)")
+	return buildCmd
+}
+
+func main() {
+	buildCmd := newBuildCmd()
 
 	// serveCmd is the deprecated alias for devCmd.
 	// Kept for backward compatibility; removed in the next major version.
@@ -123,6 +128,23 @@ func runBuild(cmd *cobra.Command, args []string) (buildErr error) {
 		return nil
 	})
 
+	parallelLanguages := os.Getenv("HUAN_PARALLEL_LANGS") == "1"
+	var snap *buildSnapshot
+	if reg != nil {
+		snap = startBuildSnapshot(cmd, timings, buildSnapshotInput{
+			cfg:        cfg,
+			reg:        reg,
+			themeMgr:   themeMgr,
+			pluginsDir: pluginsDir,
+			sourceDir:  sourceDir,
+			outputDir:  outputDir,
+			params:     buildSnapshotParams(includeDrafts, includeFuture, includeExpired, baseURLOverride, minifyOverride),
+			parallel:   cfg.IsMultiLanguage() && parallelLanguages,
+		})
+	}
+	// Runs after the image pipeline on every return path, with its result.
+	defer func() { snap.Finish(buildErr) }()
+
 	markdownCache := commandMarkdownCache(cmd, timings)
 	defer func() { pruneCommandCache(cmd, markdownCache, timings); markdownCache.Close() }()
 
@@ -143,7 +165,8 @@ func runBuild(cmd *cobra.Command, args []string) (buildErr error) {
 			MinifyOverride:    minifyOverride,
 			PluginRegistry:    reg,
 			ThemeManager:      themeMgr,
-			ParallelLanguages: os.Getenv("HUAN_PARALLEL_LANGS") == "1",
+			ParallelLanguages: parallelLanguages,
+			Snapshot:          snap.Session(),
 		})
 		if err != nil {
 			return err
@@ -170,6 +193,7 @@ func runBuild(cmd *cobra.Command, args []string) (buildErr error) {
 		MinifyOverride:  minifyOverride,
 		PluginRegistry:  reg,
 		ThemeManager:    themeMgr,
+		Snapshot:        snap.Session(),
 	})
 	if err != nil {
 		return err

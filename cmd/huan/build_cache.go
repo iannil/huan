@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -18,13 +19,30 @@ const markdownDiskCacheBytes = 512 << 20
 func addBuildCacheFlags(cmd *cobra.Command) {
 	cmd.Flags().Bool("noCache", false, "disable reusable build caches")
 	cmd.Flags().String("cacheDir", "", "build cache root (default: $HUAN_HOME/cache)")
+	cmd.Flags().Bool("full", false, "force a full build, ignoring the previous build snapshot")
 }
 
-var executableNamespace = sync.OnceValues(func() (string, error) {
+// executableHash is the SHA-256 hex digest of the running executable. It
+// covers renderer code, dependencies and toolchain, so a rebuilt executable
+// never reuses results (markdown cache, build snapshot) of an older one.
+var executableHash = sync.OnceValues(func() (string, error) {
 	path, err := os.Executable()
 	if err != nil {
 		return "", err
 	}
+	return fileSHA256(path)
+})
+
+func executableNamespace() (string, error) {
+	hash, err := executableHash()
+	if err != nil {
+		return "", err
+	}
+	return "markdown-v1-" + hash, nil
+}
+
+// fileSHA256 returns the SHA-256 hex digest of the file at path.
+func fileSHA256(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -34,10 +52,8 @@ var executableNamespace = sync.OnceValues(func() (string, error) {
 	if _, err = io.Copy(hash, f); err != nil {
 		return "", err
 	}
-	// Includes renderer code, dependencies and toolchain. Rebuilding a changed
-	// executable cannot reuse results from an older renderer implementation.
-	return fmt.Sprintf("markdown-v1-%x", hash.Sum(nil)), nil
-})
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
 
 func commandMarkdownCache(cmd *cobra.Command, timings *build.Timings) *build.MarkdownCache {
 	disabled, _ := cmd.Flags().GetBool("noCache")
