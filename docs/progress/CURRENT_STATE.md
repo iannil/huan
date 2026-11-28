@@ -135,6 +135,13 @@
 
 ---
 
+### 3.15 基于快照的增量构建（2026-11-28，分支 `feat/incremental-build-snapshot`，**待验收、未合入**）
+
+- `build` / `dev` 仍完整渲染，但只落盘与上次快照不同的文件；`dev` 原地重建并加请求闸门。新增 `--full`、`--noSnapshot`、`build --verify`；插件增量接口 `pkg/plugin.IncrementalPostBuildHook`，四个自带输出插件已适配。
+- 代码在无 Go 工具链的环境中写成，**未编译、未运行**；只经过逐任务与整分支的读码评审。验收步骤见[进展文档](2026-11-28-incremental-build-snapshot.md)，变更与限制见[验收报告](../reports/2026-11-28-incremental-build-snapshot-verification.md)。
+
+---
+
 ## 四、Daemon 运行时能力栈
 
 ```

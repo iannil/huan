@@ -1,7 +1,7 @@
 # MEMORY — huan 项目长期记忆
 
 > 维护规则：当检测到有意义信息（用户偏好 / 关键决策 / 项目上下文变化）时智能合并；过期信息主动更新或删除。
-> 最近更新：2026-09-01（文档同步 v0.8.0：补构建健壮性批次报告，CURRENT_STATE/INDEX 更新，bs-002/双后缀确认已修复 25c801b）
+> 最近更新：2026-11-28（新增「基于快照的增量构建」小节：分支待验收、未编译）
 
 ## 用户偏好
 
@@ -165,3 +165,24 @@
 - huan 的 toc/CSV 输出目录自 v0.12.5 起由站点 `huan.yaml` 的 `tocDir` / `csvOutputDir` 决定；v0.12.4 及更早硬编码 `developer/`，下游站点即使写了配置也不生效。
 - 下游升级不能只更新 PATH 里的主程序：zhurongshuo 用 `scripts/check_huan_install.py` 按 deploy.yml 容器 tag 校验版本，必须用 `scripts/install_huan.py --source <干净 tag checkout>` 重装 `~/.huan/releases/v<版本>` 完整 bundle（主程序 + 全部插件 + manifest）。
 - `.github/workflows/deploy.yml` 本身是 zhurongshuo `deployment_receipt.py` 的输入：只改 pin 不重建站点会让 CI 的 receipt 校验失败；升级必须整跑一次 `deploy.sh`（步骤 5 重新写 receipt）。
+
+### 2026-11-28 基于快照的增量构建（阶段一，分支 `feat/incremental-build-snapshot`，待验收、未合入）
+
+- **状态**：代码在无 Go 工具链的 Parallels Linux 虚拟机里写成，用户决定不装 Go，**未编译、未运行**；只经过逐任务和整分支的读码评审。验收要在 Mac 上按 `docs/progress/2026-11-28-incremental-build-snapshot.md` 的命令清单跑。在那之前不能说功能可用，也没有任何性能数字。
+- **做法（方案 C）**：每次仍完整渲染，写盘器按内容哈希与快照比对，只写变化的、删多余的，插件只处理变化的文件。阶段二（方案 B，按记录的依赖跳过渲染）未开始，需另行设计。
+- **用户定的原则**：增量结果须与干净全量逐字节一致并可对拍（`build --verify`）；拿不准退回全量；快照存目标站点根 `.huan/snapshots/`；dev 浏览器只在重建完成后刷新，不读旧版本或新旧混合。
+- **关键位置**：`internal/build/snapshot`（快照、判定、核对、会话、比对）；`internal/output/recorder.go`；`internal/build/pipeline_incremental.go`；`pkg/plugin/hook.go` 的 `IncrementalPostBuildHook`；`cmd/huan/build_snapshot.go` / `build_verify.go` / `dev_rebuild.go`；`internal/dev/gate.go`。
+- **开关与输出**：`--full`、`--noSnapshot`、`--noCache`（连同其他缓存一起关）、`build --verify [--known-instability]`；摘要行 `Snapshot: mode=… reason=… written=… skipped=… removed=…` 或 `Snapshot: disabled reason=…`。
+- **一直全量的情况**：图片处理插件、主题钩子、`cleanPublishDir: false`、发布目录即源目录、语言并行、插件未实现增量接口、插件 `.so` 文件名与自报名字不符合约定。
+- **使用方站点须知**：`.huan/` 必须在 `.gitignore` 里；站点专属插件要实现增量接口才有提速。
+
+## 经验教训（2026-11-28 增量构建）
+
+- **同一输出路径可能在一次构建里被写两次**（主题与项目的同名静态文件、重复 slug）。任何「与上次相同就跳过」的机制，都必须规定「本次写过一次之后每次都写」。
+- **绕过写盘器的直接写盘对增量机制不可见**（当时的 `api/*.json`、`llms.txt`）。新增产物一律经 `output.Writer`。
+- **macOS 默认文件系统不区分大小写**：只改大小写的重命名，新旧路径是同一个文件，「删除旧路径」会删掉刚写的内容。删除前要用 `os.SameFile` 确认。
+- **大小 + 修改时间不能单独作为「未变化」的依据**：同一时间刻度内的等长修改发现不了，共享目录的时间精度只有 1–2 秒。离构建开始太近的时间戳不可信。
+- **「失败后不保存状态」要逐条落实**：写盘失败、渲染出错、钩子报错、崩溃、对拍失败，设计里写了也可能没有任何任务去实现，需要专门核对。
+- **dev 闸门必须在每次文件事件时关闭**，不能只在一连串保存的第一次关闭，否则已经读过旧文件的重建会放行。
+- **没有编译器时，跨任务的签名漂移是最大风险**：每个任务由不同的执行者写成，评审要专门核对跨包调用。
+

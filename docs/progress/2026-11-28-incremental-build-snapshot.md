@@ -44,7 +44,9 @@
 | 8 | 适配四个自带插件 | `fa45275` | 通过 |
 | 9 | `build --verify` | `495b879` | 通过 |
 | 10 | dev 请求闸门与原地重建 | `4d27f68` `febb661` | 返工 1 轮后通过 |
-| 11 | 差分测试套件、基准脚本、RUNBOOK | `7827d61` 及后续 | 见验收报告 |
+| 11 | 差分测试套件、基准脚本、RUNBOOK | `7827d61` `cadc114` | 返工 1 轮后通过 |
+| — | 整分支评审后的统一修复 | `cccf3e2` `bf5fda8` `038501b` | 见下文 |
+| — | 统一修复之后的补修 | `b4e63d8` | 见下文 |
 
 ## 评审中发现并已修的问题（按任务）
 
@@ -58,7 +60,7 @@
 
 ### 整分支评审后的最终修复（2026-11-28 16:30+08:00，未编译、未运行）
 
-完整说明见 `.superpowers/sdd/2026-11-28-incremental-build-snapshot/final-fix-report.md`。
+整分支评审的结论与遗留项见[验收报告](../reports/2026-11-28-incremental-build-snapshot-verification.md)。
 
 - **C1**：大小写不敏感的文件系统上，只改大小写的重命名（`Robots.txt` → `robots.txt`）会让删除旧文件时删掉本次刚写的唯一副本。删除前改为比对是否同一文件，是则保留并作废本次快照（下次全量）；钩子后发现本次产出的文件消失时一律不保存快照，增量模式下构建直接报错。
 - **I1**：修改时间距构建开始 2 秒以内的条目改存 `-1`，下次必定重算哈希；同一路径有多个静态来源时源文件时间也存 `-1`。代价：上一次写过的文件在下一次构建开头会被重算一次哈希。
@@ -69,6 +71,15 @@
 - **I8**：`build` / `dev` 新增 `--noSnapshot`，只关快照不关其他缓存。
 - **M1**：一个语言写进另一个语言目录、且该语言自己没有再写的文件，会让本次不保存快照（全量构建时它会被该语言的清理删掉）。
 - **M2–M7**：dev 每次重建开始时关闸门；dev 的插件身份只在 `.so` 的路径、大小、时间变化时重算；原子写入的临时文件按 umask 建权限；每个删除的路径各发一条结构化事件；带快照的写盘器不进 `PipelineCache`；dev 剥离全部条件请求头。
+
+### 统一修复之后的补修（2026-11-28 16:50+08:00，未编译、未运行）
+
+统一修复的复审发现它自己带进了四个问题，已在 `b4e63d8` 补修：
+
+- 快照包测试文件留下三个未使用的 import（会导致该包测试无法编译）。
+- 误删了十个原有的会话测试，已从修复前的版本恢复。
+- 新加的兜底把「写盘失败」误判为「产出后消失」并让构建报错退出。改为写盘器逐个文件通知会话写入失败；这类文件只打警告、不进快照、本次不保存快照。
+- 只有目录名大小写不同时（旧 `About/x.html`、新 `about/y.html`），新文件被当成插件生成的文件记录。改为扫描时发现同一文件的不同拼写就不记录，并作废本次快照。
 
 新增原因相关输出：`Snapshot: disabled reason=clean_disabled|image_processor|theme_hooks|parallel_languages|snapshot_locked`。
 
@@ -116,7 +127,10 @@ go test -race -count=3 -run 'TestDevRebuild' -v ./cmd/huan/
 go test -run '^$' -bench 'BenchmarkWriteStringFile|BenchmarkWriterDirectories' -benchmem ./internal/output/
 go test -run '^$' -bench BenchmarkSaveLoad9000 ./internal/build/snapshot/     # 设计目标：读写合计 < 20ms
 
-# 7. 真实站点
+# 7. 大小写重名（必须在 APFS 上跑，确认不是 SKIP）
+go test -run 'RemoveStaleSkipsCaseAlias|RacyMtime|TwoWriters' -v ./internal/build/snapshot/
+
+# 8. 真实站点
 cd ../zhurongshuo
 /tmp/huan-new build                    # 第一次：mode=full reason=no_snapshot
 /tmp/huan-new build                    # 第二次：期望 mode=incremental；若仍是 full，看 reason
@@ -125,7 +139,7 @@ cd ../zhurongshuo
 /tmp/huan-new build --verify --known-instability <同上> --timings
 ```
 
-第 7 步里如果第二次仍是 `mode=full`，原因码说明了为什么，常见的几种：
+第 8 步里如果第二次仍是 `mode=full`，原因码说明了为什么，常见的几种：
 
 | 原因码 | 含义 | 处理 |
 |---|---|---|
@@ -133,6 +147,7 @@ cd ../zhurongshuo
 | `theme_hooks` | 主题实现了渲染前后钩子 | 一直全量 |
 | `image_processor` | 启用了图片处理插件 | 一直全量 |
 | `config_changed` 每次都出现 | 配置序列化的键顺序不稳定（YAML 库行为未能在本机核实） | 把输出发回，需要修 |
+| `Snapshot: disabled reason=snapshot_locked` | 站点所在文件系统不支持文件锁（共享目录、网络盘） | 把站点放在本地磁盘 |
 | 没有 `Snapshot:` 行且有告警 | 某个插件的 `.so` 文件名与其自报名字不符合约定 | 见下文遗留项 |
 
 性能数字用 `scripts/bench-build.py`（默认给支持的二进制加 `--full`，保持与基线同口径；加 `--incremental` 专测增量）和 `scripts/bench-dev.py` 测，同时记录 load1。
@@ -145,7 +160,7 @@ cd ../zhurongshuo
 
 ## 验收
 
-- [ ] 「待 Mac 运行」第 1–6 步全部通过
+- [ ] 「待 Mac 运行」第 1–7 步全部通过
 - [ ] zhurongshuo 上第二次构建为 `mode=incremental`，`--verify` 输出 `Verify: OK`
 - [ ] 回放最近若干次真实提交，每步 `--verify` 通过
 - [ ] `bench-build.py` / `bench-dev.py` 前后中位数与 load1 记录进验收报告

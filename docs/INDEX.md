@@ -16,6 +16,8 @@
 
 | 文档 | 说明 | 状态 |
 |------|------|------|
+| [`reports/2026-11-28-incremental-build-snapshot-verification.md`](reports/2026-11-28-incremental-build-snapshot-verification.md) | 基于快照的增量构建（阶段一）：变更、已知限制、待填的验收记录 | 待验收（代码未编译） |
+| [`progress/2026-11-28-incremental-build-snapshot.md`](progress/2026-11-28-incremental-build-snapshot.md) | 增量构建：任务与提交、评审中修掉的问题、待 Mac 运行的命令清单 | 待验收 |
 | [`reports/2026-09-23-build-dev-performance-verification.md`](reports/2026-09-23-build-dev-performance-verification.md) | build/dev 持续性能优化：最终实测、内存代价与兼容验收 | 验收通过 |
 | [`progress/2026-09-23-build-dev-performance-goal.md`](progress/2026-09-23-build-dev-performance-goal.md) | build/dev 持续性能目标：实验记录，源码验收完成 | 待提交 |
 | [`reports/completed/2026-09-23-build-dev-performance.md`](reports/completed/2026-09-23-build-dev-performance.md) | build/dev 性能第一批：Markdown 缓存、变更队列、共享输入、后台清理；实测与验收 | 完成 |
