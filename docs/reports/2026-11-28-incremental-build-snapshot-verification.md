@@ -1,6 +1,6 @@
 # 基于快照的增量构建（阶段一）验收报告
 
-> 状态：**Mac 自动化验证与基准实测已完成**（剩余浏览器手动验收点与近期提交回放待确认）。
+> 状态：**Mac 自动化验证与基准实测已完成**（近期提交回放已通过；剩余 dev 的三个浏览器手动验收点）。
 > 时间：2026-11-28 17:12+08:00  ·  分支：`feat/incremental-build-snapshot`（基于 `master` `6366be3`）
 > 设计：[`docs/superpowers/specs/2026-11-28-incremental-build-snapshot-design.md`](../superpowers/specs/2026-11-28-incremental-build-snapshot-design.md)
 > 计划：[`docs/superpowers/plans/2026-11-28-incremental-build-snapshot.md`](../superpowers/plans/2026-11-28-incremental-build-snapshot.md)
@@ -101,6 +101,19 @@ $ scripts/bench-build.py（zhurongshuo，master 6366be3 vs 本分支，rounds=3�
 $ scripts/bench-dev.py（zhurongshuo 去 drafts/ 副本，master 6366be3 vs 本分支，2×3 轮，load1=6.19→6.77）
 - save-to-HTTP 中位数（含 400ms 防抖）：baseline 2.865s vs optimized 1.903s（-0.962s / -33.6%；rebuild 本身约 2.46s → 1.50s，约 -39%）
 ```
+
+### 近期提交回放（2026-11-28 17:20+08:00，Mac）
+
+`python3 scripts/replay-verify.py --site <zhurongshuo> --bin /tmp/huan-new --plugins release/plugins --commits 20`，load1 3.34 → 6.28。
+
+- 共 21 步（20 个源码提交 + 1 次无改动重建）：18 步增量、2 步全量、1 步失败。
+- 成功的 20 步全部 `Verify: OK`，无豁免路径。其中包含一次删除 84 个文件、多次改动约 300 个文件的提交。
+- 失败的一步（`cccb8118b6`）是该历史提交自身的 frontmatter 有 YAML 语法错误，构建在加载内容时报错退出，与增量无关。紧接着的一步识别出 `previous_build_incomplete`，退回全量并通过对拍，顺带验证了构建失败后的恢复路径。
+- 每步耗时约 5.4s，其中包含对拍用的那次全量构建，不能当作增量构建的耗时。
+
+**无改动时每次仍被重写的文件**：`en/general/paper/index.html`、`en/general/paper/formalization/index.html`、`en/general/paper/theoretical/index.html`。原因是英文站点对这三个路径各有两个内容不同的静态来源：共享的 `static/general/paper/…` 先被拷进英文输出，再被 `static/en/general/paper/…` 覆盖。快照只记最后一次写入，所以第一次写入与快照不同而落盘，第二次按「写过一次就必须每次都写」的规则跟着落盘。结果正确，代价是每次多写这三个文件。如果当初没有这条规则，英文站点会留下共享版本的内容。
+
+摘要行显示 `written=4`，按修改时间只找到上述 3 个文件，差的那一个尚未解释。
 
 手动验收点：
 
