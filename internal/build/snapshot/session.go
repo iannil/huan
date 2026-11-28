@@ -5,9 +5,25 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 )
+
+// racyWindowNS is how close to the start of a build a file's mtime may be
+// before the snapshot stops trusting it. File systems with a coarse
+// timestamp tick (HFS+, FAT, SMB and shared folders: 1-2 s) can give a file
+// rewritten within one tick of the recorded stat the same size and mtime, so
+// such an mtime is saved as unknownModNS and the next build hashes the file.
+const racyWindowNS = 2_000_000_000
+
+// unknownModNS is the ModNS/SrcModNS saved for a racy mtime. It never equals
+// a real mtime, so the size+mtime fast paths always fall back to hashing.
+const unknownModNS = -1
+
+// nowNS is the session clock; tests replace it.
+var nowNS = func() int64 { return time.Now().UnixNano() }
 
 // SessionOptions configures Open.
 type SessionOptions struct {
@@ -33,16 +49,19 @@ type fileState struct {
 
 // outputRecord is what this run produced at one publish-root path. Source and
 // hashes are those of the last Check call for the path.
+// staticWrites counts the CheckStatic calls for the path this run; with more
+// than one writer the saved source stat describes only the last.
 type outputRecord struct {
-	lang     string
-	source   Source
-	coreHash Hash
-	srcSize  int64
-	srcModNS int64
-	written  bool // some Check call for the path returned write=true this run
-	scanned  bool // final holds the on-disk state after hooks
-	dropped  bool // the file no longer existed when hooks had run
-	final    fileState
+	lang         string
+	source       Source
+	coreHash     Hash
+	srcSize      int64
+	srcModNS     int64
+	staticWrites int
+	written      bool // some Check call for the path returned write=true this run
+	scanned      bool // final holds the on-disk state after hooks
+	dropped      bool // the file no longer existed when hooks had run
+	final        fileState
 }
 
 // Session decides, for one build, which output files may be left untouched
@@ -55,6 +74,7 @@ type Session struct {
 	reason      Reason
 	incremental bool
 	disabled    bool
+	startNS     int64           // nowNS() when Open started, before any stat
 	prev        *Snapshot       // read-only after Open; nil unless incremental
 	untrusted   map[string]bool // read-only after Open
 
@@ -152,6 +172,7 @@ func newSession(opts SessionOptions) *Session {
 		opts:        opts,
 		publishDir:  absClean(opts.PublishDir),
 		logf:        logf,
+		startNS:     nowNS(),
 		untrusted:   map[string]bool{},
 		langs:       map[string]*LangSession{},
 		produced:    map[string]*outputRecord{},
@@ -266,6 +287,19 @@ func (s *Session) Stats() Stats {
 	return st
 }
 
+// RemovedPaths returns the publish-root-relative paths RemoveStale deleted
+// this run, sorted.
+func (s *Session) RemovedPaths() []string {
+	s.mu.Lock()
+	paths := make([]string, 0, len(s.removedKeys))
+	for key := range s.removedKeys {
+		paths = append(paths, key)
+	}
+	s.mu.Unlock()
+	sort.Strings(paths)
+	return paths
+}
+
 // Result is the snapshot saved by a successful Finish, or nil.
 func (s *Session) Result() *Snapshot {
 	s.mu.Lock()
@@ -285,7 +319,17 @@ func (s *Session) Finish(buildErr error) error {
 	}
 	s.finished = true
 	skip := s.disabled || buildErr != nil || s.hookFailed
+	var stranded string
+	if !skip {
+		if key, writer, owner, ok := s.strandedCrossLangLocked(); ok {
+			stranded = fmt.Sprintf("snapshot: language %q wrote %s inside the output dir of language %q, which did not write it; a full build would drop it, so no snapshot is saved and the next build will be full", writer, key, owner)
+			skip = true
+		}
+	}
 	s.mu.Unlock()
+	if stranded != "" {
+		s.logf("%s", stranded)
+	}
 	if skip {
 		return nil
 	}
@@ -350,15 +394,18 @@ func (s *Session) skippableLocked(code, key string, src Source) *Entry {
 	return pe
 }
 
-// recordLocked stores the outcome of a Check call. Once written, a path stays
-// written for the rest of the run.
-func (s *Session) recordLocked(code, key string, src Source, h Hash, srcSize, srcModNS int64, write bool) {
+// recordLocked stores the outcome of a Check call of l. Once written, a path
+// stays written for the rest of the run.
+func (s *Session) recordLocked(l *LangSession, key string, src Source, h Hash, srcSize, srcModNS int64, write bool) {
 	rec := s.produced[key]
 	if rec == nil {
 		rec = &outputRecord{}
 		s.produced[key] = rec
 	}
-	rec.lang = code
+	if src == SourceStatic {
+		rec.staticWrites++
+	}
+	rec.lang = l.code
 	rec.source = src
 	rec.coreHash = h
 	rec.srcSize = srcSize
@@ -366,6 +413,38 @@ func (s *Session) recordLocked(code, key string, src Source, h Hash, srcSize, sr
 	rec.written = rec.written || write
 	rec.scanned = false
 	rec.dropped = false
+}
+
+// strandedCrossLangLocked finds a path whose last writer this run is not the
+// language that owns it (the registered language with the longest output-dir
+// prefix containing it). A full build cleans each language's output dir when
+// that language builds, so a file another language left there survives only
+// if the owner wrote it again; an incremental build would keep it. Such a
+// run must not save a snapshot. It returns the smallest such key.
+func (s *Session) strandedCrossLangLocked() (key, writer, owner string, found bool) {
+	for k, rec := range s.produced {
+		o, ok := s.ownerLocked(k)
+		if !ok || o == rec.lang || (found && k >= key) {
+			continue
+		}
+		key, writer, owner, found = k, rec.lang, o, true
+	}
+	return key, writer, owner, found
+}
+
+// ownerLocked returns the code of the tracked language whose output dir is
+// the longest prefix of key.
+func (s *Session) ownerLocked(key string) (string, bool) {
+	owner, best := "", -1
+	for code, o := range s.langs {
+		if !o.valid || len(o.prefix) <= best {
+			continue
+		}
+		if o.prefix == "" || strings.HasPrefix(key, o.prefix+"/") {
+			owner, best = code, len(o.prefix)
+		}
+	}
+	return owner, best >= 0
 }
 
 // keyOf maps a path relative to the language's output dir to a publish-root
@@ -415,7 +494,7 @@ func (l *LangSession) CheckCore(relPath string, contentHash [32]byte) (write boo
 	defer s.mu.Unlock()
 	pe := s.skippableLocked(l.code, key, SourceCore)
 	write = pe == nil || pe.CoreHash != h
-	s.recordLocked(l.code, key, SourceCore, h, 0, 0, write)
+	s.recordLocked(l, key, SourceCore, h, 0, 0, write)
 	return write
 }
 
@@ -430,7 +509,7 @@ func (l *LangSession) CheckStatic(relPath string, srcSize, srcModNS int64, hash 
 	if !ok {
 		return true, nil
 	}
-	if s.skipStaticByStat(l.code, key, srcSize, srcModNS) {
+	if l.skipStaticByStat(key, srcSize, srcModNS) {
 		return false, nil
 	}
 	sum, err := hash()
@@ -442,20 +521,22 @@ func (l *LangSession) CheckStatic(relPath string, srcSize, srcModNS int64, hash 
 	defer s.mu.Unlock()
 	pe := s.skippableLocked(l.code, key, SourceStatic)
 	write = pe == nil || pe.CoreHash != h
-	s.recordLocked(l.code, key, SourceStatic, h, srcSize, srcModNS, write)
+	s.recordLocked(l, key, SourceStatic, h, srcSize, srcModNS, write)
 	return write, nil
 }
 
 // skipStaticByStat records a skip without hashing when the source file's size
-// and mtime equal the previous build's.
-func (s *Session) skipStaticByStat(code, key string, srcSize, srcModNS int64) bool {
+// and mtime equal the previous build's. A racy previous mtime is saved as
+// unknownModNS and never matches.
+func (l *LangSession) skipStaticByStat(key string, srcSize, srcModNS int64) bool {
+	s := l.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	pe := s.skippableLocked(code, key, SourceStatic)
+	pe := s.skippableLocked(l.code, key, SourceStatic)
 	if pe == nil || pe.SrcSize != srcSize || pe.SrcModNS != srcModNS {
 		return false
 	}
-	s.recordLocked(code, key, SourceStatic, pe.CoreHash, srcSize, srcModNS, false)
+	s.recordLocked(l, key, SourceStatic, pe.CoreHash, srcSize, srcModNS, false)
 	return true
 }
 

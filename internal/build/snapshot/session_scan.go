@@ -9,8 +9,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"unicode/utf8"
 )
 
 // writerTempPrefix names the temp files internal/output uses for atomic
@@ -30,11 +33,18 @@ type scanJob struct {
 // run, prunes directories that became empty and returns the removed paths
 // relative to the output dir, sorted. It does nothing outside incremental
 // mode.
+//
+// A stale path that is the same file as a path produced this run (the file
+// system folds case or Unicode normalization, so "Robots.txt" still opens
+// the new "robots.txt") is never removed: that would delete the new output.
+// The session is invalidated instead, so the next build is full and writes
+// the file under its new name.
 func (l *LangSession) RemoveStale() (removed []string, err error) {
 	s := l.s
 	if !s.incremental || !l.valid {
 		return nil, nil
 	}
+	aliases := &aliasIndex{s: s}
 	var dirs []string
 	for _, key := range l.staleKeys() {
 		rel, _ := l.relOf(key)
@@ -45,6 +55,11 @@ func (l *LangSession) RemoveStale() (removed []string, err error) {
 			s.logf("snapshot: stale entry %s is a directory; left in place", key)
 			continue
 		case lerr == nil:
+			if produced, ok := aliases.find(key, info); ok {
+				s.logf("snapshot: stale entry %s is the same file as %s produced this run (case or Unicode alias); kept, and the next build will be full", key, produced)
+				s.Invalidate()
+				continue
+			}
 			if rerr := os.Remove(full); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
 				err = fmt.Errorf("snapshot: remove stale %s: %w", key, rerr)
 			}
@@ -67,6 +82,91 @@ func (l *LangSession) RemoveStale() (removed []string, err error) {
 	s.removed += len(removed)
 	s.mu.Unlock()
 	return removed, err
+}
+
+// aliasIndex finds, among the paths produced this run by any language, one
+// that is the same file as a stale path. Candidates are bounded by parent
+// directory: case folding and Unicode normalization never change the number
+// of path elements, and for ASCII-only parents they reduce to an ASCII
+// case-insensitive comparison. Non-ASCII parents fall back to every produced
+// path of the same depth. Lstat results are cached. It is built on first use
+// and used by one goroutine.
+type aliasIndex struct {
+	s        *Session
+	built    bool
+	byParent map[string][]string    // lower-cased ASCII parent -> produced keys
+	nonASCII map[int][]string       // depth -> produced keys with a non-ASCII parent
+	byDepth  map[int][]string       // depth -> every produced key
+	stats    map[string]fs.FileInfo // Lstat of produced keys; nil when missing
+}
+
+func (a *aliasIndex) build() {
+	a.built = true
+	a.byParent = map[string][]string{}
+	a.nonASCII = map[int][]string{}
+	a.byDepth = map[int][]string{}
+	a.stats = map[string]fs.FileInfo{}
+	a.s.mu.Lock()
+	keys := make([]string, 0, len(a.s.produced))
+	for key := range a.s.produced {
+		keys = append(keys, key)
+	}
+	a.s.mu.Unlock()
+	sort.Strings(keys)
+	for _, key := range keys {
+		parent, depth := path.Dir(key), strings.Count(key, "/")
+		a.byDepth[depth] = append(a.byDepth[depth], key)
+		if isASCII(parent) {
+			lower := strings.ToLower(parent)
+			a.byParent[lower] = append(a.byParent[lower], key)
+		} else {
+			a.nonASCII[depth] = append(a.nonASCII[depth], key)
+		}
+	}
+}
+
+// find returns a produced key whose file is the same file as info, the
+// Lstat of the stale path key.
+func (a *aliasIndex) find(key string, info fs.FileInfo) (string, bool) {
+	if !a.built {
+		a.build()
+	}
+	parent, depth := path.Dir(key), strings.Count(key, "/")
+	var lists [][]string
+	if isASCII(parent) {
+		lists = [][]string{a.byParent[strings.ToLower(parent)], a.nonASCII[depth]}
+	} else {
+		lists = [][]string{a.byDepth[depth]}
+	}
+	for _, list := range lists {
+		for _, cand := range list {
+			if ci := a.lstat(cand); ci != nil && os.SameFile(info, ci) {
+				return cand, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (a *aliasIndex) lstat(key string) fs.FileInfo {
+	if info, ok := a.stats[key]; ok {
+		return info
+	}
+	info, err := os.Lstat(a.s.fullPath(key))
+	if err != nil {
+		info = nil
+	}
+	a.stats[key] = info
+	return info
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
 
 // staleKeys returns, sorted, the previous core/static entries of this
@@ -253,20 +353,32 @@ func (l *LangSession) Delta() (changed, removed []string) {
 
 // ScanAfterHooks records the final on-disk state of every path this language
 // produced and records every other regular file in its output dir (outside
-// other languages' files and dirs) as SourceDerived.
+// other languages' files and dirs) as SourceDerived. Files are hashed by a
+// bounded worker pool (SessionOptions.Workers).
+//
+// A produced path that is no regular file any more invalidates the session:
+// the publish dir lacks output a clean build has. An incremental build also
+// returns an error for it; a full build only saves no snapshot.
 func (l *LangSession) ScanAfterHooks() error {
 	s := l.s
 	if s.disabled || !l.valid {
 		return nil
 	}
-	for _, job := range l.producedJobs() {
-		st, exists, err := observeFile(s.fullPath(job.key), job)
-		if err != nil {
-			return err
+	jobs := l.producedJobs()
+	results := s.observeAll(jobs)
+	for i, job := range jobs {
+		r := results[i]
+		if r.err != nil {
+			return r.err
 		}
-		if !s.applyScan(l.code, job.key, st, exists) {
-			s.logf("snapshot: %s was produced but is no regular file after hooks; dropped from the snapshot", job.key)
+		if s.applyScan(l.code, job.key, r.st, r.exists) {
+			continue
 		}
+		s.Invalidate()
+		if s.incremental {
+			return fmt.Errorf("output %s vanished after stale removal or hooks; the next build will be full", job.key)
+		}
+		s.logf("snapshot: %s was produced but is no regular file after hooks; no snapshot will be saved", job.key)
 	}
 	found, err := l.walkOutput()
 	if err != nil {
@@ -410,26 +522,66 @@ func (l *LangSession) derivedJobs(found []string) []scanJob {
 }
 
 func (l *LangSession) hashDerived(jobs []scanJob) ([]*Entry, error) {
+	results := l.s.observeAll(jobs)
 	var entries []*Entry
-	for _, job := range jobs {
-		st, exists, err := observeFile(l.s.fullPath(job.key), job)
-		if err != nil {
-			return nil, err
+	for i, job := range jobs {
+		r := results[i]
+		if r.err != nil {
+			return nil, r.err
 		}
-		if !exists {
+		if !r.exists {
 			continue
 		}
 		entries = append(entries, &Entry{
 			Path:      job.key,
 			Lang:      l.code,
 			Source:    SourceDerived,
-			FinalHash: st.hash,
-			Size:      st.size,
-			ModNS:     st.modNS,
+			FinalHash: r.st.hash,
+			Size:      r.st.size,
+			ModNS:     r.st.modNS,
 			Ext:       job.ext,
 		})
 	}
 	return entries, nil
+}
+
+// observation is the outcome of observeFile for one scanJob.
+type observation struct {
+	st     fileState
+	exists bool
+	err    error
+}
+
+// observeAll runs observeFile for every job on a bounded worker pool. Each
+// worker writes only its own result slots; the caller applies them in job
+// order after all workers have finished, so the outcome is deterministic.
+func (s *Session) observeAll(jobs []scanJob) []observation {
+	results := make([]observation, len(jobs))
+	workers := s.opts.Workers
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+	}
+	if workers > len(jobs) {
+		workers = len(jobs)
+	}
+	next := make(chan int)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range next {
+				st, exists, err := observeFile(s.fullPath(jobs[i].key), jobs[i])
+				results[i] = observation{st: st, exists: exists, err: err}
+			}
+		}()
+	}
+	for i := range jobs {
+		next <- i
+	}
+	close(next)
+	wg.Wait()
+	return results
 }
 
 // setDerived replaces this language's derived entries.
@@ -528,8 +680,7 @@ func (s *Session) buildSnapshot() (*Snapshot, error) {
 				return nil, err
 			}
 			if !exists {
-				s.logf("snapshot: %s was produced but is missing at finish; dropped from the snapshot", key)
-				continue
+				return nil, fmt.Errorf("snapshot: %s was produced but is missing at finish", key)
 			}
 			rec.final = st
 		}
@@ -547,6 +698,10 @@ func (s *Session) buildSnapshot() (*Snapshot, error) {
 		if pe := s.prevEntry(key); pe != nil && pe.Source == rec.source {
 			e.Ext = pe.Ext
 		}
+		if rec.source == SourceStatic && rec.staticWrites > 1 {
+			// The source stat describes only the last of several writers.
+			e.SrcModNS = unknownModNS
+		}
 		entries[key] = e
 	}
 	for i := range derived {
@@ -560,5 +715,24 @@ func (s *Session) buildSnapshot() (*Snapshot, error) {
 			e.Unsettled = true
 		}
 	}
+	s.forgetRacyMtimes(entries)
 	return &Snapshot{Header: s.opts.Header, Entries: entries}, nil
+}
+
+// forgetRacyMtimes replaces every mtime within racyWindowNS of the session
+// start (or later) by unknownModNS. A file changed within one timestamp tick
+// of its recorded stat could keep the same size and mtime; the next build
+// must hash such a file instead of trusting its stat. VerifyDisk refreshes
+// ModNS once the hash matches, so only files touched around the previous
+// build are hashed again.
+func (s *Session) forgetRacyMtimes(entries map[string]*Entry) {
+	racyFrom := s.startNS - racyWindowNS
+	for _, e := range entries {
+		if e.ModNS >= racyFrom {
+			e.ModNS = unknownModNS
+		}
+		if e.Source == SourceStatic && e.SrcModNS >= racyFrom {
+			e.SrcModNS = unknownModNS
+		}
+	}
 }

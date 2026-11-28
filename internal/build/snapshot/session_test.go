@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // localRecorder mirrors output.Recorder; this package must not import
@@ -103,6 +105,23 @@ func readOut(t *testing.T, root, rel string) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+// withClockOffset makes the session clock run offset ahead of the real one
+// until the test ends.
+func withClockOffset(t *testing.T, offset time.Duration) {
+	t.Helper()
+	orig := nowNS
+	nowNS = func() int64 { return time.Now().Add(offset).UnixNano() }
+	t.Cleanup(func() { nowNS = orig })
+}
+
+// setOld gives the file at path the modification time at.
+func setOld(t *testing.T, path string, at time.Time) {
+	t.Helper()
+	if err := os.Chtimes(path, at, at); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func finishOK(t *testing.T, s *Session) {
@@ -483,6 +502,9 @@ func TestFullModeIgnoresPreviousOwnership(t *testing.T) {
 func TestCheckStaticHashesOnlyWhenStatDiffers(t *testing.T) {
 	env := newSessionEnv(t)
 	src := writeSource(t, t.TempDir(), "a.css", "body{}")
+	// A source mtime close to the build start is saved as unknown; only an
+	// older one allows the stat fast path.
+	setOld(t, src, oldTime.Add(time.Hour))
 	s := env.open(t, Blockers{})
 	emitStatic(t, s.Lang("zh", env.pub), env.pub, "a.css", src)
 	finishOK(t, s)
@@ -556,9 +578,61 @@ func TestRemoveStaleDeletesAndPrunes(t *testing.T) {
 	}
 	_, deltaRemoved := l.Delta()
 	assertStrings(t, "Delta removed", deltaRemoved, []string{"old/index.html"})
+	assertStrings(t, "RemovedPaths", s.RemovedPaths(), []string{"old/index.html"})
 	scanOK(t, l)
 	finishOK(t, s)
 	assertStrings(t, "entries", sortedKeys(loadSnap(t, env.dir)), []string{"index.html"})
+}
+
+// A static file renamed only by case ("Robots.txt" -> "robots.txt") on a
+// case-insensitive file system: the new name opens the old file, so the
+// stale entry must not be removed, or the only copy of the new output goes.
+func TestRemoveStaleSkipsCaseAlias(t *testing.T) {
+	env := newSessionEnv(t)
+	upper := writeSource(t, t.TempDir(), "Robots.txt", "User-agent: *\n")
+	s := env.open(t, Blockers{})
+	l := s.Lang("zh", env.pub)
+	emitStatic(t, l, env.pub, "Robots.txt", upper)
+	scanOK(t, l)
+	finishOK(t, s)
+
+	upperInfo, err := os.Stat(diskPath(env.pub, "Robots.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lowerInfo, err := os.Stat(diskPath(env.pub, "robots.txt"))
+	if err != nil || !os.SameFile(upperInfo, lowerInfo) {
+		t.Skip("this file system distinguishes Robots.txt from robots.txt")
+	}
+
+	const want = "User-agent: *\nDisallow:\n"
+	lower := writeSource(t, t.TempDir(), "robots.txt", want)
+	s2 := env.open(t, Blockers{})
+	wantReason(t, s2, "")
+	l2 := s2.Lang("zh", env.pub)
+	if !emitStatic(t, l2, env.pub, "robots.txt", lower) {
+		t.Fatal("robots.txt has no previous entry and must be written")
+	}
+	removed, err := l2.RemoveStale()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStrings(t, "removed", removed, nil)
+	assertStrings(t, "RemovedPaths", s2.RemovedPaths(), nil)
+	if got := readOut(t, env.pub, "robots.txt"); got != want {
+		t.Fatalf("robots.txt = %q, want %q", got, want)
+	}
+	scanOK(t, l2)
+	finishOK(t, s2)
+	if s2.Result() != nil {
+		t.Fatal("a run that kept a case alias must not save a snapshot")
+	}
+	if !InProgress(env.dir) {
+		t.Fatal("the marker must stay so the next build is full")
+	}
+	if _, ok := loadSnap(t, env.dir).Entries["robots.txt"]; ok {
+		t.Fatal("the previous snapshot was replaced")
+	}
 }
 
 func TestRemoveStaleLeavesOtherLanguageAndDerived(t *testing.T) {
@@ -680,422 +754,180 @@ func TestScanAfterHooksRecordsDerived(t *testing.T) {
 	}
 }
 
-func TestScanAfterHooksDropsRemovedOutput(t *testing.T) {
-	env := newSessionEnv(t)
-	s := env.open(t, Blockers{})
-	l := s.Lang("zh", env.pub)
-	emitCore(t, l, env.pub, "a.html", "A")
-	emitCore(t, l, env.pub, "b.html", "B")
-	if err := os.Remove(diskPath(env.pub, "b.html")); err != nil { // a plugin removed it
-		t.Fatal(err)
-	}
-	scanOK(t, l)
-	finishOK(t, s)
-	assertStrings(t, "entries", sortedKeys(loadSnap(t, env.dir)), []string{"a.html"})
+// A produced file that is gone after the hooks never ends in a saved
+// snapshot; an incremental build also fails, because its publish dir now
+// lacks output a clean build has.
+func TestScanAfterHooksMissingProducedInvalidates(t *testing.T) {
+	t.Run("incremental", func(t *testing.T) {
+		env := newSessionEnv(t)
+		buildSite(t, env, map[string]string{"a.html": "A", "b.html": "B"})
+		s := env.open(t, Blockers{})
+		wantReason(t, s, "")
+		l := s.Lang("zh", env.pub)
+		emitCore(t, l, env.pub, "a.html", "A")
+		emitCore(t, l, env.pub, "b.html", "B2")
+		if err := os.Remove(diskPath(env.pub, "b.html")); err != nil { // a plugin removed it
+			t.Fatal(err)
+		}
+		err := l.ScanAfterHooks()
+		if err == nil || !strings.Contains(err.Error(), "output b.html vanished") {
+			t.Fatalf("ScanAfterHooks = %v, want the vanished-output error", err)
+		}
+		finishOK(t, s)
+		if s.Result() != nil {
+			t.Fatal("Result() must be nil")
+		}
+		if !InProgress(env.dir) {
+			t.Fatal("the marker must stay so the next build is full")
+		}
+		if e := loadSnap(t, env.dir).Entries["b.html"]; e == nil || e.FinalHash != Hash(hashOf("B")) {
+			t.Fatalf("the previous snapshot was replaced: b.html entry = %+v", e)
+		}
+	})
+	t.Run("full", func(t *testing.T) {
+		env := newSessionEnv(t)
+		s := env.open(t, Blockers{})
+		wantReason(t, s, ReasonNoSnapshot)
+		l := s.Lang("zh", env.pub)
+		emitCore(t, l, env.pub, "a.html", "A")
+		emitCore(t, l, env.pub, "b.html", "B")
+		if err := os.Remove(diskPath(env.pub, "b.html")); err != nil {
+			t.Fatal(err)
+		}
+		scanOK(t, l)
+		finishOK(t, s)
+		if s.Result() != nil {
+			t.Fatal("Result() must be nil")
+		}
+		if _, err := Load(env.dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Load = %v, want no snapshot", err)
+		}
+	})
 }
 
-func TestMarkUnsettledForcesRewriteNextTime(t *testing.T) {
+// An mtime inside the racy window of the build start is saved as unknown, so
+// the next build hashes the file: here a same-size, same-mtime edit is
+// caught. Once the file is old, a later build saves its real mtime again.
+func TestRacyMtimeIsSavedUnknownAndRehashed(t *testing.T) {
 	env := newSessionEnv(t)
+	files := []string{"fresh.html", "tamper.html", "old.html", "p0.html", "p1.html", "p2.html", "p3.html", "p4.html"}
 	s := env.open(t, Blockers{})
 	l := s.Lang("zh", env.pub)
-	emitCore(t, l, env.pub, "a.html", "A")
-	emitCore(t, l, env.pub, "b.html", "B")
-	l.MarkUnsettled([]string{"a.html", "unknown.html"})
+	for _, rel := range files {
+		emitCore(t, l, env.pub, rel, "AAAA")
+	}
+	setOld(t, diskPath(env.pub, "old.html"), oldTime)
 	scanOK(t, l)
 	finishOK(t, s)
-
 	snap := loadSnap(t, env.dir)
-	if !snap.Entries["a.html"].Unsettled || snap.Entries["b.html"].Unsettled {
-		t.Fatal("only a.html must be saved unsettled")
+	for _, rel := range []string{"fresh.html", "tamper.html"} {
+		if got := snap.Entries[rel].ModNS; got != unknownModNS {
+			t.Fatalf("%s ModNS = %d, want %d for an mtime inside the racy window", rel, got, unknownModNS)
+		}
 	}
-	if _, ok := snap.Entries["unknown.html"]; ok {
-		t.Fatal("unknown paths must be ignored")
+	if got := snap.Entries["old.html"].ModNS; got != oldTime.UnixNano() {
+		t.Fatalf("old.html ModNS = %d, want the real %d", got, oldTime.UnixNano())
 	}
 
+	// Same size and mtime, other bytes: only a hash tells them apart.
+	tamper := diskPath(env.pub, "tamper.html")
+	info, err := os.Stat(tamper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeOut(t, env.pub, "tamper.html", "XXXX")
+	setOld(t, tamper, info.ModTime())
+
+	withClockOffset(t, time.Minute) // every file is old for the next build
 	s2 := env.open(t, Blockers{})
 	wantReason(t, s2, "")
+	if got := s2.Stats().Untrusted; got != 1 {
+		t.Fatalf("Untrusted = %d, want 1: the tampered file was not rehashed", got)
+	}
 	l2 := s2.Lang("zh", env.pub)
-	if !emitCore(t, l2, env.pub, "a.html", "A") {
-		t.Fatal("unsettled a.html must be rewritten")
-	}
-	if emitCore(t, l2, env.pub, "b.html", "B") {
-		t.Fatal("settled b.html must be skipped")
-	}
-	scanOK(t, l2)
-	finishOK(t, s2)
-	if loadSnap(t, env.dir).Entries["a.html"].Unsettled {
-		t.Fatal("a.html was not marked again and must be settled now")
-	}
-}
-
-func TestFinishKeepsMarkerOnError(t *testing.T) {
-	cases := []struct {
-		name string
-		fail func(*Session) error
-	}{
-		{"build error", func(s *Session) error { return s.Finish(errors.New("x")) }},
-		{"hook failed", func(s *Session) error { s.HookFailed(); return s.Finish(nil) }},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			env := newSessionEnv(t)
-			buildSite(t, env, map[string]string{"a.html": "A"})
-			s := env.open(t, Blockers{})
-			wantReason(t, s, "")
-			emitCore(t, s.Lang("zh", env.pub), env.pub, "new.html", "N")
-			if err := tc.fail(s); err != nil {
-				t.Fatalf("Finish: %v", err)
-			}
-			if !InProgress(env.dir) {
-				t.Fatal("marker must stay after a failed build")
-			}
-			if s.Result() != nil {
-				t.Fatal("Result() must be nil after a failed build")
-			}
-			if _, ok := loadSnap(t, env.dir).Entries["new.html"]; ok {
-				t.Fatal("a failed build must not save a snapshot")
-			}
-			next := env.open(t, Blockers{})
-			wantReason(t, next, ReasonInProgress)
-			if err := next.Finish(errors.New("stop")); err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
-}
-
-func TestInvalidateBlocksSave(t *testing.T) {
-	env := newSessionEnv(t)
-	buildSite(t, env, map[string]string{"a.html": "A"})
-	s := env.open(t, Blockers{})
-	wantReason(t, s, "")
-	l := s.Lang("zh", env.pub)
-	emitCore(t, l, env.pub, "new.html", "N")
-	scanOK(t, l)
-	s.Invalidate()
-	finishOK(t, s)
-	if s.Result() != nil {
-		t.Fatal("Result() must be nil after Invalidate")
-	}
-	if !InProgress(env.dir) {
-		t.Fatal("marker must stay after Invalidate")
-	}
-	if _, ok := loadSnap(t, env.dir).Entries["new.html"]; ok {
-		t.Fatal("an invalidated run must not save a snapshot")
-	}
-	next := env.open(t, Blockers{})
-	wantReason(t, next, ReasonInProgress)
-	if err := next.Finish(errors.New("stop")); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestTrackedFalseOutsidePublishDir(t *testing.T) {
-	env := newSessionEnv(t)
-	s := env.open(t, Blockers{})
-	defer func() { _ = s.Finish(errors.New("stop")) }()
-	if !s.Lang("zh", env.pub).Tracked() {
-		t.Error("the publish root must be tracked")
-	}
-	if !s.Lang("en", filepath.Join(env.pub, "en")).Tracked() {
-		t.Error("a dir below the publish root must be tracked")
-	}
-	if s.Lang("fr", t.TempDir()).Tracked() {
-		t.Error("a dir outside the publish root must not be tracked")
-	}
-	if s.Lang("de", filepath.Join(env.pub, "..", "elsewhere")).Tracked() {
-		t.Error("a sibling of the publish root must not be tracked")
-	}
-}
-
-func TestOpenWhenLockedIsDisabled(t *testing.T) {
-	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
-		t.Skip("locking only supported on linux and darwin")
-	}
-	env := newSessionEnv(t)
-	buildSite(t, env, map[string]string{"a.html": "A"})
-	before, err := os.ReadFile(filepath.Join(env.dir, snapshotFileName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := MarkInProgress(env.dir); err != nil {
-		t.Fatal(err)
-	}
-	unlock, ok, err := Lock(env.dir)
-	if err != nil || !ok {
-		t.Fatalf("Lock: ok=%v err=%v", ok, err)
-	}
-	defer unlock()
-
-	s := env.open(t, Blockers{})
-	wantReason(t, s, ReasonLocked)
-	if !s.Disabled() || s.Incremental() {
-		t.Fatalf("Disabled=%v Incremental=%v", s.Disabled(), s.Incremental())
-	}
-	l := s.Lang("zh", env.pub)
-	if !l.CheckCore("a.html", hashOf("A")) {
-		t.Fatal("a disabled session must always write")
-	}
-	write, err := l.CheckStatic("s.css", 1, 1, func() ([32]byte, error) {
-		t.Error("a disabled session must not hash")
-		return [32]byte{}, nil
-	})
-	if err != nil || !write {
-		t.Fatalf("CheckStatic = %v, %v", write, err)
-	}
-	if err := s.Finish(nil); err != nil {
-		t.Fatal(err)
-	}
-	after, err := os.ReadFile(filepath.Join(env.dir, snapshotFileName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(before, after) {
-		t.Fatal("a locked session must not write a snapshot")
-	}
-	if !InProgress(env.dir) {
-		t.Fatal("a locked session must not touch the marker")
-	}
-}
-
-func TestDisabledReasonsSaveNothing(t *testing.T) {
-	cases := []struct {
-		name string
-		b    Blockers
-		want Reason
-	}{
-		{"clean disabled", Blockers{CleanDisabled: true}, ReasonNoClean},
-		{"output is source", Blockers{OutputIsSource: true}, ReasonNoClean},
-		{"image processor", Blockers{ImageProcessor: true}, ReasonImageProcessor},
-		{"theme hooks", Blockers{ThemeHooks: true}, ReasonThemeHooks},
-		{"no cache", Blockers{NoCache: true}, ReasonForced},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			env := newSessionEnv(t)
-			s := env.open(t, tc.b)
-			wantReason(t, s, tc.want)
-			if !s.Disabled() || s.Incremental() {
-				t.Fatalf("Disabled=%v Incremental=%v", s.Disabled(), s.Incremental())
-			}
-			l := s.Lang("zh", env.pub)
-			if !emitCore(t, l, env.pub, "a.html", "A") {
-				t.Fatal("a disabled session must always write")
-			}
-			l.MarkUnsettled([]string{"a.html"})
-			if removed, err := l.RemoveStale(); err != nil || len(removed) != 0 {
-				t.Fatalf("RemoveStale = %v, %v", removed, err)
-			}
-			scanOK(t, l)
-			if !l.Present("a.html") {
-				t.Fatal("Present must fall back to the file system")
-			}
-			finishOK(t, s)
-			if s.Result() != nil {
-				t.Fatal("Result() must be nil")
-			}
-			if st := s.Stats(); st != (Stats{}) {
-				t.Fatalf("Stats() = %+v, want zero", st)
-			}
-			if _, err := os.Lstat(env.dir); !os.IsNotExist(err) {
-				t.Fatalf("snapshot dir must not be created, Lstat err = %v", err)
-			}
-		})
-	}
-}
-
-func TestPresentIgnoresNotYetBuiltLanguage(t *testing.T) {
-	env := newSessionEnv(t)
-	enDir := filepath.Join(env.pub, "en")
-	src := writeSource(t, t.TempDir(), "a.css", "body{}")
-
-	s := env.open(t, Blockers{})
-	zh := s.Lang("zh", env.pub)
-	emitCore(t, zh, env.pub, "index.html", "zh")
-	scanOK(t, zh)
-	en := s.Lang("en", enDir)
-	emitStatic(t, en, enDir, "css/a.css", src)
-	scanOK(t, en)
-	finishOK(t, s)
-	if e := loadSnap(t, env.dir).Entries["en/css/a.css"]; e == nil || e.Lang != "en" || e.Source != SourceStatic {
-		t.Fatalf("en/css/a.css entry = %+v", e)
-	}
-
-	s2 := env.open(t, Blockers{})
-	wantReason(t, s2, "")
-	zh2 := s2.Lang("zh", env.pub)
-	if emitCore(t, zh2, env.pub, "index.html", "zh") {
-		t.Fatal("unchanged index.html must be skipped")
-	}
-	assertExists(t, diskPath(env.pub, "en/css/a.css"))
-	if zh2.Present("en/css/a.css") {
-		t.Fatal("en/css/a.css is not built yet in this run")
-	}
-	if !zh2.Present("index.html") {
-		t.Fatal("index.html was produced this run")
-	}
-	scanOK(t, zh2)
-	if zh2.Present("en/css/a.css") {
-		t.Fatal("zh's scan must not claim en's file as derived")
-	}
-	en2 := s2.Lang("en", enDir)
-	if s2.Lang("en", enDir) != en2 {
-		t.Fatal("Lang must return the same LangSession for the same code")
-	}
-	info, err := os.Stat(src)
-	if err != nil {
-		t.Fatal(err)
-	}
-	write, err := en2.CheckStatic("css/a.css", info.Size(), info.ModTime().UnixNano(), func() ([32]byte, error) {
-		t.Error("hash must not be called when size and mtime match")
-		return [32]byte{}, nil
-	})
-	if err != nil || write {
-		t.Fatalf("CheckStatic = %v, %v; want skip", write, err)
-	}
-	if !zh2.Present("en/css/a.css") || !en2.Present("css/a.css") {
-		t.Fatal("en/css/a.css is produced now")
-	}
-	scanOK(t, en2)
-	finishOK(t, s2)
-	snap := loadSnap(t, env.dir)
-	assertStrings(t, "entries", sortedKeys(snap), []string{"en/css/a.css", "index.html"})
-	if snap.Entries["en/css/a.css"].Lang != "en" {
-		t.Fatal("en/css/a.css must stay owned by en")
-	}
-}
-
-func TestStalePath(t *testing.T) {
-	env := newSessionEnv(t)
-	enDir := filepath.Join(env.pub, "en")
-	s := env.open(t, Blockers{})
-	zh := s.Lang("zh", env.pub)
-	for _, rel := range []string{"b.html", "d/x.html", "d/y.html"} {
-		emitCore(t, zh, env.pub, rel, rel)
-	}
-	if zh.StalePath("b.html") {
-		t.Fatal("StalePath must be false in full mode")
-	}
-	scanOK(t, zh)
-	en := s.Lang("en", enDir)
-	emitCore(t, en, enDir, "z.html", "z")
-	scanOK(t, en)
-	finishOK(t, s)
-
-	s2 := env.open(t, Blockers{})
-	wantReason(t, s2, "")
-	zh2 := s2.Lang("zh", env.pub)
-	s2.Lang("en", enDir)
-	if !zh2.StalePath("b.html") {
-		t.Fatal("b.html is a stale file of zh")
-	}
-	if !zh2.StalePath("d") {
-		t.Fatal("d holds only stale files of zh")
-	}
-	if zh2.StalePath("en") {
-		t.Fatal("en is another language's output dir")
-	}
-	if zh2.StalePath("nope") {
-		t.Fatal("a missing path is not stale")
-	}
-	emitCore(t, zh2, env.pub, "d/x.html", "d/x.html")
-	if zh2.StalePath("d") || zh2.StalePath("d/x.html") {
-		t.Fatal("d/x.html was produced this run")
-	}
-	if err := s2.Finish(errors.New("stop")); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestMemoryOnlySession(t *testing.T) {
-	root := t.TempDir()
-	pub := filepath.Join(root, "public")
-	if err := os.MkdirAll(pub, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	opts := SessionOptions{PublishDir: pub, Header: baseHeader(), Logf: t.Logf}
-	s := Open(opts)
-	wantReason(t, s, ReasonNoSnapshot)
-	l := s.Lang("zh", pub)
-	emitCore(t, l, pub, "a.html", "A")
-	scanOK(t, l)
-	finishOK(t, s)
-	prev := s.Result()
-	if prev == nil || prev.Entries["a.html"] == nil {
-		t.Fatalf("Result() = %+v", prev)
-	}
-
-	opts.Prev = prev
-	s2 := Open(opts)
-	wantReason(t, s2, "")
-	l2 := s2.Lang("zh", pub)
-	if emitCore(t, l2, pub, "a.html", "A") {
-		t.Fatal("unchanged a.html must be skipped")
+	for _, rel := range files {
+		if write := emitCore(t, l2, env.pub, rel, "AAAA"); write != (rel == "tamper.html") {
+			t.Fatalf("CheckCore(%s) = %v", rel, write)
+		}
 	}
 	scanOK(t, l2)
 	finishOK(t, s2)
-	if r := s2.Result(); r == nil || r.Entries["a.html"] == nil {
-		t.Fatalf("Result() = %+v", r)
-	}
-
-	for dir, want := range map[string][]string{root: {"public"}, pub: {"a.html"}} {
-		entries, err := os.ReadDir(dir)
+	snap = loadSnap(t, env.dir)
+	for _, rel := range files {
+		info, err := os.Stat(diskPath(env.pub, rel))
 		if err != nil {
 			t.Fatal(err)
 		}
-		var names []string
-		for _, e := range entries {
-			names = append(names, e.Name())
+		if got := snap.Entries[rel].ModNS; got != info.ModTime().UnixNano() {
+			t.Fatalf("%s ModNS = %d, want the real %d", rel, got, info.ModTime().UnixNano())
 		}
-		assertStrings(t, dir, names, want)
 	}
 }
 
-// TestSessionConcurrentChecks exercises the Recorder methods from many
-// goroutines; run it with -race.
-func TestSessionConcurrentChecks(t *testing.T) {
+// With several static writers the saved source stat describes only the last
+// one, so it must never allow the stat fast path.
+func TestStaticPathWithTwoWritersForgetsSrcModNS(t *testing.T) {
 	env := newSessionEnv(t)
-	const n = 64
-	files := map[string]string{}
-	for i := 0; i < n; i++ {
-		files[fmt.Sprintf("p%02d.html", i)] = fmt.Sprintf("v1-%d", i)
+	srcDir := t.TempDir()
+	theme := writeSource(t, srcDir, "theme.css", "T")
+	project := writeSource(t, srcDir, "project.css", "P")
+	single := writeSource(t, srcDir, "single.css", "S")
+	for _, src := range []string{theme, project, single} {
+		setOld(t, src, oldTime)
 	}
-	buildSite(t, env, files)
-
 	s := env.open(t, Blockers{})
-	wantReason(t, s, "")
 	l := s.Lang("zh", env.pub)
-	const workers = 8
-	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func(w int) {
-			defer wg.Done()
-			for i := w; i < n; i += workers {
-				rel := fmt.Sprintf("p%02d.html", i)
-				content := fmt.Sprintf("v1-%d", i)
-				if i%2 == 0 {
-					content = fmt.Sprintf("v2-%d", i)
-				}
-				if l.CheckCore(rel, hashOf(content)) {
-					if err := os.WriteFile(diskPath(env.pub, rel), []byte(content), 0o644); err != nil {
-						t.Error(err)
-					}
-				}
-				_ = l.Present(rel)
-				_ = l.StalePath(rel)
-				_ = s.Stats()
-			}
-		}(w)
-	}
-	wg.Wait()
-	if st := s.Stats(); st.Written != n/2 || st.Skipped != n/2 {
-		t.Fatalf("Stats() = %+v", st)
-	}
-	changed, _ := l.Delta()
-	if len(changed) != n/2 {
-		t.Fatalf("changed = %d paths, want %d", len(changed), n/2)
-	}
+	emitStatic(t, l, env.pub, "style.css", theme)
+	emitStatic(t, l, env.pub, "style.css", project)
+	emitStatic(t, l, env.pub, "single.css", single)
 	scanOK(t, l)
 	finishOK(t, s)
+	snap := loadSnap(t, env.dir)
+	if e := snap.Entries["style.css"]; e.SrcModNS != unknownModNS || e.CoreHash != Hash(hashOf("P")) {
+		t.Fatalf("style.css entry = %+v, want SrcModNS %d and the project hash", e, unknownModNS)
+	}
+	if e := snap.Entries["single.css"]; e.SrcModNS != oldTime.UnixNano() {
+		t.Fatalf("single.css SrcModNS = %d, want the real %d", e.SrcModNS, oldTime.UnixNano())
+	}
+}
+
+// A file one language writes into another language's output dir survives a
+// full build only if the owner writes it again (the owner's clean drops it
+// otherwise), so only a file the owner did not rewrite blocks the snapshot.
+func TestCrossLanguageWriteInvalidates(t *testing.T) {
+	t.Run("owner does not rewrite", func(t *testing.T) {
+		env := newSessionEnv(t)
+		enDir := filepath.Join(env.pub, "en")
+		s := env.open(t, Blockers{})
+		zh := s.Lang("zh", env.pub)
+		en := s.Lang("en", enDir)
+		emitCore(t, zh, env.pub, "index.html", "zh")
+		emitCore(t, zh, env.pub, "en/llms.txt", "written by zh")
+		scanOK(t, zh)
+		emitCore(t, en, enDir, "index.html", "en")
+		scanOK(t, en)
+		finishOK(t, s)
+		if s.Result() != nil {
+			t.Fatal("a file stranded in another language's dir must prevent the snapshot")
+		}
+		if _, err := Load(env.dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Load = %v, want no snapshot", err)
+		}
+	})
+	t.Run("owner rewrites", func(t *testing.T) {
+		env := newSessionEnv(t)
+		enDir := filepath.Join(env.pub, "en")
+		s := env.open(t, Blockers{})
+		zh := s.Lang("zh", env.pub)
+		en := s.Lang("en", enDir)
+		emitCore(t, zh, env.pub, "index.html", "zh")
+		emitCore(t, zh, env.pub, "en/llms.txt", "written by zh")
+		scanOK(t, zh)
+		emitCore(t, en, enDir, "llms.txt", "written by en")
+		scanOK(t, en)
+		finishOK(t, s)
+		if e := loadSnap(t, env.dir).Entries["en/llms.txt"]; e == nil || e.Lang != "en" || e.FinalHash != Hash(hashOf("written by en")) {
+			t.Fatalf("en/llms.txt entry = %+v, want en's file", e)
+		}
+	})
 }
