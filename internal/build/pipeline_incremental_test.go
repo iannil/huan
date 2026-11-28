@@ -116,58 +116,22 @@ func snapCleanBuild(t *testing.T, srcDir string) string {
 	return out
 }
 
-// snapReadTree maps every path below dir (slash-separated) to its content;
-// directories map to "<dir>". Task 9 replaces this with snapshot.CompareTrees.
-func snapReadTree(t *testing.T, dir string) map[string]string {
-	t.Helper()
-	tree := map[string]string{}
-	err := filepath.WalkDir(dir, func(full string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if full == dir {
-			return nil
-		}
-		rel, err := filepath.Rel(dir, full)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		if d.IsDir() {
-			tree[rel] = "<dir>"
-			return nil
-		}
-		data, err := os.ReadFile(full)
-		if err != nil {
-			return err
-		}
-		tree[rel] = string(data)
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("walk %s: %v", dir, err)
-	}
-	return tree
-}
-
-// snapAssertSameTree fails unless got and want hold the same paths with the
-// same bytes.
+// snapAssertSameTree fails unless got and want hold the same files with the
+// same bytes (empty directories are ignored).
 func snapAssertSameTree(t *testing.T, got, want string) {
 	t.Helper()
-	g, w := snapReadTree(t, got), snapReadTree(t, want)
-	for rel, wantData := range w {
-		gotData, ok := g[rel]
-		switch {
-		case !ok:
-			t.Errorf("missing %s", rel)
-		case gotData != wantData:
-			t.Errorf("%s differs from the clean full build", rel)
-		}
+	d, err := snapshot.CompareTrees(got, want, nil)
+	if err != nil {
+		t.Fatalf("compare %s with %s: %v", got, want, err)
 	}
-	for rel := range g {
-		if _, ok := w[rel]; !ok {
-			t.Errorf("extra %s", rel)
-		}
+	for _, rel := range d.OnlyInB {
+		t.Errorf("missing %s", rel)
+	}
+	for _, rel := range d.Different {
+		t.Errorf("%s differs from the clean full build", rel)
+	}
+	for _, rel := range d.OnlyInA {
+		t.Errorf("extra %s", rel)
 	}
 }
 

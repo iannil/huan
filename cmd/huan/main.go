@@ -2,12 +2,14 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 	"time"
 
 	"github.com/iannil/huan/internal/build"
+	"github.com/iannil/huan/internal/build/snapshot"
 	"github.com/iannil/huan/internal/config"
 	"github.com/iannil/huan/internal/plugin"
 	"github.com/iannil/huan/internal/theme"
@@ -34,6 +36,7 @@ func newBuildCmd() *cobra.Command {
 		RunE:  runBuild,
 	}
 	addBuildCacheFlags(buildCmd)
+	addBuildVerifyFlags(buildCmd)
 	buildCmd.Flags().BoolP("buildDrafts", "D", false, "include draft content")
 	buildCmd.Flags().BoolP("buildFuture", "F", false, "include content with publishDate in the future")
 	buildCmd.Flags().BoolP("buildExpired", "E", false, "include expired content")
@@ -82,45 +85,93 @@ func runBuild(cmd *cobra.Command, args []string) (buildErr error) {
 	timings := commandTimings(cmd)
 	start := time.Now()
 	defer func() { reportTimings(cmd, timings, "build total", start, buildErr) }()
+	// --known-instability files are validated before anything is built.
+	verify, err := parseVerifyRequest(cmd)
+	if err != nil {
+		return err
+	}
+	env, err := prepareSiteBuild(cmd, timings, sourceDir)
+	if err != nil {
+		return err
+	}
+	if err := runPrimaryBuild(cmd, timings, env); err != nil {
+		return err
+	}
+	if verify == nil {
+		return nil
+	}
+	// The snapshot session is finished and the markdown cache closed by now.
+	return timings.Measure("cli", "verify", func() error { return runBuildVerify(cmd, env, verify) })
+}
+
+// siteBuildEnv is what every build of one `build` run shares: the loaded
+// config, the parsed flags, the plugin registry and the theme manager. The
+// normal build and the --verify clean build both run from it.
+type siteBuildEnv struct {
+	cfg               *config.Config
+	sourceDir         string
+	outputDir         string // publish dir of the normal build
+	includeDrafts     bool
+	includeFuture     bool
+	includeExpired    bool
+	baseURLOverride   string
+	minifyOverride    *bool
+	pluginsDir        string // --plugins value; "" means <source>/plugins
+	reg               *plugin.Registry
+	themeMgr          *theme.Manager
+	parallelLanguages bool
+}
+
+// siteBuildRun is what differs between the normal build and the --verify
+// clean build.
+type siteBuildRun struct {
+	outputDir     string
+	timings       *build.Timings
+	markdownCache *build.MarkdownCache
+	logf          func(format string, args ...any)
+	summary       io.Writer // receives the multi-language summary line
+	session       *snapshot.Session
+}
+
+// prepareSiteBuild loads the config of source, reads the build flags and
+// prepares the plugin registry and the theme manager.
+func prepareSiteBuild(cmd *cobra.Command, timings *build.Timings, source string) (*siteBuildEnv, error) {
 	var cfg *config.Config
 	err := timings.Measure("cli", "config preparation", func() error {
 		var err error
-		cfg, err = config.Load(sourceDir)
+		cfg, err = config.Load(source)
 		return err
 	})
 	if err != nil {
-		return fmt.Errorf("load config: %w", err)
+		return nil, fmt.Errorf("load config: %w", err)
 	}
 
-	outputDir := filepath.Join(sourceDir, cfg.PublishDir)
+	env := &siteBuildEnv{cfg: cfg, sourceDir: source}
+	env.outputDir = filepath.Join(source, cfg.PublishDir)
 	if dest, _ := cmd.Flags().GetString("destination"); dest != "" {
-		outputDir = dest
+		env.outputDir = dest
 	}
 
-	includeDrafts, _ := cmd.Flags().GetBool("buildDrafts")
-	includeFuture, _ := cmd.Flags().GetBool("buildFuture")
-	includeExpired, _ := cmd.Flags().GetBool("buildExpired")
+	env.includeDrafts, _ = cmd.Flags().GetBool("buildDrafts")
+	env.includeFuture, _ = cmd.Flags().GetBool("buildFuture")
+	env.includeExpired, _ = cmd.Flags().GetBool("buildExpired")
 
-	var minifyOverride *bool
 	if cmd.Flags().Changed("minify") {
 		m, _ := cmd.Flags().GetBool("minify")
-		minifyOverride = &m
+		env.minifyOverride = &m
 	}
 
-	var baseURLOverride string
 	if bu, _ := cmd.Flags().GetString("baseURL"); bu != "" {
-		baseURLOverride = bu
+		env.baseURLOverride = bu
 	}
 
 	// Create plugin registry and theme manager
-	pluginsDir, _ := cmd.Flags().GetString("plugins")
-	var reg *plugin.Registry
-	var themeMgr *theme.Manager
+	env.pluginsDir, _ = cmd.Flags().GetString("plugins")
 	_ = timings.Measure("cli", "registry + theme preparation", func() error {
-		reg, _ = newPluginRegistry(cfg, sourceDir, pluginsDir)
-		themeMgr = theme.NewManager(reg)
+		env.reg, _ = newPluginRegistry(cfg, source, env.pluginsDir)
+		env.themeMgr = theme.NewManager(env.reg)
 		if cfg.Theme != "" {
-			if err := themeMgr.Activate(cfg.Theme); err != nil {
+			if err := env.themeMgr.Activate(cfg.Theme); err != nil {
 				fmt.Fprintf(os.Stderr, "huan: theme activate %q: %v\n", cfg.Theme, err)
 			}
 		}
@@ -128,18 +179,25 @@ func runBuild(cmd *cobra.Command, args []string) (buildErr error) {
 		return nil
 	})
 
-	parallelLanguages := os.Getenv("HUAN_PARALLEL_LANGS") == "1"
+	env.parallelLanguages = os.Getenv("HUAN_PARALLEL_LANGS") == "1"
+	return env, nil
+}
+
+// runPrimaryBuild is the normal build into env.outputDir, with the snapshot
+// session and the markdown cache. Both are finished by its deferred calls,
+// so they are done when it returns.
+func runPrimaryBuild(cmd *cobra.Command, timings *build.Timings, env *siteBuildEnv) (buildErr error) {
 	var snap *buildSnapshot
-	if reg != nil {
+	if env.reg != nil {
 		snap = startBuildSnapshot(cmd, timings, buildSnapshotInput{
-			cfg:        cfg,
-			reg:        reg,
-			themeMgr:   themeMgr,
-			pluginsDir: pluginsDir,
-			sourceDir:  sourceDir,
-			outputDir:  outputDir,
-			params:     buildSnapshotParams(includeDrafts, includeFuture, includeExpired, baseURLOverride, minifyOverride),
-			parallel:   cfg.IsMultiLanguage() && parallelLanguages,
+			cfg:        env.cfg,
+			reg:        env.reg,
+			themeMgr:   env.themeMgr,
+			pluginsDir: env.pluginsDir,
+			sourceDir:  env.sourceDir,
+			outputDir:  env.outputDir,
+			params:     buildSnapshotParams(env.includeDrafts, env.includeFuture, env.includeExpired, env.baseURLOverride, env.minifyOverride),
+			parallel:   env.cfg.IsMultiLanguage() && env.parallelLanguages,
 		})
 	}
 	// Runs after the image pipeline on every return path, with its result,
@@ -149,57 +207,66 @@ func runBuild(cmd *cobra.Command, args []string) (buildErr error) {
 	markdownCache := commandMarkdownCache(cmd, timings)
 	defer func() { pruneCommandCache(cmd, markdownCache, timings); markdownCache.Close() }()
 
+	return runSiteBuild(env, siteBuildRun{
+		outputDir:     env.outputDir,
+		timings:       timings,
+		markdownCache: markdownCache,
+		logf:          func(format string, args ...any) { fmt.Fprintf(cmd.OutOrStdout(), format, args...) },
+		summary:       os.Stdout,
+		session:       snap.Session(),
+	})
+}
+
+// buildOptions is the build.Options of one build of env.
+func (env *siteBuildEnv) buildOptions(run siteBuildRun) build.Options {
+	opts := build.Options{
+		Timings:         run.timings,
+		MarkdownCache:   run.markdownCache,
+		Logf:            run.logf,
+		SourceDir:       env.sourceDir,
+		OutputDir:       run.outputDir,
+		IncludeDrafts:   env.includeDrafts,
+		IncludeFuture:   env.includeFuture,
+		IncludeExpired:  env.includeExpired,
+		BaseURLOverride: env.baseURLOverride,
+		MinifyOverride:  env.minifyOverride,
+		PluginRegistry:  env.reg,
+		ThemeManager:    env.themeMgr,
+		Snapshot:        run.session,
+	}
+	if env.cfg.IsMultiLanguage() {
+		opts.ParallelLanguages = env.parallelLanguages
+	}
+	return opts
+}
+
+// runSiteBuild builds env into run.outputDir and then runs the image
+// pipeline on it.
+func runSiteBuild(env *siteBuildEnv, run siteBuildRun) error {
+	imagePipeline := func() error { return runImagePipeline(env.sourceDir, run.outputDir, env.reg) }
+	opts := env.buildOptions(run)
+
 	// Multi-language dispatch: when huan.yaml declares a languages: block,
 	// route through BuildMultiSite which renders each language under its
 	// baseURL prefix. Single-language configs use the existing BuildSite path.
-	if cfg.IsMultiLanguage() {
-		multiResult, err := build.BuildMultiSite(build.Options{
-			Timings:           timings,
-			MarkdownCache:     markdownCache,
-			Logf:              func(format string, args ...any) { fmt.Fprintf(cmd.OutOrStdout(), format, args...) },
-			SourceDir:         sourceDir,
-			OutputDir:         outputDir,
-			IncludeDrafts:     includeDrafts,
-			IncludeFuture:     includeFuture,
-			IncludeExpired:    includeExpired,
-			BaseURLOverride:   baseURLOverride,
-			MinifyOverride:    minifyOverride,
-			PluginRegistry:    reg,
-			ThemeManager:      themeMgr,
-			ParallelLanguages: parallelLanguages,
-			Snapshot:          snap.Session(),
-		})
+	if env.cfg.IsMultiLanguage() {
+		multiResult, err := build.BuildMultiSite(opts)
 		if err != nil {
 			return err
 		}
-		fmt.Println(build.SummarizeMultiSite(multiResult))
+		fmt.Fprintln(run.summary, build.SummarizeMultiSite(multiResult))
 
 		// Run image pipeline after build if configured
-		if err := timings.Measure("cli", "image processing", func() error { return runImagePipeline(sourceDir, outputDir, reg) }); err != nil {
+		if err := run.timings.Measure("cli", "image processing", imagePipeline); err != nil {
 			return fmt.Errorf("after build: %w", err)
 		}
 		return nil
 	}
 
-	_, err = build.BuildSite(build.Options{
-		Timings:         timings,
-		MarkdownCache:   markdownCache,
-		Logf:            func(format string, args ...any) { fmt.Fprintf(cmd.OutOrStdout(), format, args...) },
-		SourceDir:       sourceDir,
-		OutputDir:       outputDir,
-		IncludeDrafts:   includeDrafts,
-		IncludeFuture:   includeFuture,
-		IncludeExpired:  includeExpired,
-		BaseURLOverride: baseURLOverride,
-		MinifyOverride:  minifyOverride,
-		PluginRegistry:  reg,
-		ThemeManager:    themeMgr,
-		Snapshot:        snap.Session(),
-	})
-	if err != nil {
+	if _, err := build.BuildSite(opts); err != nil {
 		return err
 	}
 
 	// Run image pipeline after build if configured
-	return timings.Measure("cli", "image processing", func() error { return runImagePipeline(sourceDir, outputDir, reg) })
+	return run.timings.Measure("cli", "image processing", imagePipeline)
 }
