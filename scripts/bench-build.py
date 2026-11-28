@@ -31,6 +31,26 @@ def load_known_instability(paths):
     return known
 
 
+def supports_full(binary, env=None):
+    """Probe `<binary> build --help` once; True when the build command accepts --full."""
+    try:
+        result = subprocess.run([str(binary), 'build', '--help'], env=env,
+                                capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    help_text = result.stdout + result.stderr
+    return result.returncode == 0 and re.search(r'(?<![\w-])--full\b(?!-)', help_text) is not None
+
+
+def build_command(binary, source, output, plugins, full):
+    """The measured build command; --full keeps every round a full build."""
+    command = [str(binary), 'build', '-s', str(source), '-d', str(output),
+               '--plugins', str(plugins), '--timings']
+    if full:
+        command.append('--full')
+    return command
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, required=True)
@@ -41,6 +61,9 @@ def main():
     parser.add_argument('--rounds', type=int, default=3, help='measured rounds after one warmup')
     parser.add_argument('--known-instability', type=Path, action='append', default=[],
                         help='prior results JSON with baseline_unstable (optionally under build); exact paths only, repeatable')
+    parser.add_argument('--incremental', action='store_true',
+                        help='do not pass --full: measure snapshot incremental rebuilds from round 2 '
+                             '(no longer comparable with a baseline that builds in full)')
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error('--rounds must be positive')
@@ -51,14 +74,21 @@ def main():
     root = Path(tempfile.mkdtemp(prefix='huan-build-bench-'))
     print(f'Artifacts: {root}', flush=True)
     env = dict(os.environ, HUAN_HOME=str(root / 'empty-home'))
+    variants = [('baseline', args.baseline.resolve(), args.baseline_plugins.resolve()),
+                ('candidate', args.candidate.resolve(), args.candidate_plugins.resolve())]
+    # Snapshot-aware binaries build incrementally from round 2 unless told
+    # --full, which would no longer compare with a baseline's full builds.
+    supports = {name: supports_full(binary, env) for name, binary, _ in variants}
+    full_flag = {name: supported and not args.incremental for name, supported in supports.items()}
+    if supports['candidate']:
+        print(f'Candidate supports build snapshots: every build writes '
+              f'{args.source.resolve() / ".huan" / "snapshots"} in the source site', flush=True)
     records, manifests = [], {}
     for iteration in range(args.rounds + 1):
-        for name, binary, plugins in [('baseline', args.baseline, args.baseline_plugins),
-                                      ('candidate', args.candidate, args.candidate_plugins)]:
+        for name, binary, plugins in variants:
             output = root / name
             start = time.perf_counter()
-            result = subprocess.run([str(binary.resolve()), 'build', '-s', str(args.source.resolve()),
-                                     '-d', str(output), '--plugins', str(plugins.resolve()), '--timings'],
+            result = subprocess.run(build_command(binary, args.source.resolve(), output, plugins, full_flag[name]),
                                     env=env, capture_output=True, text=True)
             elapsed = time.perf_counter() - start
             log = result.stdout + result.stderr
@@ -96,6 +126,8 @@ def main():
                    missing_or_extra_files=sorted(membership_changes),
                    unobserved_candidate_values=unobserved_values,
                    unexpected_differences=sorted((differences-unstable-known) | membership_changes),
+                   incremental=args.incremental,
+                   full_flag_passed=full_flag,
                    median_seconds={v: statistics.median(r['seconds'] for r in records
                                                        if r['variant'] == v and not r['warmup'])
                                    for v in ('baseline', 'candidate')})

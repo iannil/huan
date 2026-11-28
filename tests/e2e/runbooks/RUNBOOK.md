@@ -60,6 +60,16 @@ export token=e2e-fixed-token
 
 stderr 捕获法（`grep -oE '[0-9a-f]{32}' | head -1`）可行但有噪音风险（日志中其他 32-hex 串可能抢先），**降级为附录 A 的备用方案**，主流程不用。
 
+### 2.3 构建快照（增量构建）与 `--full` / `--verify`
+
+`${bin} build` 默认启用构建快照：第二次起只重写字节有变化的产物、删除源已消失的旧产物，未变文件保持原 mtime。断言写盘行为（mtime、文件数、日志行）的用例须知：
+
+- **快照位置**：`$site/.huan/snapshots/<发布目录名>/`（fixture 的 `publishDir=public` 时即 `$site/.huan/snapshots/public/`）。拷贝 fixture 后的第一次 build 必为全量（`reason=no_snapshot`）；删除该目录即回到首次状态。
+- **摘要行**：每次 build 的 stdout 多一行 `Snapshot: mode=<full|incremental> reason=<原因码|-> written=N skipped=N removed=N`（增量时 `reason=-`）。全量原因码如 `no_snapshot`、`config_changed`、`forced_full`。
+- **`${bin} build -s $site --full`**：忽略上次快照、强制全量（`reason=forced_full`），结束后仍保存新快照。
+- **`${bin} build -s $site --verify [--known-instability <file>]`**：构建后在临时目录再做一次干净全量构建并逐文件比对；一致打印 `Verify: OK (N files, M exempt)`，不一致打印 `Verify: FAILED` 与 `only in output` / `only in clean build` / `different` 路径清单并以非零退出。`--known-instability` 读 JSON 中 `baseline_unstable`（或 `build.baseline_unstable`）的精确相对路径，这些路径只核对存在、不比内容；可重复，必须与 `--verify` 同用。
+- **要沿用旧行为**（每次全量、不读写快照、不用 markdown 缓存）的 e2e 用例：build 命令加 `--noCache`；此时不输出 `Snapshot:` 行。
+
 ## 3. 端口分配表
 
 从 **13200** 起，**每套件 +10**，段内偏移给同套件多实例/并行变体。测试一律显式 `--port` + `--bind 127.0.0.1`（dev 默认 1313、daemon 默认 8080，均不用默认值）。
