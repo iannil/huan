@@ -544,3 +544,34 @@ func TestWriterRecorderConcurrentWrites(t *testing.T) {
 		assertNoTempFiles(t, dir)
 	})
 }
+
+func TestWriterConcurrentWritesUnderStaleFile(t *testing.T) {
+	forEachAtomic(t, func(t *testing.T, atomic bool) {
+		dir := t.TempDir()
+		mustWrite(t, filepath.Join(dir, "docs"), "stale file")
+		rec := &fakeRecorder{atomicWrites: atomic, stale: map[string]bool{"docs": true}}
+		w := NewWriter(dir)
+		w.SetRecorder(rec)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < 16; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				rel := fmt.Sprintf("docs/%d/index.html", i)
+				if err := w.Write(rel, rel); err != nil {
+					t.Errorf("Write(%s): %v", rel, err)
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		for i := 0; i < 16; i++ {
+			rel := fmt.Sprintf("docs/%d/index.html", i)
+			assertFile(t, filepath.Join(dir, filepath.FromSlash(rel)), rel)
+		}
+		assertCounts(t, w, 16, 0)
+		assertNoTempFiles(t, dir)
+	})
+}

@@ -12,6 +12,12 @@ import (
 
 // Recorder decides, per output file, whether the Writer must touch the disk.
 // Paths are slash-separated and relative to the Writer's publishDir.
+// Methods may be called concurrently from many goroutines.
+//
+// Rule for implementations: once a path has been written in this build,
+// every later CheckCore/CheckStatic for that path must return write=true.
+// The snapshot only remembers the last writer of a path; skipping a later
+// write would leave an earlier writer's bytes on disk.
 type Recorder interface {
 	// CheckCore records relPath as produced and reports whether it must be written.
 	CheckCore(relPath string, contentHash [32]byte) (write bool)
@@ -313,13 +319,26 @@ func cloneOrCopyTo(src, tmp string) (created bool, err error) {
 // file inside publishDir blocks dir and the recorder calls it stale, the file
 // is removed and ensureDir is retried once. Otherwise the original error is
 // returned.
+//
+// Recovery runs under staleMu so concurrent writers below the same stale
+// file do not race: a writer that lost the race finds the directory already
+// recreated on its first retry, and only a path Lstat confirms is still a
+// regular file is ever removed (never a freshly created directory).
 func (w *Writer) ensureDirRecorded(dir string) error {
 	err := w.ensureDir(dir)
 	if err == nil {
 		return nil
 	}
+	w.staleMu.Lock()
+	defer w.staleMu.Unlock()
+	if w.ensureDir(dir) == nil {
+		return nil
+	}
 	blocker, rel, ok := w.blockingFile(dir)
 	if !ok || !w.recorder.StalePath(rel) {
+		return err
+	}
+	if info, statErr := os.Lstat(blocker); statErr != nil || !info.Mode().IsRegular() {
 		return err
 	}
 	if os.Remove(blocker) != nil {
@@ -351,12 +370,14 @@ func (w *Writer) blockingFile(dir string) (full, rel string, ok bool) {
 // emitReplacingStaleDir runs emit(fullPath). When it fails because a
 // directory sits at fullPath and the recorder calls it stale, the directory
 // is removed and emit is retried once. Otherwise the original error is
-// returned.
+// returned. Recovery runs under staleMu, like ensureDirRecorded.
 func (w *Writer) emitReplacingStaleDir(rel, fullPath string, emit func(string) error) error {
 	err := emit(fullPath)
 	if err == nil {
 		return nil
 	}
+	w.staleMu.Lock()
+	defer w.staleMu.Unlock()
 	info, statErr := os.Lstat(fullPath)
 	if statErr != nil || !info.IsDir() || !w.recorder.StalePath(rel) {
 		return err

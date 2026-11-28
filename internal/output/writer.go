@@ -25,8 +25,9 @@ type Writer struct {
 	publishDir string
 	minifier   *Minifier
 	canonOpts  *CanonifyOptions
-	dirs       sync.Map // directories already created by MkdirAll
-	recorder   Recorder // optional; nil keeps the plain write path
+	dirs       sync.Map   // directories already created by MkdirAll
+	recorder   Recorder   // optional; nil keeps the plain write path
+	staleMu    sync.Mutex // serializes stale-path recovery; recorder only
 	written    int
 	bytes      int64
 	skipped    int // produced files the recorder let us skip; guarded by mu
