@@ -23,11 +23,11 @@ type WatcherOptions struct {
 	// are neither watched nor able to trigger rebuilds — e.g. the publish
 	// output dir, which a concurrent `huan build` may rewrite.
 	IgnoreDirs []string
-	// OnDirty, when non-nil, is called once per burst, synchronously when
-	// the burst's first non-ignored event arrives and before the debounce
-	// timer starts, so a caller can stop serving stale output at once. It
-	// runs under the watcher's lock: it must be quick and must not call
-	// back into the Watcher.
+	// OnDirty, when non-nil, is called synchronously for every accepted
+	// (non-ignored) raw event, before that event (re)starts the debounce
+	// timer, so a caller learns of every change, including one landing while
+	// a rebuild of the same burst already runs. It runs under the watcher's
+	// lock: it must be quick and must not call back into the Watcher.
 	OnDirty func()
 }
 
@@ -43,7 +43,6 @@ type Watcher struct {
 	pending    []string
 	seen       map[string]bool
 	generation uint64
-	dirty      bool // OnDirty was called for the burst not yet delivered
 	stopped    bool
 	ctx        context.Context
 	callbacks  sync.WaitGroup
@@ -240,12 +239,9 @@ func (w *Watcher) schedule(changedPath string) {
 		w.mu.Unlock()
 		return
 	}
-	if !w.dirty {
-		w.dirty = true
-		// Called under the lock, so no delivery of this burst can overtake it.
-		if w.opts.OnDirty != nil {
-			w.opts.OnDirty()
-		}
+	// Called under the lock, so no delivery of this event can overtake it.
+	if w.opts.OnDirty != nil {
+		w.opts.OnDirty()
 	}
 	if w.seen == nil {
 		w.seen = make(map[string]bool)
@@ -267,7 +263,6 @@ func (w *Watcher) schedule(changedPath string) {
 		}
 		paths := w.pending
 		w.pending, w.seen = nil, nil
-		w.dirty = false
 		w.callbacks.Add(1)
 		w.mu.Unlock()
 		defer w.callbacks.Done()

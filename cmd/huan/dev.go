@@ -231,7 +231,7 @@ func runDev(cmd *cobra.Command, args []string) (devErr error) {
 		before := opts.MarkdownCache.Stats()
 		rebuildErr := func() (err error) {
 			defer func() { reportTimings(cmd, opts.Timings, "rebuild total", start, err) }()
-			return rebuilder.rebuild(opts)
+			return rebuilder.safeRebuild(opts)
 		}()
 		if rebuildErr != nil {
 			fmt.Printf("[watch] rebuild error: %v\n", rebuildErr)
@@ -278,6 +278,8 @@ func runDev(cmd *cobra.Command, args []string) (devErr error) {
 		}
 		// A concurrent `huan build` writes its snapshot under
 		// <source>/.huan (relative IgnoreDirs are taken from SourceDir).
+		// Belt and braces: the watcher already skips dot directories; this
+		// entry keeps .huan ignored should that rule ever change.
 		watcherOpts.IgnoreDirs = append(watcherOpts.IgnoreDirs, ".huan")
 		watcher, err := dev.NewWatcher(watcherOpts)
 		if err != nil {

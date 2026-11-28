@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime/debug"
 
 	"github.com/iannil/huan/internal/build"
 	"github.com/iannil/huan/internal/build/snapshot"
@@ -70,6 +71,33 @@ func (r *devRebuilder) startup(opts build.Options) error {
 	return r.buildInto(opts, r.liveDir, r.openSession(in, r.liveDir, nil))
 }
 
+// safeRebuild is rebuild for the queue callback: a panic anywhere in it
+// becomes the error "rebuild panicked: <value>" and is handled like a failed
+// rebuild (prev is dropped), so it neither kills dev nor leaves the
+// RebuildQueue's running flag stuck.
+func (r *devRebuilder) safeRebuild(opts build.Options) (err error) {
+	defer r.recoverPanic(&err)
+	return r.rebuild(opts)
+}
+
+// recoverPanic must itself be the deferred call so recover sees the panic.
+func (r *devRebuilder) recoverPanic(err *error) {
+	v := recover()
+	if v == nil {
+		return
+	}
+	r.prev = nil
+	fmt.Fprintf(r.cmd.ErrOrStderr(), "huan: rebuild panic: %v\n%s", v, debug.Stack())
+	*err = fmt.Errorf("rebuild panicked: %v", v)
+}
+
+// runBuildSafe runs the build and image step with a panic turned into an
+// error, so buildInto still finishes the session with it.
+func (r *devRebuilder) runBuildSafe(opts build.Options) (err error) {
+	defer r.recoverPanic(&err)
+	return r.runBuild(opts)
+}
+
 // rebuild runs one watch or manual rebuild. opts is dev's build options with
 // this rebuild's timings; rebuild sets OutputDir and Snapshot.
 func (r *devRebuilder) rebuild(opts build.Options) error {
@@ -107,7 +135,7 @@ func (r *devRebuilder) rebuildFull(opts build.Options, in devSessionInputs) erro
 func (r *devRebuilder) buildInto(opts build.Options, dir string, session *snapshot.Session) error {
 	opts.OutputDir = dir
 	opts.Snapshot = session
-	err := r.runBuild(opts)
+	err := r.runBuildSafe(opts)
 	r.prev = nil
 	if session == nil {
 		return err

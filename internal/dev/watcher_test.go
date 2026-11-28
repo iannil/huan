@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -430,14 +431,44 @@ func TestWatcherLogsChangedPaths(t *testing.T) {
 
 func TestWatcherCallsOnDirtyBeforeDebounce(t *testing.T) {
 	dir := t.TempDir()
-	const debounce = 100 * time.Millisecond
-	dirtyAt := make(chan time.Time, 4)
-	changesAt := make(chan time.Time, 4)
+	const debounce = 200 * time.Millisecond
+	var (
+		mu        sync.Mutex
+		log       []string // "dirty" / "changes", in call order
+		firstAt   time.Time
+		changesAt time.Time
+	)
+	logged := func() (dirty int, changes bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, k := range log {
+			if k == "dirty" {
+				dirty++
+			} else {
+				changes = true
+			}
+		}
+		return dirty, changes
+	}
 	w, err := NewWatcher(WatcherOptions{
 		SourceDir: dir,
 		Debounce:  debounce,
-		OnDirty:   func() { trySendTime(dirtyAt) },
-		OnChanges: func([]string) { trySendTime(changesAt) },
+		OnDirty: func() {
+			mu.Lock()
+			if firstAt.IsZero() {
+				firstAt = time.Now()
+			}
+			log = append(log, "dirty")
+			mu.Unlock()
+		},
+		OnChanges: func([]string) {
+			mu.Lock()
+			if changesAt.IsZero() {
+				changesAt = time.Now()
+			}
+			log = append(log, "changes")
+			mu.Unlock()
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -446,41 +477,56 @@ func TestWatcherCallsOnDirtyBeforeDebounce(t *testing.T) {
 	defer cancel()
 	go w.Run(ctx) //nolint:errcheck
 
-	if err := os.WriteFile(filepath.Join(dir, "page.md"), []byte("v1"), 0o644); err != nil {
+	waitFor := func(what string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for !cond() {
+			if time.Now().After(deadline) {
+				mu.Lock()
+				got := append([]string(nil), log...)
+				mu.Unlock()
+				t.Fatalf("timed out waiting for %s; log %v", what, got)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+
+	page := filepath.Join(dir, "page.md")
+	if err := os.WriteFile(page, []byte("v1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	var dirty, changed time.Time
-	select {
-	case dirty = <-dirtyAt:
-	case <-time.After(3 * time.Second):
-		t.Fatal("OnDirty not called")
+	waitFor("first OnDirty", func() bool { n, _ := logged(); return n > 0 })
+	// Let the first write's raw events settle, still well inside the burst.
+	time.Sleep(20 * time.Millisecond)
+	n1, delivered := logged()
+	if delivered {
+		t.Fatal("OnChanges before the debounce elapsed")
 	}
-	select {
-	case changed = <-changesAt:
-	case <-time.After(3 * time.Second):
-		t.Fatal("OnChanges not called")
-	}
-	if !dirty.Before(changed) {
-		t.Fatalf("OnDirty at %v is not before OnChanges at %v", dirty, changed)
-	}
-	if gap := changed.Sub(dirty); gap < debounce/2 {
-		t.Fatalf("OnDirty only %v before OnChanges, want at least %v", gap, debounce/2)
-	}
-	// The next burst calls OnDirty again.
-	for len(dirtyAt) > 0 {
-		<-dirtyAt
-	}
-	if err := os.WriteFile(filepath.Join(dir, "page.md"), []byte("v2"), 0o644); err != nil {
+
+	// A second write inside the same burst calls OnDirty again.
+	if err := os.WriteFile(page, []byte("v2"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-dirtyAt:
-	case <-time.After(3 * time.Second):
-		t.Fatal("OnDirty not called for the second burst")
+	waitFor("OnDirty for the second write", func() bool { n, _ := logged(); return n > n1 })
+	if _, delivered := logged(); delivered {
+		t.Fatal("burst delivered before the second write's OnDirty")
+	}
+	waitFor("OnChanges", func() bool { _, c := logged(); return c })
+
+	mu.Lock()
+	defer mu.Unlock()
+	if log[0] != "dirty" {
+		t.Fatalf("first callback %q, want dirty; log %v", log[0], log)
+	}
+	if gap := changesAt.Sub(firstAt); gap < debounce/2 {
+		t.Fatalf("first OnDirty only %v before OnChanges, want at least %v", gap, debounce/2)
 	}
 }
 
-func TestWatcherIgnoresHuanDir(t *testing.T) {
+// Dot directories are never watched, so this passes even without the
+// IgnoreDirs entry; it proves writes under <source>/.huan never reach the
+// callbacks, whichever rule catches them.
+func TestWatcherIgnoresDotHuanDir(t *testing.T) {
 	dir := t.TempDir()
 	var dirty atomic.Int32
 	changes := make(chan []string, 4)
@@ -536,13 +582,5 @@ func TestWatcherIgnoresHuanDir(t *testing.T) {
 	}
 	if dirty.Load() == 0 {
 		t.Fatal("OnDirty not called for the content write")
-	}
-}
-
-// trySendTime records the current time without ever blocking the watcher.
-func trySendTime(ch chan time.Time) {
-	select {
-	case ch <- time.Now():
-	default:
 	}
 }

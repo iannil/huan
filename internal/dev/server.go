@@ -85,6 +85,7 @@ func (s *Server) Run(ctx context.Context) error {
 	// behavior.
 	fileServer := http.FileServer(http.Dir(s.opts.OutputDir))
 	var content http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r = uncachedRequest(w, r)
 		if pathResolvesToFile(s.opts.OutputDir, r.URL.Path) {
 			fileServer.ServeHTTP(w, r)
 			return
@@ -138,9 +139,30 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	}()
 
+	// Shutdown waits for active requests but does not cancel their
+	// contexts: release the requests waiting for a rebuild first.
+	if s.opts.Gate != nil {
+		s.opts.Gate.Close()
+	}
 	err = httpSrv.Shutdown(shutdownCtx)
 	signal.Stop(sigCh)
 	return err
+}
+
+// uncachedRequest makes a site content response uncacheable: it sets
+// Cache-Control: no-store and returns r without the conditional headers, so
+// the file server never answers 304. File mtimes have one-second precision
+// in Last-Modified; a page rewritten within the same second as the copy a
+// browser holds would otherwise revalidate as unchanged.
+func uncachedRequest(w http.ResponseWriter, r *http.Request) *http.Request {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Header.Get("If-Modified-Since") == "" && r.Header.Get("If-None-Match") == "" {
+		return r
+	}
+	r = r.Clone(r.Context())
+	r.Header.Del("If-Modified-Since")
+	r.Header.Del("If-None-Match")
+	return r
 }
 
 // isGateBypass reports whether r targets a dev route that must never wait
@@ -222,7 +244,7 @@ func serveNotFoundHTML(w http.ResponseWriter, r *http.Request, outputDir string)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNotFound)
 	_, _ = io.Copy(w, rs)
 }

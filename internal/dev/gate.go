@@ -16,9 +16,10 @@ import (
 type gateState int
 
 const (
-	gateOpen   gateState = iota // the served output is the latest build
-	gateClosed                  // a rebuild is pending or running
-	gateFailed                  // the latest rebuild failed
+	gateOpen     gateState = iota // the served output is the latest build
+	gateClosed                    // a rebuild is pending or running
+	gateFailed                    // the latest rebuild failed
+	gateShutdown                  // terminal: the dev server is shutting down
 )
 
 // Gate holds back site requests while a rebuild is pending or running, so a
@@ -54,9 +55,13 @@ func (g *Gate) SetLiveReloadURL(wsURL string) {
 }
 
 // Dirty closes the gate and returns a new generation. Safe to call repeatedly.
+// After Close it only returns the current generation.
 func (g *Gate) Dirty() uint64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.state == gateShutdown {
+		return g.gen
+	}
 	g.gen++
 	g.state, g.err = gateClosed, nil
 	g.notifyLocked()
@@ -74,7 +79,7 @@ func (g *Gate) Generation() uint64 {
 func (g *Gate) Open(gen uint64) (opened bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if gen != g.gen {
+	if gen != g.gen || g.state == gateShutdown {
 		return false
 	}
 	g.state, g.err = gateOpen, nil
@@ -88,10 +93,24 @@ func (g *Gate) Open(gen uint64) (opened bool) {
 func (g *Gate) Fail(gen uint64, err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if gen != g.gen {
+	if gen != g.gen || g.state == gateShutdown {
 		return
 	}
 	g.state, g.err = gateFailed, err
+	g.notifyLocked()
+}
+
+// Close moves the gate to its terminal state: waiters are released into it,
+// every later site request gets 503 at once, and Dirty, Open and Fail do
+// nothing. Call it before shutting the HTTP server down, whose Shutdown does
+// not cancel request contexts. Safe to call more than once.
+func (g *Gate) Close() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.state == gateShutdown {
+		return
+	}
+	g.state, g.err = gateShutdown, nil
 	g.notifyLocked()
 }
 
@@ -109,6 +128,7 @@ const (
 	outcomeFailed
 	outcomeTimeout
 	outcomeCanceled
+	outcomeShutdown
 )
 
 // wait blocks until the gate is open or failed, ctx is done or maxWait
@@ -123,6 +143,8 @@ func (g *Gate) wait(ctx context.Context) (gateOutcome, error) {
 		return outcomeOpen, nil
 	case gateFailed:
 		return outcomeFailed, err
+	case gateShutdown:
+		return outcomeShutdown, nil
 	}
 	timer := time.NewTimer(g.maxWait)
 	defer timer.Stop()
@@ -142,6 +164,8 @@ func (g *Gate) wait(ctx context.Context) (gateOutcome, error) {
 			return outcomeOpen, nil
 		case gateFailed:
 			return outcomeFailed, err
+		case gateShutdown:
+			return outcomeShutdown, nil
 		}
 	}
 }
@@ -166,6 +190,8 @@ func (g *Gate) Middleware(next http.Handler, bypass func(*http.Request) bool) ht
 			g.serveUnavailable(w, r, "Rebuild failed", msg)
 		case outcomeTimeout:
 			g.serveUnavailable(w, r, "Rebuilding", "rebuild in progress, retry shortly")
+		case outcomeShutdown:
+			g.serveUnavailable(w, r, "Shutting down", "dev server is shutting down")
 		case outcomeCanceled:
 			// The client went away; nothing is written.
 		}

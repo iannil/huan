@@ -86,22 +86,34 @@ func TestGateBlocksUntilOpen(t *testing.T) {
 	}
 }
 
+// The dev rebuild flow: a rebuild reads Generation() at its start; an event
+// arriving while it runs calls Dirty again, so its Open must fail and the
+// request stay blocked until the next rebuild, which reads the newer
+// generation, opens the gate.
 func TestGateStaysClosedOnNewerDirty(t *testing.T) {
 	g := NewGate(5 * time.Second)
 	g1 := g.Dirty()
-	g2 := g.Dirty()
+	gen := g.Generation() // rebuild R1 starts
+	if gen != g1 {
+		t.Fatalf("Generation() = %d, want %d", gen, g1)
+	}
+	done := serveGated(g, okHandler("ok"), httptest.NewRequest("GET", "/", nil))
+	g2 := g.Dirty() // a later event while R1 runs
 	if g2 == g1 {
 		t.Fatal("Dirty did not advance the generation")
 	}
-	done := serveGated(g, okHandler("ok"), httptest.NewRequest("GET", "/", nil))
-	if g.Open(g1) {
-		t.Fatal("Open(g1) opened the gate after a newer Dirty")
+	if g.Open(gen) {
+		t.Fatal("R1's Open opened the gate after a newer Dirty")
 	}
 	assertStillBlocked(t, done)
-	g.Fail(g1, errors.New("stale failure"))
+	g.Fail(gen, errors.New("stale failure"))
 	assertStillBlocked(t, done)
-	if !g.Open(g2) {
-		t.Fatal("Open(g2) returned false")
+	next := g.Generation() // rebuild R2 starts
+	if next != g2 {
+		t.Fatalf("Generation() = %d, want %d", next, g2)
+	}
+	if !g.Open(next) {
+		t.Fatal("R2's Open returned false")
 	}
 	if res := awaitResult(t, done); res.code != http.StatusOK {
 		t.Fatalf("got %d %q", res.code, res.body)
@@ -239,4 +251,34 @@ func TestGateRecoversAfterFail(t *testing.T) {
 	if res := awaitResult(t, done); res.code != http.StatusOK || res.body != "ok" {
 		t.Fatalf("got %d %q", res.code, res.body)
 	}
+}
+
+func TestGateCloseReleasesWaiters(t *testing.T) {
+	g := NewGate(time.Minute)
+	gen := g.Dirty()
+	done := serveGated(g, okHandler("ok"), httptest.NewRequest("GET", "/", nil))
+	assertStillBlocked(t, done)
+	g.Close()
+	res := awaitResult(t, done)
+	if res.code != http.StatusServiceUnavailable || !strings.Contains(res.body, "dev server is shutting down") {
+		t.Fatalf("waiter: got %d %q", res.code, res.body)
+	}
+	for _, h := range []string{"Cache-Control", "Retry-After"} {
+		if res.rec.Header().Get(h) == "" {
+			t.Fatalf("waiter: missing %s", h)
+		}
+	}
+	// Terminal: Open, Fail and Dirty change nothing.
+	if g.Open(gen) {
+		t.Fatal("Open succeeded after Close")
+	}
+	g.Fail(gen, errors.New("late"))
+	if got := g.Dirty(); got != gen {
+		t.Fatalf("Dirty after Close advanced the generation to %d", got)
+	}
+	res = awaitResult(t, serveGated(g, okHandler("ok"), httptest.NewRequest("GET", "/", nil)))
+	if res.code != http.StatusServiceUnavailable || !strings.Contains(res.body, "shutting down") {
+		t.Fatalf("after Close: got %d %q", res.code, res.body)
+	}
+	g.Close() // idempotent
 }

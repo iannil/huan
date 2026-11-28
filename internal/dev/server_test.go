@@ -331,3 +331,116 @@ func TestServerGatesSiteContentOnly(t *testing.T) {
 		t.Fatal("site content still blocked after Open")
 	}
 }
+
+// startTestServer runs a Server on tmp with gate and returns its address and
+// the channel Run's result arrives on.
+func startTestServer(t *testing.T, ctx context.Context, tmp string, gate *Gate) (string, <-chan error) {
+	t.Helper()
+	srv := New(ServerOptions{OutputDir: tmp, Bind: "127.0.0.1", Port: "0", Gate: gate})
+	addrCh := make(chan string, 1)
+	srv.addrCh = addrCh
+	runErr := make(chan error, 1)
+	go func() { runErr <- srv.Run(ctx) }()
+	select {
+	case addr := <-addrCh:
+		return addr, runErr
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not start within 2s")
+		return "", nil
+	}
+}
+
+func TestServerSiteContentIsNeverRevalidated(t *testing.T) {
+	tmp := t.TempDir()
+	writeStaticFixture(t, tmp)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr, _ := startTestServer(t, ctx, tmp, NewGate(5*time.Second))
+
+	url := "http://" + addr + "/posts/foo.html"
+	first, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Body.Close()
+	lastModified := first.Header.Get("Last-Modified")
+	if lastModified == "" {
+		t.Fatal("first response has no Last-Modified to revalidate with")
+	}
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("If-Modified-Since", lastModified)
+	req.Header.Set("If-None-Match", `"anything"`)
+	second, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(second.Body)
+	second.Body.Close()
+	for name, resp := range map[string]*http.Response{"first": first, "second": second} {
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d, want 200", name, resp.StatusCode)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("%s: Cache-Control %q, want no-store", name, got)
+		}
+	}
+	if !strings.Contains(string(body), "post foo") {
+		t.Fatalf("second body = %q", body)
+	}
+}
+
+func TestServerShutdownReleasesGateWaiters(t *testing.T) {
+	tmp := t.TempDir()
+	writeStaticFixture(t, tmp)
+	gate := NewGate(time.Minute)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr, runErr := startTestServer(t, ctx, tmp, gate)
+
+	gate.Dirty()
+	type result struct {
+		code int
+		body string
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		resp, err := http.Get("http://" + addr + "/")
+		if err != nil {
+			done <- result{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		done <- result{code: resp.StatusCode, body: string(body)}
+	}()
+	select {
+	case res := <-done:
+		t.Fatalf("request returned while the gate is closed: %+v", res)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	cancel()
+	select {
+	case err := <-runErr:
+		if err != nil {
+			t.Fatalf("Run returned %v, want nil", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not return promptly with a gate waiter present")
+	}
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("waiter: %v", res.err)
+		}
+		if res.code != http.StatusServiceUnavailable || !strings.Contains(res.body, "shutting down") {
+			t.Fatalf("waiter: got %d %q", res.code, res.body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter not released")
+	}
+}
