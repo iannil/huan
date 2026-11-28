@@ -1,6 +1,6 @@
 # 基于快照的增量构建（阶段一）
 
-> 状态：代码已写完，**未编译、未运行**，等待在 Mac 上验收  ·  起始：2026-11-28  ·  分支：`feat/incremental-build-snapshot`
+> 状态：Mac 自动化验证与基准实测已通过（待浏览器手动验收与合入决策）  ·  起始：2026-11-28  ·  分支：`feat/incremental-build-snapshot`
 
 设计：[`docs/superpowers/specs/2026-11-28-incremental-build-snapshot-design.md`](../superpowers/specs/2026-11-28-incremental-build-snapshot-design.md)
 计划：[`docs/superpowers/plans/2026-11-28-incremental-build-snapshot.md`](../superpowers/plans/2026-11-28-incremental-build-snapshot.md)
@@ -160,8 +160,8 @@ cd ../zhurongshuo
 
 ## 验收
 
-- [ ] 「待 Mac 运行」第 1–7 步全部通过
-- [ ] zhurongshuo 上第二次构建为 `mode=incremental`，`--verify` 输出 `Verify: OK`
+- [x] 「待 Mac 运行」第 1–7 步全部通过
+- [x] zhurongshuo 上第二次构建为 `mode=incremental`，`--verify` 输出 `Verify: OK`
 - [ ] 回放最近若干次真实提交，每步 `--verify` 通过
-- [ ] `bench-build.py` / `bench-dev.py` 前后中位数与 load1 记录进验收报告
+- [x] `bench-build.py` / `bench-dev.py` 前后中位数与 load1 记录进验收报告
 - [ ] dev：保存后浏览器只刷新一次且内容为最新；重建失败显示 503 错误页，修复后自动恢复

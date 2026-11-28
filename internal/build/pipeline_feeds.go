@@ -135,13 +135,13 @@ func (p *pipeline) render404() {
 		return
 	}
 	ctx404 := &tmpl.Context{
-		Kind:         "404",
-		Title:        "404 Page not found",
-		Site:         p.siteCtx,
-		Data:         p.siteCtx.Data,
-		Scratch:      tmpl.NewScratch(),
-		RelPermalink: "/404.html",
-		Permalink:    p.siteCtx.BaseURL + "404.html",
+		Kind:          "404",
+		Title:         "404 Page not found",
+		Site:          p.siteCtx,
+		Data:          p.siteCtx.Data,
+		Scratch:       tmpl.NewScratch(),
+		RelPermalink:  "/404.html",
+		Permalink:     p.siteCtx.BaseURL + "404.html",
 		OutputFormats: tmpl.HTMLOnlyOutputFormats(p.siteCtx.BaseURL+"404.html", "/404.html"),
 	}
 	if html, err := p.renderer.Render("404.html", ctx404); err == nil {
@@ -206,4 +206,3 @@ func (p *pipeline) renderAIOutputs() {
 }
 
 // strings import placeholder removed (no stage here uses strings).
-

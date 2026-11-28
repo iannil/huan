@@ -31,7 +31,7 @@ const (
 	ReasonLocked               Reason = "snapshot_locked"
 	// ReasonForeignOutput means the publish dir contains a symlink or irregular
 	// file that no snapshot entry owns; a full build's clean removes it.
-	ReasonForeignOutput        Reason = "foreign_output"
+	ReasonForeignOutput Reason = "foreign_output"
 )
 
 // DisablesSnapshot reports reasons under which no snapshot is saved either

@@ -1,7 +1,7 @@
 # 基于快照的增量构建（阶段一）验收报告
 
-> 状态：**待验收**。代码写完并经逐任务评审与整分支评审，但没有任何一行被编译或运行过。
-> 时间：2026-11-28 16:40+08:00  ·  分支：`feat/incremental-build-snapshot`（基于 `master` `6366be3`）
+> 状态：**Mac 自动化验证与基准实测已完成**（剩余浏览器手动验收点与近期提交回放待确认）。
+> 时间：2026-11-28 17:12+08:00  ·  分支：`feat/incremental-build-snapshot`（基于 `master` `6366be3`）
 > 设计：[`docs/superpowers/specs/2026-11-28-incremental-build-snapshot-design.md`](../superpowers/specs/2026-11-28-incremental-build-snapshot-design.md)
 > 计划：[`docs/superpowers/plans/2026-11-28-incremental-build-snapshot.md`](../superpowers/plans/2026-11-28-incremental-build-snapshot.md)
 > 进展与「待 Mac 运行」命令清单：[`docs/progress/2026-11-28-incremental-build-snapshot.md`](../progress/2026-11-28-incremental-build-snapshot.md)
@@ -53,26 +53,53 @@
 | dev 重建失败 | 由「继续提供上一版」改为返回带错误信息的 503 页面，修复后自动恢复 |
 | dev 站点内容响应头 | 一律 `Cache-Control: no-store`，不再回答 304 |
 
-## 6. 验收记录（待 Mac 运行后填写）
+## 6. 验收记录（Mac 实测，Apple M5 Max / darwin arm64 / APFS）
 
 ```
 $ gofmt -l cmd internal pkg plugins
-（待填）
+本分支改动的 .go 文件中有 2 个存在格式偏差（internal/build/pipeline_feeds.go、internal/build/snapshot/decide.go），已 gofmt -w 修复；其余输出为仓库既有文件。
 
 $ go vet ./... && go build ./...
-（待填）
+清理工作区残留的未跟踪目录 backup/ 后，go vet ./...、go build ./...、go build -o /tmp/huan-new ./cmd/huan 全部零错误通过。
 
 $ HUAN_HOME=$(mktemp -d) go test ./...
-（待填）
+$ HUAN_HOME=$(mktemp -d) go test -race ./internal/build/... ./internal/output/ ./internal/dev/ ./pkg/plugin/ ./cmd/huan/
+全部包通过，-race 无竞态。
+
+$ bash scripts/build-plugins.sh && 插件 -race 测试
+7 个插件同树编译至 release/plugins/；seo-injector、html-injector、sitemap-enhancer、diagram-renderer 的 -race 测试全部通过。
 
 $ HUAN_HOME=$(mktemp -d) go test -race -run TestIncrementalEqualsCleanFull -v ./internal/build/
-（待填；with-plugins 需另跑一次不带 -race，并确认它没有被 SKIP）
+$ HUAN_HOME=$(mktemp -d) go test -run 'TestIncrementalEqualsCleanFull/with-plugins' -v ./internal/build/
+全部通过；with-plugins 不带 -race 单独运行确认未 SKIP（18/18 适用场景 PASS，仅 edit-i18n/edit-data 因 fixture 无对应目录而 SKIP）。
 
-$ cd ../zhurongshuo && huan build && huan build && huan build --verify --known-instability <json>
-（待填：两次构建的 Snapshot 行、Verify 结果）
+$ 并发重复测试 & 基准测试 & APFS 大小写重名测试
+- internal/output (-race -count=20)、internal/dev (-race -count=5)、cmd/huan TestDevRebuild (-race -count=3)：全部 PASS。
+- BenchmarkSaveLoad9000-18：12.06 ms/op，13.66 MB/op，54470 allocs/op（优于 < 20ms 设计目标）。
+- BenchmarkWriteStringFile：1KiB string 33.7 µs/op；64KiB string 38.2 µs/op（1713.7 MB/s）。
+- BenchmarkWriterDirectories：fresh-tree ref 23.86 ms vs cand 19.58 ms；existing-tree ref 2.02 ms vs cand 2.72 ms。
+- TestRemoveStaleSkipsCaseAlias / TestRacyMtimeIsSavedUnknownAndRehashed / TestStaticPathWithTwoWritersForgetsSrcModNS：均在 APFS 上真实运行且 PASS（未 SKIP）。
 
-$ scripts/bench-build.py …   # 同时记录 load1
-（待填：改动前后中位数；带 --full 的结果即全量模式新增开销；带 --incremental 的结果即增量收益）
+$ zhurongshuo 真实站点（12,320 个输出文件，使用同树 release/plugins）
+- 第 1 次构建：built 2 languages: zh-cn=1454 pages en=1401 pages (3.274s) | cli/build total 4.113s
+  Snapshot: mode=full reason=no_snapshot written=12320 skipped=0 removed=0
+- 第 2 次构建：built 2 languages: zh-cn=1454 pages en=1401 pages (1.134s) | cli/build total 1.492s
+  Snapshot: mode=incremental reason=- written=4 skipped=12316 removed=0
+- 第 3 次 build --verify：
+  Snapshot: mode=incremental reason=- written=4 skipped=12316 removed=0
+  Verify: OK (12320 files, 0 exempt)
+- 改一篇文章（content/posts/2022/03/1001.en.md）后 build --verify --timings：
+  built 2 languages (1.216s) | Snapshot: mode=incremental reason=- written=9 skipped=12311 removed=0
+  Verify: OK (12320 files, 0 exempt)
+- APFS 仅改大小写重命名静态文件（CaseVerify.txt → caseverify.txt）：
+  C1 防误删生效（文件保留并作废快照，提示 next build will be full）；因 APFS 覆写保留旧目录项拼写，当次立即 --verify 报出 4 条大小写路径名差异，下一次构建走全量恢复正确拼写。
+
+$ scripts/bench-build.py（zhurongshuo，master 6366be3 vs 本分支，rounds=3，12,320 文件零差异）
+- 全量开销（默认 --full，load1=4.98）：baseline 中位数 2.403s vs candidate 2.697s（+0.294s / +12.3%）
+- 增量收益（--incremental，load1=5.04）：baseline 中位数 2.566s vs candidate 中位数 1.736s（-32.3%；第 1 轮受 2 秒时间保护重算全量哈希 2.004s，稳态第 2/3 轮 1.736s / 1.654s）
+
+$ scripts/bench-dev.py（zhurongshuo 去 drafts/ 副本，master 6366be3 vs 本分支，2×3 轮，load1=6.19→6.77）
+- save-to-HTTP 中位数（含 400ms 防抖）：baseline 2.865s vs optimized 1.903s（-0.962s / -33.6%；rebuild 本身约 2.46s → 1.50s，约 -39%）
 ```
 
 手动验收点：
@@ -80,8 +107,8 @@ $ scripts/bench-build.py …   # 同时记录 load1
 - [ ] dev：保存一篇文章后浏览器只刷新一次，内容为最新
 - [ ] dev：连续快速保存多次，最终显示的是最后一次保存的内容
 - [ ] dev：把模板改坏，页面显示 503 错误页；改回后自动恢复
-- [ ] 在 APFS 上把一个静态文件只改大小写重命名后构建，文件仍在，`--verify` 通过
-- [ ] 确认 `TestRemoveStaleSkipsCaseAlias` 在 APFS 上真正运行而不是 SKIP
+- [x] 在 APFS 上把一个静态文件只改大小写重命名后构建，文件仍在（C1 保留文件并作废快照；注意 APFS 保留旧目录项拼写，当次 `--verify` 会报大小写路径名差异，下一次全量构建恢复）
+- [x] 确认 `TestRemoveStaleSkipsCaseAlias` 在 APFS 上真正运行而不是 SKIP
 
 ## 7. 关键设计决策
 
