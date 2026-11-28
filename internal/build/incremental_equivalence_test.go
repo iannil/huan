@@ -56,7 +56,34 @@ type eqSite struct {
 	staticFile string
 	// layout is a template that renders every regular page.
 	layout string
+	// pageOut is the output file of page, relative to the publish dir; set
+	// where a check reads it.
+	pageOut string
+	// i18nFile holds i18nOld, which edit-i18n replaces with i18nNew; "" when
+	// the site has no i18n file. dataFile, dataOld and dataNew do the same
+	// for edit-data.
+	i18nFile string
+	i18nOld  string
+	i18nNew  string
+	dataFile string
+	dataOld  string
+	dataNew  string
+	// write creates the site in a temp dir and returns it; nil copies the
+	// fixture called name.
+	write func(t *testing.T) string
+	// only lists the scenarios run for the site; nil runs all of them.
+	// The determinism check always runs.
+	only map[string]bool
 }
+
+// Values of the synthetic site's i18n and data files before and after the
+// edit-i18n and edit-data scenarios.
+const (
+	eqI18nOld = "Hello from i18n v1"
+	eqI18nNew = "Hello from i18n v2"
+	eqDataOld = "Motto from data v1"
+	eqDataNew = "Motto from data v2"
+)
 
 var eqSites = []eqSite{
 	{
@@ -103,6 +130,58 @@ var eqSites = []eqSite{
 		staticFile: "static/logo.svg",
 		layout:     "layouts/_default/single.html",
 	},
+	{
+		// No fixture has i18n or data files; this site is written by the
+		// test and its layout renders one value of each on every page.
+		name:       "synthetic-i18n-data",
+		page:       "content/posts/first.md",
+		pageOut:    "posts/first/index.html",
+		staticFile: "static/site.css",
+		layout:     "layouts/_default/single.html",
+		i18nFile:   "i18n/en.yaml",
+		i18nOld:    eqI18nOld,
+		i18nNew:    eqI18nNew,
+		dataFile:   "data/site.yaml",
+		dataOld:    eqDataOld,
+		dataNew:    eqDataNew,
+		write:      eqWriteSyntheticSite,
+		only:       map[string]bool{"edit-body": true, "edit-i18n": true, "edit-data": true},
+	},
+}
+
+// eqWriteSyntheticSite writes a single-language site whose single layout
+// renders the i18n key "greeting" (i18n/en.yaml) and .Site.Data.site.motto
+// (data/site.yaml). Single-language builds load every file in i18n/
+// (pipeline.loadI18nBundle) and data files on every build.
+func eqWriteSyntheticSite(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "synthetic-i18n-data")
+	eqWrite(t, dir, "huan.yaml", "baseURL: http://127.0.0.1:1313/\ntitle: Equivalence synthetic site\nlanguageCode: en\npublishDir: public\n")
+	eqWrite(t, dir, "i18n/en.yaml", "greeting:\n  other: \""+eqI18nOld+"\"\n")
+	eqWrite(t, dir, "data/site.yaml", "motto: \""+eqDataOld+"\"\n")
+	eqWrite(t, dir, "layouts/_default/single.html", "<!DOCTYPE html>\n"+
+		"<html><head><meta charset=\"utf-8\"><title>{{ .Title }} - {{ .Site.Title }}</title></head>\n"+
+		"<body><p class=\"greeting\">{{ i18n \"greeting\" }}</p><p class=\"motto\">{{ .Site.Data.site.motto }}</p>"+
+		"<h1 id=\"page-title\">{{ .Title }}</h1><article>{{ .Content }}</article></body></html>\n")
+	eqWrite(t, dir, "layouts/_default/list.html", "<!DOCTYPE html>\n"+
+		"<html><head><meta charset=\"utf-8\"><title>{{ .Title }} - {{ .Site.Title }}</title></head>\n"+
+		"<body><h1>{{ .Title }}</h1>{{ range .Pages }}<a class=\"post-link\" href=\"{{ .RelPermalink }}\">{{ .Title }}</a>{{ end }}</body></html>\n")
+	eqWrite(t, dir, "layouts/index.html", "<!DOCTYPE html>\n"+
+		"<html><head><meta charset=\"utf-8\"><title>{{ .Site.Title }}</title></head>\n"+
+		"<body><h1>{{ .Site.Title }}</h1>{{ range .Site.RegularPages }}<a class=\"post-link\" href=\"{{ .RelPermalink }}\">{{ .Title }}</a>{{ end }}</body></html>\n")
+	eqWrite(t, dir, "content/posts/first.md", "---\ntitle: First\ndate: 2026-08-10\ntags: [alpha]\n---\nFirst body.\n")
+	eqWrite(t, dir, "content/posts/second.md", "---\ntitle: Second\ndate: 2026-08-11\ntags: [beta]\n---\nSecond body.\n")
+	eqWrite(t, dir, "static/site.css", "body{}\n")
+	return dir
+}
+
+// eqSiteDir returns a fresh writable copy of the site.
+func eqSiteDir(t *testing.T, site eqSite) string {
+	t.Helper()
+	if site.write != nil {
+		return site.write(t)
+	}
+	return eqCopySite(t, site.name)
 }
 
 // eqEdit changes the source of a site copy at dir.
@@ -114,13 +193,15 @@ type eqCheck func(t *testing.T, site eqSite, publishDir string, s *snapshot.Sess
 // eqSkip returns a non-empty reason when a scenario does not apply to a site.
 type eqSkip func(t *testing.T, site eqSite, dir string) string
 
-// eqStep is one edit followed by an incremental-mode build and a comparison
-// with a clean full build.
+// eqStep is one edit followed by a build with the expected mode and a
+// comparison with a clean full build. Unless mayBeUnchanged, the edit must
+// change the clean full build, so a step cannot pass vacuously.
 type eqStep struct {
-	name        string
-	edit        eqEdit
-	incremental bool
-	check       eqCheck
+	name           string
+	edit           eqEdit
+	incremental    bool
+	mayBeUnchanged bool
+	check          eqCheck
 }
 
 // eqScenario is a sequence of steps on one site copy that shares one
@@ -158,6 +239,15 @@ func (sc eqScenario) withCheck(f eqCheck) eqScenario {
 	return sc
 }
 
+// allowUnchanged marks every step as one whose edit leaves the output bytes
+// unchanged by design.
+func (sc eqScenario) allowUnchanged() eqScenario {
+	for i := range sc.steps {
+		sc.steps[i].mayBeUnchanged = true
+	}
+	return sc
+}
+
 // eqScenarios is the scenario table of the spec's test section (task 11).
 func eqScenarios() []eqScenario {
 	return []eqScenario{
@@ -174,9 +264,10 @@ func eqScenarios() []eqScenario {
 		eqOne("modify-static", true, eqModifyStatic).withSkip(eqNeedStatic),
 		eqOne("delete-static", true, eqDeleteStatic).withSkip(eqNeedStatic),
 		eqOne("edit-layout", true, eqEditLayout),
-		eqOne("edit-i18n", true, eqEditFirstIn("i18n")).withSkip(eqNeedFilesIn("i18n")),
-		eqOne("edit-data", true, eqEditFirstIn("data")).withSkip(eqNeedFilesIn("data")),
-		eqOne("touch-only", true, eqTouchOnly).withCheck(eqCheckNothingWritten),
+		eqOne("edit-i18n", true, eqEditI18n).withSkip(eqNeedI18n).withCheck(eqCheckPageShows(eqI18nValues)),
+		eqOne("edit-data", true, eqEditData).withSkip(eqNeedData).withCheck(eqCheckPageShows(eqDataValues)),
+		// Only mtimes change: the output must stay byte-identical.
+		eqOne("touch-only", true, eqTouchOnly).withCheck(eqCheckNothingWritten).allowUnchanged(),
 		eqSteps("five-consecutive-edits",
 			eqStep{name: "edit-body", edit: eqEditBody, incremental: true},
 			eqStep{name: "add-page", edit: eqAddPage, incremental: true},
@@ -185,7 +276,9 @@ func eqScenarios() []eqScenario {
 			eqStep{name: "delete-added-page", edit: eqDeleteNewPage, incremental: true},
 		),
 		eqOne("edit-config", false, eqEditConfig).withCheck(eqCheckReason(snapshot.ReasonConfig)),
-		eqOne("page-to-bundle", true, eqPageToBundle),
+		// a.md and a/index.md publish the same URL, so the output may be
+		// identical; the scenario is about the source path changing under it.
+		eqOne("page-to-bundle", true, eqPageToBundle).allowUnchanged(),
 	}
 }
 
@@ -195,6 +288,9 @@ func TestIncrementalEqualsCleanFull(t *testing.T) {
 		t.Run(site.name, func(t *testing.T) {
 			t.Run("determinism", func(t *testing.T) { eqRunDeterminism(t, site) })
 			for _, sc := range eqScenarios() {
+				if site.only != nil && !site.only[sc.name] {
+					continue
+				}
 				t.Run(sc.name, func(t *testing.T) { eqRunScenario(t, site, sc) })
 			}
 		})
@@ -204,7 +300,7 @@ func TestIncrementalEqualsCleanFull(t *testing.T) {
 // eqRunDeterminism builds the unedited source twice without a session: the
 // comparisons of every scenario are meaningful only if this is equal.
 func eqRunDeterminism(t *testing.T, site eqSite) {
-	dir := eqCopySite(t, site.name)
+	dir := eqSiteDir(t, site)
 	reg := eqRegistry(t, dir)
 	first := eqCleanBuild(t, dir, reg)
 	second := eqCleanBuild(t, dir, reg)
@@ -213,9 +309,11 @@ func eqRunDeterminism(t *testing.T, site eqSite) {
 
 // eqRunScenario builds a fresh site copy in full, then for each step applies
 // the edit, rebuilds with a new session, checks the mode and compares the
-// publish dir with a clean full build of the same source.
+// publish dir with a clean full build of the same source. It also requires
+// the edit to change that clean build (unless mayBeUnchanged) and an
+// incremental build to leave some output untouched.
 func eqRunScenario(t *testing.T, site eqSite, sc eqScenario) {
-	dir := eqCopySite(t, site.name)
+	dir := eqSiteDir(t, site)
 	if sc.skip != nil {
 		if why := sc.skip(t, site, dir); why != "" {
 			t.Skip(why)
@@ -233,6 +331,7 @@ func eqRunScenario(t *testing.T, site eqSite, sc eqScenario) {
 		t.Fatalf("first build: Incremental()=%v Reason()=%q, want a full build with reason %q",
 			first.Incremental(), first.Reason(), snapshot.ReasonNoSnapshot)
 	}
+	before := eqCleanBuild(t, dir, reg)
 	for i, step := range sc.steps {
 		step.edit(t, site, dir)
 		s := eqBuild(t, dir, publishDir, snapDir, reg)
@@ -240,12 +339,37 @@ func eqRunScenario(t *testing.T, site eqSite, sc eqScenario) {
 			t.Fatalf("step %d (%s): Incremental()=%v, want %v (reason %q)",
 				i+1, step.name, s.Incremental(), step.incremental, s.Reason())
 		}
+		// No scenario rewrites every output: each leaves at least an
+		// untouched page, list, feed, JSON or static file. An incremental
+		// build that skipped nothing did not run with the recorder attached.
+		if st := s.Stats(); step.incremental && st.Skipped == 0 {
+			t.Errorf("step %d (%s): incremental build skipped no output (stats %+v)", i+1, step.name, st)
+		}
 		t.Logf("step %d (%s): reason=%q stats=%+v; comparing with a clean full build",
 			i+1, step.name, s.Reason(), s.Stats())
-		snapAssertSameTree(t, publishDir, eqCleanBuild(t, dir, reg))
+		after := eqCleanBuild(t, dir, reg)
+		snapAssertSameTree(t, publishDir, after)
+		if !step.mayBeUnchanged {
+			eqAssertChanged(t, before, after, fmt.Sprintf("step %d (%s)", i+1, step.name))
+		}
 		if step.check != nil {
 			step.check(t, site, publishDir, s)
 		}
+		before = after
+	}
+}
+
+// eqAssertChanged fails when the clean full builds before and after an edit
+// are equal: the edit did not reach the output and the comparison with the
+// incremental build would prove nothing.
+func eqAssertChanged(t *testing.T, before, after, label string) {
+	t.Helper()
+	d, err := snapshot.CompareTrees(before, after, nil)
+	if err != nil {
+		t.Fatalf("%s: compare clean builds: %v", label, err)
+	}
+	if d.Empty() {
+		t.Errorf("%s: the edit did not change the clean full build; the comparison would pass vacuously", label)
 	}
 }
 
@@ -284,6 +408,13 @@ func eqBuild(t *testing.T, srcDir, publishDir, snapDir string, reg *iplugin.Regi
 	}
 	if err := s.Finish(nil); err != nil {
 		t.Fatalf("Finish: %v", err)
+	}
+	// Invalidate (untracked language dir, failed write or hook) leaves
+	// Incremental() true but saves nothing; such a build may have run as a
+	// plain full build and would match the clean build trivially.
+	if s.Result() == nil {
+		t.Fatalf("Finish saved no snapshot: the session was invalidated during the build (reason %q, stats %+v)",
+			s.Reason(), s.Stats())
 	}
 	return s
 }
@@ -507,23 +638,14 @@ func eqSetFrontMatter(t *testing.T, dir, rel, key, value string) {
 	eqWrite(t, dir, rel, delim+eqSetKeyLine(front, key, value)+rest)
 }
 
-// eqAppendEntry adds one entry to a YAML or TOML i18n/data file, keeping it
-// valid: a table for TOML, a list item for a YAML list, a key otherwise.
-func eqAppendEntry(t *testing.T, dir, rel string) {
+// eqReplaceIn replaces the first occurrence of old in the file at rel.
+func eqReplaceIn(t *testing.T, dir, rel, old, repl string) {
 	t.Helper()
 	text := eqRead(t, dir, rel)
-	if !strings.HasSuffix(text, "\n") {
-		text += "\n"
+	if !strings.Contains(text, old) {
+		t.Fatalf("%s does not contain %q", rel, old)
 	}
-	switch {
-	case strings.EqualFold(filepath.Ext(rel), ".toml"):
-		text += "[eq_edited]\nother = \"edited by the equivalence test\"\n"
-	case strings.HasPrefix(strings.TrimSpace(text), "-"):
-		text += "- id: eq_edited\n  translation: \"edited by the equivalence test\"\n"
-	default:
-		text += "eq_edited: \"edited by the equivalence test\"\n"
-	}
-	eqWrite(t, dir, rel, text)
+	eqWrite(t, dir, rel, strings.Replace(text, old, repl, 1))
 }
 
 // --- edits ---
@@ -605,19 +727,14 @@ func eqEditLayout(t *testing.T, site eqSite, dir string) {
 	eqWrite(t, dir, site.layout, strings.Replace(text, "</body>", "<footer>edited by the equivalence test</footer></body>", 1))
 }
 
-// eqEditFirstIn edits the first YAML or TOML file below sub.
-func eqEditFirstIn(sub string) eqEdit {
-	return func(t *testing.T, site eqSite, dir string) {
-		t.Helper()
-		for _, rel := range eqFilesUnder(t, dir, sub) {
-			switch strings.ToLower(filepath.Ext(rel)) {
-			case ".yaml", ".yml", ".toml":
-				eqAppendEntry(t, dir, rel)
-				return
-			}
-		}
-		t.Skipf("fixture %s has no YAML or TOML file below %s/ to edit", site.name, sub)
-	}
+func eqEditI18n(t *testing.T, site eqSite, dir string) {
+	t.Helper()
+	eqReplaceIn(t, dir, site.i18nFile, site.i18nOld, site.i18nNew)
+}
+
+func eqEditData(t *testing.T, site eqSite, dir string) {
+	t.Helper()
+	eqReplaceIn(t, dir, site.dataFile, site.dataOld, site.dataNew)
 }
 
 func eqEditConfig(t *testing.T, site eqSite, dir string) {
@@ -652,13 +769,18 @@ func eqNeedStatic(t *testing.T, site eqSite, dir string) string {
 	return ""
 }
 
-func eqNeedFilesIn(sub string) eqSkip {
-	return func(t *testing.T, site eqSite, dir string) string {
-		if len(eqFilesUnder(t, dir, sub)) == 0 {
-			return fmt.Sprintf("fixture %s has no %s/ files to edit", site.name, sub)
-		}
-		return ""
+func eqNeedI18n(t *testing.T, site eqSite, dir string) string {
+	if site.i18nFile == "" {
+		return fmt.Sprintf("fixture %s has no i18n/ file to edit (the synthetic-i18n-data site covers i18n edits)", site.name)
 	}
+	return ""
+}
+
+func eqNeedData(t *testing.T, site eqSite, dir string) string {
+	if site.dataFile == "" {
+		return fmt.Sprintf("fixture %s has no data/ file to edit (the synthetic-i18n-data site covers data edits)", site.name)
+	}
+	return ""
 }
 
 // --- checks ---
@@ -684,6 +806,26 @@ func eqCheckReason(want snapshot.Reason) eqCheck {
 		t.Helper()
 		if got := s.Reason(); got != want {
 			t.Errorf("Reason() = %q, want %q", got, want)
+		}
+	}
+}
+
+func eqI18nValues(site eqSite) (before, after string) { return site.i18nOld, site.i18nNew }
+
+func eqDataValues(site eqSite) (before, after string) { return site.dataOld, site.dataNew }
+
+// eqCheckPageShows requires the incremental output of site.pageOut to render
+// the edited value and no longer the old one.
+func eqCheckPageShows(values func(site eqSite) (before, after string)) eqCheck {
+	return func(t *testing.T, site eqSite, publishDir string, s *snapshot.Session) {
+		t.Helper()
+		before, after := values(site)
+		page, err := os.ReadFile(filepath.Join(publishDir, filepath.FromSlash(site.pageOut)))
+		if err != nil {
+			t.Fatalf("read %s: %v", site.pageOut, err)
+		}
+		if !strings.Contains(string(page), after) || strings.Contains(string(page), before) {
+			t.Errorf("%s must show %q instead of %q after the edit:\n%s", site.pageOut, after, before, page)
 		}
 	}
 }
