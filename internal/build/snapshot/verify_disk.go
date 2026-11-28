@@ -7,11 +7,9 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
-	"strings"
 	"sync"
 )
 
@@ -48,6 +46,8 @@ type diskScan struct {
 	jobs      []diskJob
 	matched   map[string]bool // entry keys whose path exists on disk (any file type)
 	strays    []string        // regular files with no entry, slash-separated and relative
+	dirs      []string        // real directories below root, in walk (pre-)order
+	foreign   bool            // an unowned symlink or irregular file exists
 	untrusted map[string]bool
 }
 
@@ -63,7 +63,10 @@ type entryAlias struct {
 // marks Unsettled entries untrusted. It returns ReasonTooManyUntrusted or
 // ReasonDerivedUntrusted when the build must fall back to full.
 //
-// Nothing is deleted when a non-empty Reason is returned. workers <= 0 means
+// It also returns ReasonForeignOutput when an unowned symlink or irregular
+// file exists, since only a full build's clean removes those. Nothing is
+// deleted when a non-empty Reason is returned; otherwise every empty
+// directory below publishDir is pruned. workers <= 0 means
 // runtime.GOMAXPROCS(0).
 func VerifyDisk(publishDir string, prev *Snapshot, workers int) (DiskReport, Reason, error) {
 	report := DiskReport{Untrusted: map[string]bool{}}
@@ -82,7 +85,7 @@ func VerifyDisk(publishDir string, prev *Snapshot, workers int) (DiskReport, Rea
 	applyVerdicts(scan.jobs, verifyEntries(scan.jobs, workers), &report)
 	markMissingAndUnsettled(prev, scan.matched, report.Untrusted)
 
-	if reason := untrustedReason(prev, report.Untrusted); reason != "" {
+	if reason := untrustedReason(prev, report.Untrusted, scan.foreign); reason != "" {
 		return report, reason, nil
 	}
 
@@ -91,7 +94,7 @@ func VerifyDisk(publishDir string, prev *Snapshot, workers int) (DiskReport, Rea
 	if err != nil {
 		return report, "", err
 	}
-	pruneEmptyDirs(root, removed)
+	pruneEmptyDirs(root, scan.dirs)
 	return report, "", nil
 }
 
@@ -145,6 +148,13 @@ func scanPublishDir(root string, prev *Snapshot) (*diskScan, error) {
 			// Directories, symlinks and other irregular files never hold an
 			// entry's final content.
 			scan.untrusted[rel] = true
+		case !d.IsDir():
+			// An unowned symlink or irregular file: never followed or deleted
+			// here, so the build must fall back to full.
+			scan.foreign = true
+		}
+		if d.IsDir() {
+			scan.dirs = append(scan.dirs, rel)
 		}
 		return nil
 	})
@@ -249,19 +259,26 @@ func markMissingAndUnsettled(prev *Snapshot, matched, untrusted map[string]bool)
 	}
 }
 
-// untrustedReason decides whether the untrusted set forces a full build.
-// Derived entries are checked first; Unsettled entries do not count toward
-// the threshold.
-func untrustedReason(prev *Snapshot, untrusted map[string]bool) Reason {
+// untrustedReason decides whether the disk state forces a full build. The
+// order is: an untrusted derived entry, foreign output, then the threshold.
+// Unsettled entries do not count toward the threshold.
+func untrustedReason(prev *Snapshot, untrusted map[string]bool, foreign bool) Reason {
 	counted := 0
+	derived := false
 	for key := range untrusted {
 		e := prev.Entries[key]
 		if e != nil && e.Source == SourceDerived {
-			return ReasonDerivedUntrusted
+			derived = true
 		}
 		if e == nil || !e.Unsettled {
 			counted++
 		}
+	}
+	if derived {
+		return ReasonDerivedUntrusted
+	}
+	if foreign {
+		return ReasonForeignOutput
 	}
 	total := len(prev.Entries)
 	if total > 0 && float64(counted)/float64(total) > UntrustedFullThreshold {
@@ -342,29 +359,14 @@ func findAlias(aliases []entryAlias, info fs.FileInfo) (string, bool) {
 	return "", false
 }
 
-// pruneEmptyDirs removes, deepest first, the directories that held a removed
-// file (and their ancestors) once they are empty. root itself is never
-// removed. Failures are ignored: a leftover empty directory is harmless.
-func pruneEmptyDirs(root string, removed []string) {
-	candidates := map[string]bool{}
-	for _, rel := range removed {
-		for dir := path.Dir(rel); dir != "." && dir != "/" && !candidates[dir]; dir = path.Dir(dir) {
-			candidates[dir] = true
-		}
-	}
-	dirs := make([]string, 0, len(candidates))
-	for dir := range candidates {
-		dirs = append(dirs, dir)
-	}
-	sort.Slice(dirs, func(i, j int) bool {
-		di, dj := strings.Count(dirs[i], "/"), strings.Count(dirs[j], "/")
-		if di != dj {
-			return di > dj
-		}
-		return dirs[i] < dirs[j]
-	})
-	for _, dir := range dirs {
-		full := filepath.Join(root, filepath.FromSlash(dir))
+// pruneEmptyDirs removes every empty directory below root, deepest first, so
+// a directory holding only empty directories goes too. dirs is in walk
+// pre-order, so iterating it backwards visits children before parents. root
+// itself is never in dirs. Failures are ignored: a leftover empty directory
+// is harmless.
+func pruneEmptyDirs(root string, dirs []string) {
+	for i := len(dirs) - 1; i >= 0; i-- {
+		full := filepath.Join(root, filepath.FromSlash(dirs[i]))
 		children, err := os.ReadDir(full)
 		if err != nil || len(children) > 0 {
 			continue

@@ -112,6 +112,7 @@ func TestDisablesSnapshot(t *testing.T) {
 		ReasonParallelLanguages:    false,
 		ReasonDerivedUntrusted:     false,
 		ReasonTooManyUntrusted:     false,
+		ReasonForeignOutput:        false,
 		"":                         false,
 	}
 	for r, w := range want {

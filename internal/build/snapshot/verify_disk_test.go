@@ -334,7 +334,8 @@ func TestVerifyDiskSkipsSymlinksAndDirs(t *testing.T) {
 	if err := os.Symlink(outside, diskPath(root, "linkdir")); err != nil {
 		t.Fatal(err)
 	}
-	// keep/ holds only a symlink once its stray file is removed.
+	// keep/ holds a stray file next to a symlink; neither may be deleted
+	// because the unowned symlinks force a full build.
 	writeOut(t, root, "keep/stray.txt", "stray")
 	if err := os.Symlink(target, diskPath(root, "keep/link.txt")); err != nil {
 		t.Fatal(err)
@@ -354,15 +355,17 @@ func TestVerifyDiskSkipsSymlinksAndDirs(t *testing.T) {
 	snap.Entries["somedir"] = &Entry{Path: "somedir", Source: SourceCore}
 
 	report, reason := verify(t, root, snap)
-	if reason != "" {
-		t.Fatalf("reason = %q, want empty (2 of 12 untrusted)", reason)
+	if reason != ReasonForeignOutput {
+		t.Fatalf("reason = %q, want %q (unowned symlinks)", reason, ReasonForeignOutput)
 	}
+	// Entries whose path is a symlink or a directory are untrusted, not foreign.
 	if !report.Untrusted["aliased.html"] || !report.Untrusted["somedir"] || len(report.Untrusted) != 2 {
 		t.Fatalf("Untrusted = %v, want aliased.html and somedir", report.Untrusted)
 	}
-	if want := []string{"keep/stray.txt"}; !reflect.DeepEqual(report.RemovedExtra, want) {
-		t.Fatalf("RemovedExtra = %v, want %v", report.RemovedExtra, want)
+	if len(report.RemovedExtra) != 0 {
+		t.Fatalf("RemovedExtra = %v, want nothing deleted before a full build", report.RemovedExtra)
 	}
+	assertExists(t, diskPath(root, "keep/stray.txt"))
 	assertExists(t, diskPath(root, "link.txt"))
 	assertExists(t, diskPath(root, "linkdir"))
 	assertExists(t, diskPath(root, "keep/link.txt"))
@@ -371,6 +374,57 @@ func TestVerifyDiskSkipsSymlinksAndDirs(t *testing.T) {
 	assertExists(t, target)
 	if report.Rehashed != 0 {
 		t.Fatalf("Rehashed = %d, want 0", report.Rehashed)
+	}
+}
+
+func TestVerifyDiskUnownedSymlinkForcesFull(t *testing.T) {
+	root, snap := diskFixture(t, 10)
+	outside := t.TempDir()
+	target := filepath.Join(outside, "target.txt")
+	if err := os.WriteFile(target, []byte("target"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, diskPath(root, "link.txt")); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+	writeOut(t, root, "stray.txt", "stray")
+	if err := os.Mkdir(diskPath(root, "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	report, reason := verify(t, root, snap)
+	if reason != ReasonForeignOutput {
+		t.Fatalf("reason = %q, want %q", reason, ReasonForeignOutput)
+	}
+	if len(report.RemovedExtra) != 0 {
+		t.Fatalf("RemovedExtra = %v, want empty", report.RemovedExtra)
+	}
+	if len(report.Untrusted) != 0 {
+		t.Fatalf("Untrusted = %v, want empty", report.Untrusted)
+	}
+	assertExists(t, diskPath(root, "link.txt"))
+	assertExists(t, target)
+	assertExists(t, diskPath(root, "stray.txt"))
+	assertExists(t, diskPath(root, "empty"))
+}
+
+func TestVerifyDiskPrunesPreexistingEmptyDirs(t *testing.T) {
+	root, snap := diskFixture(t, 10)
+	if err := os.MkdirAll(diskPath(root, "a/b/c"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	report, reason := verify(t, root, snap)
+	if reason != "" {
+		t.Fatalf("reason = %q, want empty", reason)
+	}
+	if len(report.RemovedExtra) != 0 {
+		t.Fatalf("RemovedExtra = %v, want empty (directories are not extra files)", report.RemovedExtra)
+	}
+	assertGone(t, diskPath(root, "a"))
+	assertExists(t, root)
+	for i := 0; i < 10; i++ {
+		assertExists(t, diskPath(root, pageRel(i)))
 	}
 }
 
