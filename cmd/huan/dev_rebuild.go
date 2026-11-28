@@ -16,6 +16,10 @@ import (
 	"fmt"
 	"os"
 	"runtime/debug"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/iannil/huan/internal/build"
 	"github.com/iannil/huan/internal/build/snapshot"
@@ -53,7 +57,16 @@ type devRebuilder struct {
 	// build did not end with a saved result.
 	prev     *snapshot.Snapshot
 	lastWarn string
+
+	// pluginIDs caches the plugin identities of the header; pluginStamp is
+	// the stat of the registered plugins' .so files they were computed from.
+	pluginIDs   []snapshot.PluginID
+	pluginStamp string
 }
+
+// devPluginStampRacy is how recent a .so file's mtime may be before its stat
+// no longer vouches for its content (one coarse timestamp tick).
+const devPluginStampRacy = 2 * time.Second
 
 // devSessionInputs is the header and blockers of one build; ok is false when
 // the build runs without a snapshot session.
@@ -172,11 +185,12 @@ func (r *devRebuilder) openSession(in devSessionInputs, dir string, prev *snapsh
 }
 
 // sessionInputs recomputes the header and blockers from a freshly loaded
-// config. With --noCache, without a plugin registry (as `build` does), or
-// when the config or header cannot be computed, the build runs without a
-// session; a config error is left for the build itself to report.
+// config. With --noCache or --noSnapshot, without a plugin registry (as
+// `build` does), or when the config or header cannot be computed, the build
+// runs without a session (every rebuild then builds nextDir and swaps); a
+// config error is left for the build itself to report.
 func (r *devRebuilder) sessionInputs(timings *build.Timings) devSessionInputs {
-	if noCache, _ := r.cmd.Flags().GetBool("noCache"); noCache || r.reg == nil {
+	if snapshotFlagsDisable(r.cmd) || r.reg == nil {
 		return devSessionInputs{}
 	}
 	var in devSessionInputs
@@ -189,7 +203,7 @@ func (r *devRebuilder) sessionInputs(timings *build.Timings) devSessionInputs {
 		if pluginsDir == "" {
 			pluginsDir = plugin.DirFromSource(r.sourceDir)
 		}
-		h, err := snapshotHeader(cfg, r.reg, pluginsDir, r.snapshotParams())
+		h, err := r.headerFor(cfg, pluginsDir)
 		if err != nil {
 			r.warnOnce(fmt.Sprintf("huan: dev snapshot disabled: %v", err))
 			return nil
@@ -203,6 +217,51 @@ func (r *devRebuilder) sessionInputs(timings *build.Timings) devSessionInputs {
 		return nil
 	})
 	return in
+}
+
+// headerFor is snapshotHeader with the plugin identities computed once
+// and reused while the registered plugins and the stat of their .so files
+// stay the same. The registry is shared with the admin API, which can load,
+// unload and reload plugins while dev runs, so the identities are never
+// trusted blindly. The config hash is recomputed every time.
+func (r *devRebuilder) headerFor(cfg *config.Config, pluginsDir string) (snapshot.Header, error) {
+	stamp := devPluginStamp(r.reg, pluginsDir)
+	if stamp == "" || stamp != r.pluginStamp {
+		ids, err := snapshotPluginIDs(r.reg, pluginsDir)
+		if err != nil {
+			r.pluginIDs, r.pluginStamp = nil, ""
+			return snapshot.Header{}, err
+		}
+		r.pluginIDs, r.pluginStamp = ids, stamp
+	}
+	return snapshotHeaderWithPlugins(cfg, r.pluginIDs, r.snapshotParams())
+}
+
+// devPluginStamp describes the registered plugins by name and by the path,
+// size and mtime of the .so file snapshotPluginIDs would hash. It is "" (no
+// reuse) when a file cannot be found or stat'ed, or was modified so recently
+// that its stat does not vouch for its content.
+func devPluginStamp(reg *plugin.Registry, pluginsDir string) string {
+	if reg == nil {
+		return "-"
+	}
+	loader := plugin.NewLoader(pluginsDir)
+	all := reg.All()
+	lines := make([]string, 0, len(all))
+	recent := time.Now().Add(-devPluginStampRacy)
+	for _, p := range all {
+		path := loader.Resolve(plugin.SoFileName(p.Name()))
+		if path == "" {
+			return ""
+		}
+		info, err := os.Stat(path)
+		if err != nil || !info.ModTime().Before(recent) {
+			return ""
+		}
+		lines = append(lines, p.Name()+"\x00"+path+"\x00"+strconv.FormatInt(info.Size(), 10)+"\x00"+strconv.FormatInt(info.ModTime().UnixNano(), 10))
+	}
+	sort.Strings(lines)
+	return "plugins\n" + strings.Join(lines, "\n")
 }
 
 // snapshotParams are dev's build parameters that influence output.

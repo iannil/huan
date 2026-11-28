@@ -28,13 +28,19 @@ import (
 
 // snapshotHeader fingerprints everything outside content that affects output.
 func snapshotHeader(cfg *config.Config, reg *plugin.Registry, pluginsDir string, p snapshot.Params) (snapshot.Header, error) {
-	exe, err := executableHash()
-	if err != nil {
-		return snapshot.Header{}, fmt.Errorf("hash executable: %w", err)
-	}
 	plugins, err := snapshotPluginIDs(reg, pluginsDir)
 	if err != nil {
 		return snapshot.Header{}, err
+	}
+	return snapshotHeaderWithPlugins(cfg, plugins, p)
+}
+
+// snapshotHeaderWithPlugins is snapshotHeader for plugin identities the
+// caller already computed (dev reuses them across rebuilds).
+func snapshotHeaderWithPlugins(cfg *config.Config, plugins []snapshot.PluginID, p snapshot.Params) (snapshot.Header, error) {
+	exe, err := executableHash()
+	if err != nil {
+		return snapshot.Header{}, fmt.Errorf("hash executable: %w", err)
 	}
 	configHash, err := snapshotConfigHash(cfg)
 	if err != nil {
@@ -167,11 +173,19 @@ func absOrClean(p string) string {
 	return filepath.Clean(p)
 }
 
-// openBuildSnapshot returns nil when --noCache is set or languages build in
-// parallel; otherwise it opens the session stored under the project root.
-func openBuildSnapshot(cmd *cobra.Command, sourceDir, outputDir string, h snapshot.Header, b snapshot.Blockers) *snapshot.Session {
+// snapshotFlagsDisable reports whether --noCache or --noSnapshot turns the
+// build snapshot off: no session is opened and nothing is printed.
+func snapshotFlagsDisable(cmd *cobra.Command) bool {
 	noCache, _ := cmd.Flags().GetBool("noCache")
-	if noCache || b.NoCache || b.ParallelLanguages {
+	noSnapshot, _ := cmd.Flags().GetBool("noSnapshot")
+	return noCache || noSnapshot
+}
+
+// openBuildSnapshot returns nil when --noCache or --noSnapshot is set or
+// languages build in parallel; otherwise it opens the session stored under
+// the project root.
+func openBuildSnapshot(cmd *cobra.Command, sourceDir, outputDir string, h snapshot.Header, b snapshot.Blockers) *snapshot.Session {
+	if snapshotFlagsDisable(cmd) || b.NoCache || b.ParallelLanguages {
 		return nil
 	}
 	root, pub := absOrClean(sourceDir), absOrClean(outputDir)
@@ -192,10 +206,24 @@ func printSnapshotSummary(w io.Writer, s *snapshot.Session) {
 	if s == nil {
 		return
 	}
+	if s.Disabled() {
+		printSnapshotDisabled(w, s.Reason())
+		return
+	}
 	st := s.Stats()
 	mode, reason := snapshotModeReason(s)
 	fmt.Fprintf(w, "Snapshot: mode=%s reason=%s written=%d skipped=%d removed=%d\n",
 		mode, reason, st.Written, st.Skipped, st.Removed)
+}
+
+// printSnapshotDisabled prints the one line a build without a snapshot
+// prints in place of the summary.
+func printSnapshotDisabled(w io.Writer, reason snapshot.Reason) {
+	code := string(reason)
+	if code == "" {
+		code = "-"
+	}
+	fmt.Fprintf(w, "Snapshot: disabled reason=%s\n", code)
 }
 
 // snapshotModeReason returns the session's mode and reason code ("-" when
@@ -212,13 +240,16 @@ func snapshotModeReason(s *snapshot.Session) (mode, reason string) {
 }
 
 // buildSnapshot is the snapshot session of one `build` run together with
-// what it needs to finish and report. A nil *buildSnapshot means no session;
-// its methods are then no-ops.
+// what it needs to finish and report. A nil *buildSnapshot means no session
+// and no output; its methods are then no-ops. When disabled is set the build
+// runs exactly as without a session (session, if any, is only finished to
+// release it) and Finish prints one "Snapshot: disabled" line.
 type buildSnapshot struct {
-	cmd     *cobra.Command
-	timings *build.Timings
-	session *snapshot.Session
-	logger  *observability.Logger
+	cmd      *cobra.Command
+	timings  *build.Timings
+	session  *snapshot.Session
+	logger   *observability.Logger
+	disabled snapshot.Reason // non-empty: no snapshot for this build
 }
 
 // buildSnapshotInput is everything startBuildSnapshot needs from runBuild.
@@ -234,11 +265,16 @@ type buildSnapshotInput struct {
 }
 
 // startBuildSnapshot opens the session of one build, or returns nil when the
-// build runs without one (--noCache, parallel languages, or a header that
-// cannot be computed — the latter with one warning).
+// build runs without one and prints nothing about it (--noCache,
+// --noSnapshot, or a header that cannot be computed — the latter with one
+// warning). Parallel languages and a disabled session run without a session
+// too, but report it in one "Snapshot: disabled" line.
 func startBuildSnapshot(cmd *cobra.Command, timings *build.Timings, in buildSnapshotInput) *buildSnapshot {
-	if noCache, _ := cmd.Flags().GetBool("noCache"); noCache || in.parallel {
+	if snapshotFlagsDisable(cmd) {
 		return nil
+	}
+	if in.parallel {
+		return &buildSnapshot{cmd: cmd, timings: timings, disabled: snapshot.ReasonParallelLanguages}
 	}
 	pluginsDir := in.pluginsDir
 	if pluginsDir == "" {
@@ -264,6 +300,14 @@ func startBuildSnapshot(cmd *cobra.Command, timings *build.Timings, in buildSnap
 		session: session,
 		logger:  observability.NewLoggerWithWriter("", cmd.ErrOrStderr()),
 	}
+	if session.Disabled() {
+		// Today's behavior: no session in the build, no structured events.
+		bs.disabled = session.Reason()
+		if bs.disabled == "" {
+			bs.disabled = snapshot.ReasonUnreadable
+		}
+		return bs
+	}
 	mode, reason := snapshotModeReason(session)
 	bs.logger.Log("snapshot_mode", observability.EventPoint, map[string]any{
 		"mode":      mode,
@@ -286,18 +330,29 @@ func finishSnapshot(snap *buildSnapshot, buildErr *error) {
 	snap.Finish(*buildErr)
 }
 
-// Session returns the session to pass in build.Options.Snapshot.
+// Session returns the session to pass in build.Options.Snapshot: nil when
+// the build runs without one.
 func (bs *buildSnapshot) Session() *snapshot.Session {
-	if bs == nil {
+	if bs == nil || bs.disabled != "" {
 		return nil
 	}
 	return bs.session
 }
 
 // Finish ends the session with the build result and, on success, prints the
-// summary line. A Finish error is only a warning: the command's result stays.
+// summary line (or the disabled line). A Finish error is only a warning: the
+// command's result stays.
 func (bs *buildSnapshot) Finish(buildErr error) {
 	if bs == nil {
+		return
+	}
+	if bs.disabled != "" {
+		if bs.session != nil {
+			_ = bs.session.Finish(buildErr) // saves nothing; releases the session
+		}
+		if buildErr == nil {
+			printSnapshotDisabled(bs.cmd.OutOrStdout(), bs.disabled)
+		}
 		return
 	}
 	_ = bs.timings.Measure("cli", "snapshot finish", func() error {
@@ -306,8 +361,8 @@ func (bs *buildSnapshot) Finish(buildErr error) {
 		}
 		return nil
 	})
-	if removed := bs.session.Stats().Removed; removed > 0 {
-		bs.logger.Log("snapshot_removed", observability.EventPoint, map[string]any{"count": removed})
+	for _, removed := range bs.session.RemovedPaths() {
+		bs.logger.Log("snapshot_removed", observability.EventPoint, map[string]any{"path": removed})
 	}
 	if buildErr == nil {
 		printSnapshotSummary(bs.cmd.OutOrStdout(), bs.session)

@@ -57,7 +57,8 @@ func freeTCPPort(t *testing.T) string {
 }
 
 // startDevServer runs the real dev command on site until the test ends.
-func startDevServer(t *testing.T, site string) *devTestServer {
+// extraArgs are appended to the dev flags.
+func startDevServer(t *testing.T, site string, extraArgs ...string) *devTestServer {
 	t.Helper()
 	snapshotTestEnv(t)
 	port := freeTCPPort(t)
@@ -72,7 +73,7 @@ func startDevServer(t *testing.T, site string) *devTestServer {
 	sourceDir = site
 
 	cmd := newDevCmd()
-	if err := cmd.ParseFlags([]string{"--port", port, "--debounce", "50ms"}); err != nil {
+	if err := cmd.ParseFlags(append([]string{"--port", port, "--debounce", "50ms"}, extraArgs...)); err != nil {
 		t.Fatal(err)
 	}
 	var out, errOut lockedBuffer
@@ -187,6 +188,34 @@ func TestDevRebuildInPlaceServesLatest(t *testing.T) {
 	}
 	if _, err := os.Stat(srv.liveDir + ".next"); !os.IsNotExist(err) {
 		t.Fatalf("in-place rebuild left %s.next (err=%v)", srv.liveDir, err)
+	}
+}
+
+// With --noSnapshot dev keeps its old path: every rebuild builds a fresh
+// directory and swaps it in, still under the gate.
+func TestDevNoSnapshotSwapsEveryRebuild(t *testing.T) {
+	site := writeSnapshotSite(t, "")
+	srv := startDevServer(t, site, "--noSnapshot")
+
+	betaPath := filepath.Join(srv.liveDir, "posts", "beta", "index.html")
+	betaBefore, err := os.Stat(betaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.edit(t, site, "content/posts/alpha.md", "---\ntitle: \"Alpha\"\ndate: 2026-07-01T00:00:00Z\n---\nAlpha swapped marker.\n")
+	code, body := srv.get(t, "/posts/alpha/")
+	if code != http.StatusOK || !strings.Contains(body, "Alpha swapped marker.") {
+		t.Fatalf("right after the edit: %d %q, want the new body", code, body)
+	}
+	betaAfter, err := os.Stat(betaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(betaBefore, betaAfter) {
+		t.Fatal("unchanged page kept its file: the rebuild ran in place although --noSnapshot was set")
+	}
+	if _, err := os.Stat(filepath.Join(site, ".huan")); !os.IsNotExist(err) {
+		t.Fatalf("dev --noSnapshot created .huan (err=%v)", err)
 	}
 }
 

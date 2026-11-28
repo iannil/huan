@@ -24,6 +24,10 @@ import (
 // verifyListLimit is the most paths printed per section of a failed verify.
 const verifyListLimit = 50
 
+// errVerifyDiffers marks a verify that found differences, as opposed to one
+// that could not run.
+var errVerifyDiffers = errors.New("verify: incremental output differs from a clean full build")
+
 // verifyRequest is a parsed --verify; presenceOnly holds the
 // --known-instability paths, checked for existence only.
 type verifyRequest struct {
@@ -125,7 +129,16 @@ func exactOutputPath(rel string) bool {
 // of env. The clean build has no snapshot session, no markdown cache and no
 // timings, and its log and summary output are discarded.
 func runBuildVerify(cmd *cobra.Command, env *siteBuildEnv, req *verifyRequest) error {
-	return verifyAgainstFull(env.outputDir, cleanBuildFunc(env), req.presenceOnly, cmd.OutOrStdout())
+	return verifyAgainstFull(env.outputDir, cleanBuildFunc(env), req.presenceOnly, verifySnapshotDir(cmd, env), cmd.OutOrStdout())
+}
+
+// verifySnapshotDir is the snapshot dir of env's normal build, or "" when the
+// build ran with --noCache or --noSnapshot.
+func verifySnapshotDir(cmd *cobra.Command, env *siteBuildEnv) string {
+	if snapshotFlagsDisable(cmd) {
+		return ""
+	}
+	return snapshot.Dir(absOrClean(env.sourceDir), absOrClean(env.outputDir))
 }
 
 // cleanBuildFunc returns the runFull of verifyAgainstFull for env: a full
@@ -142,8 +155,10 @@ func cleanBuildFunc(env *siteBuildEnv) func(dir string) error {
 
 // verifyAgainstFull runs runFull into a new temporary directory, compares
 // publishDir with it and reports the result to out. The temporary directory
-// is removed on every path. A difference is an error.
-func verifyAgainstFull(publishDir string, runFull func(dir string) error, presenceOnly map[string]bool, out io.Writer) error {
+// is removed on every path. A difference is an error; it also invalidates
+// the snapshot in snapshotDir, if one exists there, since that snapshot
+// vouches for the output that just failed.
+func verifyAgainstFull(publishDir string, runFull func(dir string) error, presenceOnly map[string]bool, snapshotDir string, out io.Writer) error {
 	tmp, err := os.MkdirTemp("", "huan-verify-*")
 	if err != nil {
 		return fmt.Errorf("verify: create temp dir: %w", err)
@@ -156,7 +171,27 @@ func verifyAgainstFull(publishDir string, runFull func(dir string) error, presen
 	if err != nil {
 		return fmt.Errorf("verify: %w", err)
 	}
-	return reportVerify(out, diff)
+	err = reportVerify(out, diff)
+	if errors.Is(err, errVerifyDiffers) {
+		invalidateVerifiedSnapshot(snapshotDir, out)
+	}
+	return err
+}
+
+// invalidateVerifiedSnapshot writes the in-progress marker into snapshotDir
+// when a snapshot directory exists there, so the next build is full.
+func invalidateVerifiedSnapshot(snapshotDir string, out io.Writer) {
+	if snapshotDir == "" {
+		return
+	}
+	if info, err := os.Stat(snapshotDir); err != nil || !info.IsDir() {
+		return
+	}
+	if err := snapshot.MarkInProgress(snapshotDir); err != nil {
+		fmt.Fprintf(out, "  the build snapshot could not be invalidated: %v; run the next build with --full\n", err)
+		return
+	}
+	fmt.Fprintln(out, "  the build snapshot was invalidated; the next build will be full")
 }
 
 // reportVerify prints the verify result and returns an error when the trees
@@ -174,7 +209,7 @@ func reportVerify(out io.Writer, diff snapshot.TreeDiff) error {
 	printVerifySection(out, "only in clean build", diff.OnlyInB)
 	printVerifySection(out, "different", diff.Different)
 	total := len(diff.OnlyInA) + len(diff.OnlyInB) + len(diff.Different)
-	return fmt.Errorf("verify: incremental output differs from a clean full build (%d paths)", total)
+	return fmt.Errorf("%w (%d paths)", errVerifyDiffers, total)
 }
 
 // printVerifySection prints one line per path, at most verifyListLimit.

@@ -568,7 +568,11 @@ func (p *pipeline) populateCache(cache *PipelineCache) {
 	cache.SCRegistry = p.scRegistry
 	cache.MDRenderer = p.md
 	cache.SiteCfg = p.cfg
-	cache.Writer = p.writer
+	// A Writer with a snapshot recorder attached is bound to this build's
+	// session; reusing it would record a later build into a finished one.
+	if p.snap == nil {
+		cache.Writer = p.writer
+	}
 	cache.Renderer = p.renderer
 	cache.BuiltAt = time.Now()
 }

@@ -614,3 +614,110 @@ func TestUntrackedLanguageDirFallsBackToFull(t *testing.T) {
 		t.Error("a snapshot file exists for an untracked language dir")
 	}
 }
+
+// A page that fails to render (Result.Errors > 0) does not fail the build,
+// but the output lacks that page, so no snapshot may be saved (spec 5.7).
+func TestRenderErrorsBlockSnapshot(t *testing.T) {
+	srcDir, outDir := snapWriteSite(t)
+	writeFile(t, srcDir, filepath.Join("layouts", "_default", "single.html"),
+		`<html><body>{{ if eq .Title "Beta" }}{{ .DoesNotExist }}{{ end }}<h1>{{ .Title }}</h1>{{ .Content }}</body></html>`)
+	snapDir := t.TempDir()
+	s := snapOpen(t, snapDir, outDir, nil)
+	res, err := BuildSite(Options{SourceDir: srcDir, OutputDir: outDir, Snapshot: s, Logf: snapQuietLogf})
+	if ferr := s.Finish(err); ferr != nil {
+		t.Fatalf("Finish: %v", ferr)
+	}
+	if err != nil {
+		t.Fatalf("a page render error must not fail the build: %v", err)
+	}
+	if res.Errors == 0 {
+		t.Fatal("fixture: the beta page was expected to fail to render")
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "posts", "alpha", "index.html")); err != nil {
+		t.Fatalf("fixture: the alpha page must still render: %v", err)
+	}
+	if s.Result() != nil {
+		t.Error("Finish saved a snapshot after a page failed to render")
+	}
+	if _, err := snapshot.Load(snapDir); err == nil {
+		t.Error("a snapshot file exists after a page failed to render")
+	}
+}
+
+// A disabled session (here: an image processor is registered) leaves the
+// pipeline exactly as without a session: no recorder, no snapshot log line,
+// hooks get Full, and the publish dir is cleaned as today.
+func TestDisabledSessionIsDetached(t *testing.T) {
+	srcDir, outDir := snapWriteSite(t)
+	writeFile(t, outDir, "stray.txt", "old")
+	snapDir := filepath.Join(t.TempDir(), "snap")
+	hook := &snapDeltaHook{name: "delta_hook"}
+	reg := snapRegistry(t, hook)
+	s := snapshot.Open(snapshot.SessionOptions{
+		Dir:        snapDir,
+		PublishDir: outDir,
+		Header:     snapTestHeader,
+		Blockers:   snapshot.Blockers{ImageProcessor: true},
+		Logf:       snapQuietLogf,
+	})
+	if !s.Disabled() {
+		t.Fatalf("fixture: session not disabled (reason %q)", s.Reason())
+	}
+	var mu sync.Mutex
+	var logs strings.Builder
+	logf := func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		fmt.Fprintf(&logs, format, args...)
+	}
+	cache := NewPipelineCache()
+	_, err := BuildSite(Options{SourceDir: srcDir, OutputDir: outDir, PluginRegistry: reg, Snapshot: s, Logf: logf, PipelineCache: cache})
+	if ferr := s.Finish(err); ferr != nil {
+		t.Fatalf("Finish: %v", ferr)
+	}
+	if err != nil {
+		t.Fatalf("BuildSite: %v", err)
+	}
+	mu.Lock()
+	got := logs.String()
+	mu.Unlock()
+	if strings.Contains(got, "Snapshot:") {
+		t.Errorf("a disabled session logged snapshot lines:\n%s", got)
+	}
+	if d := hook.lastDelta(t); !d.Full {
+		t.Errorf("hook delta = %+v, want Full", d)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "stray.txt")); !os.IsNotExist(err) {
+		t.Errorf("stray file must be cleaned as without a session, stat err=%v", err)
+	}
+	if st := s.Stats(); st != (snapshot.Stats{}) {
+		t.Errorf("Stats() = %+v, want zero: nothing may be recorded", st)
+	}
+	if cache.Writer == nil {
+		t.Error("a pipeline without a recorder must still cache its Writer")
+	}
+	if _, err := os.Lstat(snapDir); !os.IsNotExist(err) {
+		t.Errorf("snapshot dir created for a disabled session, Lstat err = %v", err)
+	}
+}
+
+// The Writer of a recorded build is bound to its session and must not be
+// handed to a later build through the PipelineCache.
+func TestPipelineCacheSkipsRecordedWriter(t *testing.T) {
+	srcDir, outDir := snapWriteSite(t)
+	s := snapOpen(t, t.TempDir(), outDir, nil)
+	cache := NewPipelineCache()
+	_, err := BuildSite(Options{SourceDir: srcDir, OutputDir: outDir, Snapshot: s, Logf: snapQuietLogf, PipelineCache: cache})
+	if ferr := s.Finish(err); ferr != nil {
+		t.Fatalf("Finish: %v", ferr)
+	}
+	if err != nil {
+		t.Fatalf("BuildSite: %v", err)
+	}
+	if cache.Writer != nil {
+		t.Error("PipelineCache kept a Writer with a snapshot recorder attached")
+	}
+	if cache.Templates == nil {
+		t.Error("the rest of the cache must still be populated")
+	}
+}

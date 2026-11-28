@@ -2,20 +2,25 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"html/template"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/iannil/huan/internal/build/snapshot"
 	"github.com/iannil/huan/internal/config"
 	"github.com/iannil/huan/internal/observability"
 	"github.com/iannil/huan/internal/plugin"
+	"github.com/iannil/huan/internal/theme"
 )
 
 const snapshotSiteYAML = "baseURL: https://example.com/\ntitle: Snapshot Test\nlanguageCode: en\n"
@@ -186,14 +191,208 @@ func TestCleanDisabledKeepsTodayBehavior(t *testing.T) {
 	keep := filepath.Join(site, "docs", "unrelated.txt")
 	writeSnapshotSiteFile(t, site, "docs/unrelated.txt", "keep me")
 	for i := 0; i < 2; i++ {
-		out := runSnapshotBuild(t, site)
-		assertSnapshotSummary(t, out, "mode=full reason=clean_disabled")
+		out, errOut, err := runSnapshotBuildResult(t, site)
+		if err != nil {
+			t.Fatalf("build: %v\nstdout:\n%s\nstderr:\n%s", err, out, errOut)
+		}
+		assertSnapshotDisabledOnly(t, out, "clean_disabled")
+		if strings.Contains(errOut, "snapshot_mode") {
+			t.Fatalf("a disabled session emitted a structured snapshot event:\n%s", errOut)
+		}
 	}
 	if data, err := os.ReadFile(keep); err != nil || string(data) != "keep me" {
 		t.Fatalf("unrelated publish-dir file lost: data=%q err=%v", data, err)
 	}
+	if _, err := os.Stat(filepath.Join(site, ".huan")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf(".huan created with cleanPublishDir: false (stat err=%v)", err)
+	}
+}
+
+// assertSnapshotDisabledOnly checks that out holds exactly one snapshot
+// line, "Snapshot: disabled reason=<reason>", and no pipeline snapshot log.
+func assertSnapshotDisabledOnly(t *testing.T, out, reason string) {
+	t.Helper()
+	want := "Snapshot: disabled reason=" + reason + "\n"
+	if strings.Count(out, "Snapshot:") != 1 || !strings.Contains(out, want) {
+		t.Fatalf("output must hold exactly one snapshot line %q:\n%s", want, out)
+	}
+}
+
+func TestNoSnapshotFlagDisablesOnlyTheSnapshot(t *testing.T) {
+	snapshotTestEnv(t)
+	site := writeSnapshotSite(t, "")
+	for i := 0; i < 2; i++ {
+		out := runSnapshotBuild(t, site, "--noSnapshot")
+		if strings.Contains(out, "Snapshot:") {
+			t.Fatalf("snapshot output with --noSnapshot:\n%s", out)
+		}
+	}
 	if _, err := os.Stat(filepath.Join(site, ".huan", "snapshots")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("snapshot dir created with cleanPublishDir: false (stat err=%v)", err)
+		t.Fatalf("snapshot dir created with --noSnapshot (stat err=%v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(site, "docs", "posts", "alpha", "index.html")); err != nil {
+		t.Fatalf("--noSnapshot build did not build: %v", err)
+	}
+	// Nothing was recorded, so the first build with snapshots is full.
+	out := runSnapshotBuild(t, site)
+	assertSnapshotSummary(t, out, "mode=full reason=no_snapshot")
+}
+
+// stubPostBuildPlugin post-processes output without the incremental
+// interface, so every build with it is full.
+type stubPostBuildPlugin struct{ name string }
+
+func (s *stubPostBuildPlugin) Name() string { return s.name }
+func (s *stubPostBuildPlugin) OnOutputWritten(context.Context, string) error {
+	return nil
+}
+
+// stubHookedTheme is a theme plugin with theme hooks.
+type stubHookedTheme struct{ name string }
+
+func (s *stubHookedTheme) Name() string                       { return s.name }
+func (s *stubHookedTheme) Info() map[string]any               { return map[string]any{"name": s.name} }
+func (s *stubHookedTheme) Templates() []map[string]string     { return nil }
+func (s *stubHookedTheme) FuncMap() template.FuncMap          { return nil }
+func (s *stubHookedTheme) Assets() fs.FS                      { return nil }
+func (s *stubHookedTheme) BeforeRender(context.Context) error { return nil }
+func (s *stubHookedTheme) AfterRender(context.Context) error  { return nil }
+
+var (
+	_ theme.ThemePlugin = (*stubHookedTheme)(nil)
+	_ theme.ThemeHooks  = (*stubHookedTheme)(nil)
+)
+
+// TestSnapshotBlockerReasons runs the build command's snapshot start and
+// finish with registries the real .so loader cannot produce. Every plugin
+// gets a resolvable .so stub, as TestSnapshotPluginIDsFailClosed does.
+func TestSnapshotBlockerReasons(t *testing.T) {
+	cases := []struct {
+		name     string
+		plugin   plugin.Plugin
+		theme    bool // activate the plugin as the theme
+		parallel bool
+		want     string
+		disabled bool // no snapshot dir may be created
+	}{
+		{"plugin not incremental", &stubPostBuildPlugin{name: "post_stub"}, false, false, "Snapshot: mode=full reason=plugin_not_incremental", false},
+		{"image processor", &stubImageProcessor{name: "img_stub"}, false, false, "Snapshot: disabled reason=image_processor\n", true},
+		{"theme hooks", &stubHookedTheme{name: "theme_stub"}, true, false, "Snapshot: disabled reason=theme_hooks\n", true},
+		{"parallel languages", nil, false, true, "Snapshot: disabled reason=parallel_languages\n", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshotTestEnv(t)
+			site := writeSnapshotSite(t, "")
+			cfg, err := config.Load(site)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pluginsDir := t.TempDir()
+			reg := plugin.NewRegistry()
+			themeMgr := theme.NewManager(reg)
+			if tc.plugin != nil {
+				so := filepath.Join(pluginsDir, plugin.SoFileName(tc.plugin.Name()))
+				if err := os.WriteFile(so, []byte("fake shared object"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := reg.Register(tc.plugin); err != nil {
+					t.Fatal(err)
+				}
+				if tc.theme {
+					if err := themeMgr.Activate(tc.plugin.Name()); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			cmd := newBuildCmd()
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+			bs := startBuildSnapshot(cmd, nil, buildSnapshotInput{
+				cfg:        cfg,
+				reg:        reg,
+				themeMgr:   themeMgr,
+				pluginsDir: pluginsDir,
+				sourceDir:  site,
+				outputDir:  filepath.Join(site, "docs"),
+				parallel:   tc.parallel,
+			})
+			if bs == nil {
+				t.Fatalf("no snapshot state; stderr:\n%s", errOut.String())
+			}
+			if tc.disabled && bs.Session() != nil {
+				t.Fatal("a disabled snapshot must not hand a session to the build")
+			}
+			bs.Finish(nil)
+			if !strings.Contains(out.String(), tc.want) || strings.Count(out.String(), "Snapshot:") != 1 {
+				t.Fatalf("output %q, want exactly one line containing %q", out.String(), tc.want)
+			}
+			if tc.disabled {
+				if strings.Contains(errOut.String(), "snapshot_mode") {
+					t.Fatalf("a disabled snapshot emitted a structured event:\n%s", errOut.String())
+				}
+				if _, err := os.Stat(filepath.Join(site, ".huan")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf(".huan created (stat err=%v)", err)
+				}
+			}
+		})
+	}
+}
+
+// dev hashes the plugin .so files once and reuses the identities while the
+// registered plugins and the stat of their files stay the same.
+func TestDevPluginIDsReusedUntilSoChanges(t *testing.T) {
+	snapshotTestEnv(t)
+	site := writeSnapshotSite(t, "")
+	cfg, err := config.Load(site)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pluginsDir := t.TempDir()
+	so := filepath.Join(pluginsDir, "my-plugin.so")
+	old := time.Now().Add(-time.Hour)
+	writeSo := func(data string) {
+		t.Helper()
+		if err := os.WriteFile(so, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(so, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSo("version one")
+	reg := plugin.NewRegistry()
+	if err := reg.Register(&stubPlainPlugin{name: "my_plugin"}); err != nil {
+		t.Fatal(err)
+	}
+	r := &devRebuilder{cmd: newDevCmd(), sourceDir: site, reg: reg}
+
+	h1, err := r.headerFor(cfg, pluginsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum1 := sha256.Sum256([]byte("version one"))
+	if len(h1.Plugins) != 1 || h1.Plugins[0].Hash != hex.EncodeToString(sum1[:]) {
+		t.Fatalf("plugins %+v", h1.Plugins)
+	}
+	r.pluginIDs[0].Hash = "cached" // visible only if the next header reuses it
+	h2, err := r.headerFor(cfg, pluginsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h2.Plugins[0].Hash != "cached" {
+		t.Fatalf("unchanged .so was hashed again: %+v", h2.Plugins)
+	}
+
+	writeSo("version two, longer")
+	h3, err := r.headerFor(cfg, pluginsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum3 := sha256.Sum256([]byte("version two, longer"))
+	if h3.Plugins[0].Hash != hex.EncodeToString(sum3[:]) {
+		t.Fatalf("a changed .so was not hashed again: %+v", h3.Plugins)
 	}
 }
 

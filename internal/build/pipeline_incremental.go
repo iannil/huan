@@ -54,12 +54,17 @@ func (p *pipeline) snapshotAllowsClean() bool {
 }
 
 // bindSnapshot obtains this language's session. It runs first in
-// setupTemplatesAndWriter, before the clean decision. A language whose
-// output dir lies outside the publish dir cannot be tracked: the session is
-// invalidated and this pipeline continues exactly as without a session
-// (clean as today, hooks get Full, no recorder).
+// setupTemplatesAndWriter, before the clean decision. A disabled session
+// saves nothing, so this pipeline drops it and runs exactly as without a
+// session (clean as today, hooks get Full, no recorder, no hashing). A
+// language whose output dir lies outside the publish dir cannot be tracked:
+// the session is invalidated and dropped the same way.
 func (p *pipeline) bindSnapshot() {
 	if p.opts.Snapshot == nil {
+		return
+	}
+	if p.opts.Snapshot.Disabled() {
+		p.opts.Snapshot = nil
 		return
 	}
 	ls := p.opts.Snapshot.Lang(p.opts.snapshotLang, p.opts.OutputDir)
@@ -120,15 +125,21 @@ func (p *pipeline) scanOutputAfterHooks() error {
 	})
 }
 
-// invalidateOnWriteFailures refuses to save a snapshot after any recorded
-// write failed: the session already counts the new content as current while
-// the old bytes may still be on disk, and the next build would skip them.
-func (p *pipeline) invalidateOnWriteFailures() {
+// invalidateOnBuildErrors refuses to save a snapshot after any recorded
+// write failed or any page failed to render (Result.Errors > 0, spec 5.7).
+// After a failed write the session already counts the new content as current
+// while the old bytes may still be on disk, and the next build would skip
+// them; a page that failed to render is missing from the output.
+func (p *pipeline) invalidateOnBuildErrors() {
 	if p.snap == nil {
 		return
 	}
 	if n := p.writer.Failures(); n > 0 {
 		p.logf("  Snapshot:     %d output writes failed; no snapshot will be saved\n", n)
+		p.opts.Snapshot.Invalidate()
+	}
+	if n := p.result.Errors; n > 0 {
+		p.logf("  Snapshot:     %d page errors; no snapshot will be saved\n", n)
 		p.opts.Snapshot.Invalidate()
 	}
 }
@@ -187,7 +198,7 @@ func (p *pipeline) outputHasFile(rel string) bool {
 // taken as its own derived output, nor their dirs pruned) before the first
 // language's hooks run.
 func registerSnapshotLanguages(s *snapshot.Session, specs []languageSpec) {
-	if s == nil {
+	if s == nil || s.Disabled() {
 		return
 	}
 	for i := range specs {

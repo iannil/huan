@@ -67,7 +67,7 @@ func TestVerifyPassesOnCleanIncremental(t *testing.T) {
 	tmp := isolateTempDir(t)
 	env := verifyTestEnv(t, site)
 	var report bytes.Buffer
-	if err := verifyAgainstFull(env.outputDir, cleanBuildFunc(env), nil, &report); err != nil {
+	if err := verifyAgainstFull(env.outputDir, cleanBuildFunc(env), nil, siteSnapshotDir(site), &report); err != nil {
 		t.Fatalf("verify: %v\n%s", err, report.String())
 	}
 	if !strings.HasPrefix(report.String(), "Verify: OK (") {
@@ -90,18 +90,31 @@ func TestVerifyFailsOnDifference(t *testing.T) {
 		}
 		return os.WriteFile(filepath.Join(dir, "index.html"), []byte("tampered"), 0o644)
 	}
+	dir := siteSnapshotDir(site)
+	if snapshot.InProgress(dir) {
+		t.Fatal("fixture: the build left an in-progress marker")
+	}
 	var report bytes.Buffer
-	err := verifyAgainstFull(env.outputDir, tampered, nil, &report)
+	err := verifyAgainstFull(env.outputDir, tampered, nil, dir, &report)
 	if err == nil {
 		t.Fatalf("verify passed on a difference:\n%s", report.String())
 	}
-	if !strings.Contains(err.Error(), "differs from a clean full build (1 paths)") {
+	if !strings.Contains(err.Error(), "differs from a clean full build (1 paths)") || !errors.Is(err, errVerifyDiffers) {
 		t.Fatalf("error %q", err)
 	}
 	if !strings.Contains(report.String(), "Verify: FAILED\n") || !strings.Contains(report.String(), "  different: index.html\n") {
 		t.Fatalf("output does not list index.html:\n%s", report.String())
 	}
+	if !strings.Contains(report.String(), "  the build snapshot was invalidated; the next build will be full\n") {
+		t.Fatalf("output does not report the invalidated snapshot:\n%s", report.String())
+	}
 	assertDirEmpty(t, tmp)
+	// The snapshot vouched for the output that failed: the next build is full.
+	if !snapshot.InProgress(dir) {
+		t.Fatal("a failed verify must leave the in-progress marker")
+	}
+	out := runSnapshotBuild(t, site)
+	assertSnapshotSummary(t, out, "mode=full reason=previous_build_incomplete")
 }
 
 func TestVerifyRemovesTempDirWhenFullBuildFails(t *testing.T) {
@@ -112,7 +125,7 @@ func TestVerifyRemovesTempDirWhenFullBuildFails(t *testing.T) {
 	err := verifyAgainstFull(publishDir, func(dir string) error {
 		created = dir
 		return boom
-	}, nil, &bytes.Buffer{})
+	}, nil, "", &bytes.Buffer{})
 	if !errors.Is(err, boom) {
 		t.Fatalf("err = %v, want boom", err)
 	}

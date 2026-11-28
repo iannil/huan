@@ -20,6 +20,7 @@ func addBuildCacheFlags(cmd *cobra.Command) {
 	cmd.Flags().Bool("noCache", false, "disable reusable build caches")
 	cmd.Flags().String("cacheDir", "", "build cache root (default: $HUAN_HOME/cache)")
 	cmd.Flags().Bool("full", false, "force a full build, ignoring the previous build snapshot")
+	cmd.Flags().Bool("noSnapshot", false, "disable the build snapshot (incremental builds) without disabling other caches")
 }
 
 // executableHash is the SHA-256 hex digest of the running executable. It
