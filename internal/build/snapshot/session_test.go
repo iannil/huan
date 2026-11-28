@@ -417,6 +417,69 @@ func TestCheckCoreWritesWhenPreviousSourceDiffers(t *testing.T) {
 	finishOK(t, s2)
 }
 
+func TestFullModeCheckStaticAlwaysHashes(t *testing.T) {
+	env := newSessionEnv(t)
+	s := env.open(t, Blockers{})
+	wantReason(t, s, ReasonNoSnapshot)
+	l := s.Lang("zh", env.pub)
+	calls := 0
+	for i := 0; i < 2; i++ {
+		write, err := l.CheckStatic("a.css", 6, 6, func() ([32]byte, error) {
+			calls++
+			return hashOf("body{}"), nil
+		})
+		if err != nil || !write {
+			t.Fatalf("CheckStatic = %v, %v; full mode must write", write, err)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("hash calls = %d, want 2: full mode must hash every copy", calls)
+	}
+	wantErr := errors.New("read failed")
+	if _, err := l.CheckStatic("b.css", 1, 1, func() ([32]byte, error) {
+		return [32]byte{}, wantErr
+	}); !errors.Is(err, wantErr) {
+		t.Fatalf("CheckStatic error = %v, want %v", err, wantErr)
+	}
+	if err := s.Finish(errors.New("stop")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A full build must not trust the previous snapshot's ownership: here the
+// default language moved from zh to en, so the root now belongs to en.
+func TestFullModeIgnoresPreviousOwnership(t *testing.T) {
+	env := newSessionEnv(t)
+	old := &Snapshot{Header: baseHeader(), Entries: map[string]*Entry{
+		"img-480w.jpg": {Path: "img-480w.jpg", Lang: "zh", Source: SourceDerived, FinalHash: Hash(hashOf("jpeg"))},
+	}}
+	if err := old.Save(env.dir); err != nil {
+		t.Fatal(err)
+	}
+	header := baseHeader()
+	header.ConfigHash = Hash{2}
+	s := Open(SessionOptions{Dir: env.dir, PublishDir: env.pub, Header: header, Workers: 2, Logf: t.Logf})
+	wantReason(t, s, ReasonConfig)
+	zhDir := filepath.Join(env.pub, "zh")
+	en := s.Lang("en", env.pub)
+	zh := s.Lang("zh", zhDir)
+	emitCore(t, en, env.pub, "index.html", "en home")
+	emitCore(t, zh, zhDir, "index.html", "zh home")
+	writeOut(t, env.pub, "img-480w.jpg", "jpeg") // hook phase
+	scanOK(t, en)
+	scanOK(t, zh)
+	finishOK(t, s)
+
+	snap := loadSnap(t, env.dir)
+	assertStrings(t, "entries", sortedKeys(snap), []string{"img-480w.jpg", "index.html", "zh/index.html"})
+	if e := snap.Entries["img-480w.jpg"]; e.Source != SourceDerived || e.Lang != "en" || e.FinalHash != Hash(hashOf("jpeg")) {
+		t.Fatalf("img-480w.jpg entry = %+v, want derived owned by en", e)
+	}
+	if e := snap.Entries["zh/index.html"]; e.Lang != "zh" {
+		t.Fatalf("zh/index.html entry = %+v", e)
+	}
+}
+
 func TestCheckStaticHashesOnlyWhenStatDiffers(t *testing.T) {
 	env := newSessionEnv(t)
 	src := writeSource(t, t.TempDir(), "a.css", "body{}")

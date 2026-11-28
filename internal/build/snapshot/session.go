@@ -55,7 +55,7 @@ type Session struct {
 	reason      Reason
 	incremental bool
 	disabled    bool
-	prev        *Snapshot       // read-only after Open; nil when none was loaded
+	prev        *Snapshot       // read-only after Open; nil unless incremental
 	untrusted   map[string]bool // read-only after Open
 
 	mu          sync.Mutex
@@ -116,9 +116,15 @@ func Open(opts SessionOptions) *Session {
 	if reason == "" {
 		reason = s.verifyDisk(prev)
 	}
-	s.prev = prev
 	s.reason = reason
 	s.incremental = reason == ""
+	if s.incremental {
+		s.prev = prev
+	} else {
+		// A full build does not trust the previous snapshot for anything,
+		// including language ownership: it comes only from this run.
+		s.untrusted = map[string]bool{}
+	}
 	if reason.DisablesSnapshot() {
 		s.disable(reason)
 		return s
@@ -204,16 +210,17 @@ func (s *Session) Disabled() bool { return s.disabled }
 // code returns the same LangSession.
 func (s *Session) Lang(code, outputDir string) *LangSession {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if l, ok := s.langs[code]; ok {
+		s.mu.Unlock()
 		return l
 	}
 	l := &LangSession{s: s, code: code, dir: absClean(outputDir)}
 	l.prefix, l.valid = langPrefix(s.publishDir, l.dir)
+	s.langs[code] = l
+	s.mu.Unlock()
 	if !l.valid {
 		s.logf("snapshot: output dir %s of language %q is outside the publish dir; its files are always written", outputDir, code)
 	}
-	s.langs[code] = l
 	return l
 }
 

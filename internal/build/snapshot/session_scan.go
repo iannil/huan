@@ -376,8 +376,9 @@ func (l *LangSession) walkOutput() ([]string, error) {
 
 // derivedJobs selects the found files that are derived output of this
 // language: not produced this run by anyone, not derived by another language,
-// not assigned to another language by the previous snapshot, and (when
-// incremental) not a stale core/static entry RemoveStale left in place.
+// not assigned to another language by the previous snapshot (incremental
+// only: a full build has no previous snapshot), and not a stale core/static
+// entry RemoveStale left in place.
 func (l *LangSession) derivedJobs(found []string) []scanJob {
 	s := l.s
 	s.mu.Lock()
