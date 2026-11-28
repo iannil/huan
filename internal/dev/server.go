@@ -149,19 +149,38 @@ func (s *Server) Run(ctx context.Context) error {
 	return err
 }
 
+// conditionalHeaders are the request headers http.ServeContent evaluates
+// against the file's mtime or ETag. Any of them can turn a full response
+// into a 304, a 412 or a partial range of an older version.
+var conditionalHeaders = []string{
+	"If-Modified-Since",
+	"If-None-Match",
+	"If-Range",
+	"If-Match",
+	"If-Unmodified-Since",
+}
+
 // uncachedRequest makes a site content response uncacheable: it sets
 // Cache-Control: no-store and returns r without the conditional headers, so
-// the file server never answers 304. File mtimes have one-second precision
-// in Last-Modified; a page rewritten within the same second as the copy a
-// browser holds would otherwise revalidate as unchanged.
+// the file server always answers with the current bytes. File mtimes have
+// one-second precision in Last-Modified; a page rewritten within the same
+// second as the copy a browser holds would otherwise revalidate as unchanged.
 func uncachedRequest(w http.ResponseWriter, r *http.Request) *http.Request {
 	w.Header().Set("Cache-Control", "no-store")
-	if r.Header.Get("If-Modified-Since") == "" && r.Header.Get("If-None-Match") == "" {
+	conditional := false
+	for _, name := range conditionalHeaders {
+		if r.Header.Get(name) != "" {
+			conditional = true
+			break
+		}
+	}
+	if !conditional {
 		return r
 	}
 	r = r.Clone(r.Context())
-	r.Header.Del("If-Modified-Since")
-	r.Header.Del("If-None-Match")
+	for _, name := range conditionalHeaders {
+		r.Header.Del(name)
+	}
 	return r
 }
 

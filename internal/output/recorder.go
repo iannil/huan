@@ -2,12 +2,16 @@ package output
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
 // Recorder decides, per output file, whether the Writer must touch the disk.
@@ -228,17 +232,13 @@ func (w *Writer) copyFileRecorded(src, relPath, dst string) error {
 // fullPath, so readers never see a partial file. The temp file is removed on
 // any failure.
 func writeAtomic(fullPath string, p recordedPayload) error {
-	f, err := os.CreateTemp(filepath.Dir(fullPath), tempFilePrefix+"*")
+	f, tmp, err := createTempFile(filepath.Dir(fullPath))
 	if err != nil {
 		return err
 	}
-	tmp := f.Name()
 	err = p.writeTo(f)
 	if closeErr := f.Close(); closeErr != nil && err == nil {
 		err = closeErr
-	}
-	if err == nil {
-		err = os.Chmod(tmp, 0644)
 	}
 	if err == nil {
 		err = os.Rename(tmp, fullPath)
@@ -247,6 +247,31 @@ func writeAtomic(fullPath string, p recordedPayload) error {
 		_ = os.Remove(tmp)
 	}
 	return err
+}
+
+// tempSeq numbers this process's temp files; O_EXCL catches any collision
+// with another process.
+var tempSeq atomic.Uint64
+
+// tempCreateAttempts bounds createTempFile's retries on name collisions.
+const tempCreateAttempts = 100
+
+// createTempFile creates a new temp file in dir with mode 0644 under the
+// process umask, the mode a direct write gives a new file (os.CreateTemp
+// would use 0600 and need a Chmod that ignores the umask).
+func createTempFile(dir string) (*os.File, string, error) {
+	pid := strconv.Itoa(os.Getpid())
+	for i := 0; i < tempCreateAttempts; i++ {
+		name := filepath.Join(dir, tempFilePrefix+pid+"-"+strconv.FormatUint(tempSeq.Add(1), 10))
+		f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if err == nil {
+			return f, name, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return nil, "", err
+		}
+	}
+	return nil, "", fmt.Errorf("create temp file in %s: %d name collisions", dir, tempCreateAttempts)
 }
 
 // copyDirect copies src to dst exactly as copyFile does without a recorder:

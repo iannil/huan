@@ -392,6 +392,41 @@ func TestServerSiteContentIsNeverRevalidated(t *testing.T) {
 	}
 }
 
+// A precondition header must never turn a site request into a 412 or a
+// range of an older version: every conditional header is stripped.
+func TestServerSiteContentIgnoresPreconditions(t *testing.T) {
+	tmp := t.TempDir()
+	writeStaticFixture(t, tmp)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr, _ := startTestServer(t, ctx, tmp, NewGate(5*time.Second))
+
+	url := "http://" + addr + "/posts/foo.html"
+	for name, header := range map[string][2]string{
+		"If-Match":            {"If-Match", `"stale"`},
+		"If-Unmodified-Since": {"If-Unmodified-Since", "Mon, 02 Jan 2006 15:04:05 GMT"},
+		"If-Range":            {"If-Range", `"stale"`},
+	} {
+		req, err := http.NewRequest("GET", url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(header[0], header[1])
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d, want 200", name, resp.StatusCode)
+		}
+		if !strings.Contains(string(body), "post foo") {
+			t.Fatalf("%s: body = %q", name, body)
+		}
+	}
+}
+
 func TestServerShutdownReleasesGateWaiters(t *testing.T) {
 	tmp := t.TempDir()
 	writeStaticFixture(t, tmp)

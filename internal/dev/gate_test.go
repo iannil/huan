@@ -86,20 +86,20 @@ func TestGateBlocksUntilOpen(t *testing.T) {
 	}
 }
 
-// The dev rebuild flow: a rebuild reads Generation() at its start; an event
-// arriving while it runs calls Dirty again, so its Open must fail and the
-// request stay blocked until the next rebuild, which reads the newer
-// generation, opens the gate.
+// The dev rebuild flow: a rebuild calls Dirty() at its start, so it closes
+// the gate even when it was open; an event arriving while it runs calls Dirty
+// again, so its Open must fail and the request stay blocked until the next
+// rebuild, which starts a newer generation, opens the gate.
 func TestGateStaysClosedOnNewerDirty(t *testing.T) {
 	g := NewGate(5 * time.Second)
-	g1 := g.Dirty()
-	gen := g.Generation() // rebuild R1 starts
-	if gen != g1 {
-		t.Fatalf("Generation() = %d, want %d", gen, g1)
+	g0 := g.Dirty()  // the watcher reports a change
+	gen := g.Dirty() // rebuild R1 starts
+	if gen <= g0 || gen != g.Generation() {
+		t.Fatalf("R1 generation = %d, want > %d and current", gen, g0)
 	}
 	done := serveGated(g, okHandler("ok"), httptest.NewRequest("GET", "/", nil))
 	g2 := g.Dirty() // a later event while R1 runs
-	if g2 == g1 {
+	if g2 == gen {
 		t.Fatal("Dirty did not advance the generation")
 	}
 	if g.Open(gen) {
@@ -108,12 +108,30 @@ func TestGateStaysClosedOnNewerDirty(t *testing.T) {
 	assertStillBlocked(t, done)
 	g.Fail(gen, errors.New("stale failure"))
 	assertStillBlocked(t, done)
-	next := g.Generation() // rebuild R2 starts
-	if next != g2 {
-		t.Fatalf("Generation() = %d, want %d", next, g2)
+	next := g.Dirty() // rebuild R2 starts
+	if next <= g2 {
+		t.Fatalf("R2 generation = %d, want > %d", next, g2)
 	}
 	if !g.Open(next) {
 		t.Fatal("R2's Open returned false")
+	}
+	if res := awaitResult(t, done); res.code != http.StatusOK {
+		t.Fatalf("got %d %q", res.code, res.body)
+	}
+}
+
+// A rebuild that starts while the gate is open (its change was already
+// served by an earlier rebuild) closes the gate before it writes in place.
+func TestGateRebuildStartClosesOpenGate(t *testing.T) {
+	g := NewGate(5 * time.Second)
+	if !g.Open(g.Dirty()) {
+		t.Fatal("Open returned false without a newer Dirty")
+	}
+	gen := g.Dirty() // the next rebuild starts
+	done := serveGated(g, okHandler("ok"), httptest.NewRequest("GET", "/", nil))
+	assertStillBlocked(t, done)
+	if !g.Open(gen) {
+		t.Fatal("Open returned false for the running rebuild")
 	}
 	if res := awaitResult(t, done); res.code != http.StatusOK {
 		t.Fatalf("got %d %q", res.code, res.body)

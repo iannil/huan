@@ -270,6 +270,16 @@ func TestWriterAtomicWrite(t *testing.T) {
 	if err := w.WriteBytesPath("raw/data.bin", []byte(writes["raw/data.bin"])); err != nil {
 		t.Fatal(err)
 	}
+	// Atomic writes create a new file with mode 0644 under the process umask,
+	// exactly like a direct write into a cleaned publish dir.
+	control := filepath.Join(t.TempDir(), "control")
+	if err := os.WriteFile(control, []byte("control"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	controlInfo, err := os.Stat(control)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for rel, want := range writes {
 		path := filepath.Join(dir, filepath.FromSlash(rel))
 		assertFile(t, path, want)
@@ -277,8 +287,8 @@ func TestWriterAtomicWrite(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != 0644 {
-			t.Fatalf("%s perm = %v, want 0644", rel, info.Mode().Perm())
+		if info.Mode().Perm() != controlInfo.Mode().Perm() {
+			t.Fatalf("%s perm = %v, want %v", rel, info.Mode().Perm(), controlInfo.Mode().Perm())
 		}
 	}
 	assertNoTempFiles(t, dir)

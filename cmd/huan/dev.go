@@ -220,7 +220,10 @@ func runDev(cmd *cobra.Command, args []string) (devErr error) {
 
 	var watcherWG sync.WaitGroup
 	queue := dev.NewRebuildQueue(func(paths []string) {
-		gen := gate.Generation()
+		// Dirty, not Generation: a rebuild may start while the gate is open
+		// (its change was served by an earlier rebuild), and it must close the
+		// gate before it writes into the served directory.
+		gen := gate.Dirty()
 		if !devMarkdownOnlyChanges(sourceDir, paths) {
 			buildOpts.MarkdownCache.Clear()
 		}
