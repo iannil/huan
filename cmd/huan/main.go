@@ -142,8 +142,9 @@ func runBuild(cmd *cobra.Command, args []string) (buildErr error) {
 			parallel:   cfg.IsMultiLanguage() && parallelLanguages,
 		})
 	}
-	// Runs after the image pipeline on every return path, with its result.
-	defer func() { snap.Finish(buildErr) }()
+	// Runs after the image pipeline on every return path, with its result,
+	// and on a panic.
+	defer finishSnapshot(snap, &buildErr)
 
 	markdownCache := commandMarkdownCache(cmd, timings)
 	defer func() { pruneCommandCache(cmd, markdownCache, timings); markdownCache.Close() }()

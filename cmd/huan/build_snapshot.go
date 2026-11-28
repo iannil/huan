@@ -26,9 +26,6 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// builtinPluginHash identifies a registered plugin without a resolvable .so.
-const builtinPluginHash = "builtin"
-
 // snapshotHeader fingerprints everything outside content that affects output.
 func snapshotHeader(cfg *config.Config, reg *plugin.Registry, pluginsDir string, p snapshot.Params) (snapshot.Header, error) {
 	exe, err := executableHash()
@@ -52,9 +49,13 @@ func snapshotHeader(cfg *config.Config, reg *plugin.Registry, pluginsDir string,
 	}, nil
 }
 
-// snapshotPluginIDs lists every registered plugin sorted by name. A plugin
-// whose .so resolves (the same lookup as plugin.Loader.Resolve) is identified
-// by the file's content hash; any other plugin is compiled in.
+// snapshotPluginIDs lists every registered plugin sorted by name, each
+// identified by the content hash of its .so. The build registry holds only
+// plugins loaded from .so files (plugin.NewRegistryFromConfig), but it does
+// not keep the path each one was loaded from, so the file is found again with
+// plugin.Loader.Resolve(plugin.SoFileName(Name())). A plugin whose file cannot
+// be found that way is an error: a header that cannot see a plugin swap must
+// not allow an incremental build.
 func snapshotPluginIDs(reg *plugin.Registry, pluginsDir string) ([]snapshot.PluginID, error) {
 	if reg == nil {
 		return nil, nil
@@ -63,15 +64,16 @@ func snapshotPluginIDs(reg *plugin.Registry, pluginsDir string) ([]snapshot.Plug
 	all := reg.All()
 	ids := make([]snapshot.PluginID, 0, len(all))
 	for _, p := range all {
-		id := snapshot.PluginID{Name: p.Name(), Hash: builtinPluginHash}
-		if path := loader.Resolve(plugin.SoFileName(p.Name())); path != "" {
-			sum, err := fileSHA256(path)
-			if err != nil {
-				return nil, fmt.Errorf("hash plugin %s: %w", p.Name(), err)
-			}
-			id.Hash = sum
+		soFile := plugin.SoFileName(p.Name())
+		path := loader.Resolve(soFile)
+		if path == "" {
+			return nil, fmt.Errorf("plugin %q: cannot identify its .so (no %s in $HUAN_HOME/plugins or %s)", p.Name(), soFile, pluginsDir)
 		}
-		ids = append(ids, id)
+		sum, err := fileSHA256(path)
+		if err != nil {
+			return nil, fmt.Errorf("hash plugin %q: %w", p.Name(), err)
+		}
+		ids = append(ids, snapshot.PluginID{Name: p.Name(), Hash: sum})
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i].Name < ids[j].Name })
 	return ids, nil
@@ -269,6 +271,19 @@ func startBuildSnapshot(cmd *cobra.Command, timings *build.Timings, in buildSnap
 		"untrusted": session.Stats().Untrusted,
 	})
 	return bs
+}
+
+// finishSnapshot is runBuild's deferred end of the session; it must itself
+// be the deferred call (defer finishSnapshot(snap, &buildErr)) so recover
+// works. During a panic the named result is still nil, so the panic is
+// passed to Finish as an error (nothing is saved, the in-progress marker
+// stays) and then re-raised.
+func finishSnapshot(snap *buildSnapshot, buildErr *error) {
+	if r := recover(); r != nil {
+		snap.Finish(fmt.Errorf("build panicked: %v", r))
+		panic(r)
+	}
+	snap.Finish(*buildErr)
 }
 
 // Session returns the session to pass in build.Options.Snapshot.

@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,6 +14,7 @@ import (
 
 	"github.com/iannil/huan/internal/build/snapshot"
 	"github.com/iannil/huan/internal/config"
+	"github.com/iannil/huan/internal/observability"
 	"github.com/iannil/huan/internal/plugin"
 )
 
@@ -58,8 +62,19 @@ func snapshotTestEnv(t *testing.T) {
 }
 
 // runSnapshotBuild runs the real build command on site with args and returns
-// its stdout.
+// its stdout; the build must succeed.
 func runSnapshotBuild(t *testing.T, site string, args ...string) string {
+	t.Helper()
+	out, errOut, err := runSnapshotBuildResult(t, site, args...)
+	if err != nil {
+		t.Fatalf("build %v: %v\nstdout:\n%s\nstderr:\n%s", args, err, out, errOut)
+	}
+	return out
+}
+
+// runSnapshotBuildResult runs the real build command on site with args and
+// returns its stdout, stderr and error.
+func runSnapshotBuildResult(t *testing.T, site string, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
 	old := sourceDir
 	defer func() { sourceDir = old }()
@@ -71,10 +86,8 @@ func runSnapshotBuild(t *testing.T, site string, args ...string) string {
 	var out, errOut bytes.Buffer
 	cmd.SetOut(&out)
 	cmd.SetErr(&errOut)
-	if err := cmd.RunE(cmd, nil); err != nil {
-		t.Fatalf("build %v: %v\nstdout:\n%s\nstderr:\n%s", args, err, out.String(), errOut.String())
-	}
-	return out.String()
+	err = cmd.RunE(cmd, nil)
+	return out.String(), errOut.String(), err
 }
 
 // snapshotSummary returns the "Snapshot: mode=..." line of a build's stdout.
@@ -237,4 +250,97 @@ func TestSnapshotHeaderStable(t *testing.T) {
 	if h3.ConfigHash == h1.ConfigHash {
 		t.Fatal("plugin config change did not change ConfigHash")
 	}
+}
+
+func TestSnapshotPluginIDsFailClosed(t *testing.T) {
+	snapshotTestEnv(t)
+	cfg := config.Defaults()
+	pluginsDir := t.TempDir()
+	params := snapshot.Params{}
+
+	// A plugin whose .so is found by its conventional file name is
+	// identified by the file's content hash.
+	soBytes := []byte("fake shared object")
+	if err := os.WriteFile(filepath.Join(pluginsDir, "my-plugin.so"), soBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reg := plugin.NewRegistry()
+	if err := reg.Register(&stubPlainPlugin{name: "my_plugin"}); err != nil {
+		t.Fatal(err)
+	}
+	h, err := snapshotHeader(cfg, reg, pluginsDir, params)
+	if err != nil {
+		t.Fatalf("resolvable plugin: %v", err)
+	}
+	sum := sha256.Sum256(soBytes)
+	want := []snapshot.PluginID{{Name: "my_plugin", Hash: hex.EncodeToString(sum[:])}}
+	if !reflect.DeepEqual(h.Plugins, want) {
+		t.Fatalf("plugins %+v, want %+v", h.Plugins, want)
+	}
+
+	// A plugin whose .so cannot be found must not be fingerprinted at all.
+	if err := reg.Register(&stubPlainPlugin{name: "myPlugin"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snapshotHeader(cfg, reg, pluginsDir, params); err == nil || !strings.Contains(err.Error(), `"myPlugin"`) {
+		t.Fatalf("unresolvable plugin: err=%v, want an error naming the plugin", err)
+	}
+}
+
+func TestPanicDuringBuildKeepsMarker(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "snapshot")
+	session := snapshot.Open(snapshot.SessionOptions{Dir: dir, PublishDir: t.TempDir()})
+	if session.Disabled() || !snapshot.InProgress(dir) {
+		t.Fatalf("session not recording (reason %q)", session.Reason())
+	}
+	cmd := newBuildCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(io.Discard)
+	bs := &buildSnapshot{cmd: cmd, session: session, logger: observability.NewLoggerWithWriter("", io.Discard)}
+
+	var buildErr error
+	recovered := func() (r any) {
+		defer func() { r = recover() }()
+		defer finishSnapshot(bs, &buildErr)
+		panic("boom")
+	}()
+	if recovered != "boom" {
+		t.Fatalf("panic not re-raised: recovered %v", recovered)
+	}
+	if !snapshot.InProgress(dir) {
+		t.Fatal("in-progress marker cleared by a panicking build")
+	}
+	if _, err := snapshot.Load(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("snapshot saved by a panicking build (load err=%v)", err)
+	}
+	if strings.Contains(out.String(), "Snapshot:") {
+		t.Fatalf("summary printed for a panicking build: %s", out.String())
+	}
+}
+
+func TestFailedBuildKeepsMarker(t *testing.T) {
+	snapshotTestEnv(t)
+	site := writeSnapshotSite(t, "")
+	runSnapshotBuild(t, site)
+	dir := siteSnapshotDir(site)
+
+	broken := filepath.Join(site, "content", "broken.md")
+	writeSnapshotSiteFile(t, site, "content/broken.md", "---\ntitle: [\n---\nBroken")
+	out, _, err := runSnapshotBuildResult(t, site)
+	if err == nil {
+		t.Fatal("expected invalid content error")
+	}
+	if strings.Contains(out, "Snapshot: mode=") {
+		t.Fatalf("summary printed for a failed build:\n%s", out)
+	}
+	if !snapshot.InProgress(dir) {
+		t.Fatal("in-progress marker cleared by a failed build")
+	}
+
+	if err := os.Remove(broken); err != nil {
+		t.Fatal(err)
+	}
+	out = runSnapshotBuild(t, site)
+	assertSnapshotSummary(t, out, "mode=full reason=previous_build_incomplete")
 }
