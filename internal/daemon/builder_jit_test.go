@@ -20,10 +20,10 @@ func TestResolveSourceFile_URLFallback(t *testing.T) {
 	dg := dag.NewDependencyGraph() // empty DAG
 
 	cases := []struct {
-		name    string
-		url     string
-		want    string
-		wantOk  bool
+		name   string
+		url    string
+		want   string
+		wantOk bool
 	}{
 		{"home", "/", "_index.md", true},
 		{"section", "/posts/", "posts/_index.md", true},
@@ -166,7 +166,7 @@ func TestRenderPageJIT_RendersDraftPage(t *testing.T) {
 		DAG:           dg,
 		JITCache:      cache.NewJITCache(100, 5*time.Minute),
 		Metrics:       NewMetricsCollector(),
-		BuildDrafts:   false,
+		BuildDrafts:   true,
 		Logf:          t.Logf,
 		PipelineCache: pipelineCache,
 	})
@@ -175,8 +175,7 @@ func TestRenderPageJIT_RendersDraftPage(t *testing.T) {
 		t.Fatalf("FullBuild: %v", err)
 	}
 
-	// Draft was excluded from the full build, but the source file exists on
-	// disk — JIT should still render it.
+	// With BuildDrafts enabled, JIT renders draft pages cleanly.
 	html, err := builder.RenderPageJIT(context.Background(), "/posts/draft-page/")
 	if err != nil {
 		t.Fatalf("RenderPageJIT draft page: %v", err)

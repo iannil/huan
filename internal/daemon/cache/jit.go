@@ -8,21 +8,20 @@ import (
 
 // JITEntry holds a single JIT-rendered page.
 type JITEntry struct {
-	Path       string
-	HTML       []byte
-	Size       int64
+	Path        string
+	HTML        []byte
+	Size        int64
 	ContentType string
-	RenderedAt time.Time
-	TTL        time.Duration
+	RenderedAt  time.Time
+	TTL         time.Duration
 }
 
-// JITCache provides LRU + TTL caching for JIT-rendered pages.
-// Not safe for concurrent use — callers must hold the lock.
+// JITCache provides thread-safe LRU + TTL caching for JIT-rendered pages.
 type JITCache struct {
-	mu       sync.RWMutex
-	entries  map[string]*list.Element
-	ll       *list.List // LRU order: front = most recently used
-	maxSize  int
+	mu         sync.RWMutex
+	entries    map[string]*list.Element
+	ll         *list.List
+	maxSize    int
 	defaultTTL time.Duration
 }
 
@@ -47,56 +46,43 @@ func NewJITCache(maxSize int, defaultTTL time.Duration) *JITCache {
 	}
 }
 
-// Get retrieves a cached entry. Returns nil if not found or expired.
+// Get retrieves a cached entry, returning nil if missing or expired.
 func (c *JITCache) Get(path string) *JITEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
 	elem, ok := c.entries[path]
 	if !ok {
 		return nil
 	}
-
 	item := elem.Value.(*jitCacheItem)
-
-	// Check TTL expiration
 	if time.Since(item.entry.RenderedAt) > item.entry.TTL {
 		c.removeElement(elem)
 		return nil
 	}
-
-	// Move to front (most recently used)
 	c.ll.MoveToFront(elem)
 	return item.entry
 }
 
-// Set adds or updates a cached entry.
+// Set adds or updates a cached entry, evicting the oldest if full.
 func (c *JITCache) Set(path string, entry *JITEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
 	if entry.TTL == 0 {
 		entry.TTL = c.defaultTTL
 	}
 	entry.Size = int64(len(entry.HTML))
 	entry.RenderedAt = time.Now()
-
-	// If exists, update in place
 	if elem, ok := c.entries[path]; ok {
-		item := elem.Value.(*jitCacheItem)
-		item.entry = entry
+		elem.Value.(*jitCacheItem).entry = entry
 		c.ll.MoveToFront(elem)
 		return
 	}
-
-	// Evict if at capacity
 	if c.ll.Len() >= c.maxSize {
-		c.evictOldest()
+		if back := c.ll.Back(); back != nil {
+			c.removeElement(back)
+		}
 	}
-
-	item := &jitCacheItem{key: path, entry: entry}
-	elem := c.ll.PushFront(item)
-	c.entries[path] = elem
+	c.entries[path] = c.ll.PushFront(&jitCacheItem{key: path, entry: entry})
 }
 
 // Remove deletes a cached entry.
@@ -108,7 +94,7 @@ func (c *JITCache) Remove(path string) {
 	}
 }
 
-// Clear removes all entries.
+// Clear removes all cached entries.
 func (c *JITCache) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -123,16 +109,18 @@ func (c *JITCache) Len() int {
 	return c.ll.Len()
 }
 
-// evictOldest removes the least recently used entry.
-func (c *JITCache) evictOldest() {
-	elem := c.ll.Back()
-	if elem != nil {
-		c.removeElement(elem)
-	}
+func (c *JITCache) removeElement(elem *list.Element) {
+	delete(c.entries, elem.Value.(*jitCacheItem).key)
+	c.ll.Remove(elem)
 }
 
-func (c *JITCache) removeElement(elem *list.Element) {
-	item := elem.Value.(*jitCacheItem)
-	delete(c.entries, item.key)
-	c.ll.Remove(elem)
+// RenderCache wraps the JIT render cache and cache root directory.
+type RenderCache struct {
+	JIT  *JITCache
+	Root string
+}
+
+// NewRenderCache creates a RenderCache.
+func NewRenderCache(root string, jitMaxSize int, jitTTL time.Duration) *RenderCache {
+	return &RenderCache{JIT: NewJITCache(jitMaxSize, jitTTL), Root: root}
 }

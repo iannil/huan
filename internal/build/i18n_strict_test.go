@@ -161,9 +161,9 @@ func TestMarkdownBodyIsEmpty(t *testing.T) {
 		"---\ntitle: X\n---\n":            true,
 		"---\ntitle: X\n---\n\n  \n":      true,
 		"---\ntitle: X\n---\nBody here\n": false,
-		"":                               true,
-		"   ":                            true,
-		"No frontmatter body":            false,
+		"":                                true,
+		"   ":                             true,
+		"No frontmatter body":             false,
 	}
 	for in, want := range cases {
 		if got := markdownBodyIsEmpty(in); got != want {

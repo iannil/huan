@@ -2,54 +2,200 @@ package content
 
 import (
 	"bytes"
+	"container/list"
 	"crypto/sha256"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/iannil/huan/internal/config"
 	"gopkg.in/yaml.v3"
+
+	"github.com/iannil/huan/internal/config"
 )
 
-// versionCounter is a global atomic counter used to assign unique version
-// numbers to every loaded Page. ContextCache uses Page.Version to detect
-// when a page has changed and invalidate its cached template context.
 var versionCounter atomic.Uint64
 
 const frontmatterDelim = "---"
 
+// ParseCache reuses immutable parsed Markdown inputs across directory loads.
+type ParseCache struct {
+	mu           sync.Mutex
+	maxBytes     int64
+	bytes        int64
+	entries      map[parseCacheKey]*list.Element
+	lru          list.List
+	hits, misses uint64
+}
+
+type parseCacheKey struct {
+	path string
+	hash [sha256.Size]byte
+}
+
+type parseCacheEntry struct {
+	key  parseCacheKey
+	page *Page
+	size int64
+}
+
+// ParseCacheStats describes cumulative lookups and retained input versions.
+type ParseCacheStats struct {
+	Hits, Misses    uint64
+	Entries         int
+	Bytes, MaxBytes int64
+}
+
+// NewParseCache creates a byte-bounded LRU cache for parsed Markdown inputs.
+func NewParseCache(maxBytes int64) *ParseCache { return &ParseCache{maxBytes: max(maxBytes, 0)} }
+
+// Stats returns a consistent snapshot of the cache counters and capacity.
+func (c *ParseCache) Stats() ParseCacheStats {
+	if c == nil {
+		return ParseCacheStats{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return ParseCacheStats{Hits: c.hits, Misses: c.misses, Entries: len(c.entries), Bytes: c.bytes, MaxBytes: c.maxBytes}
+}
+
+func (c *ParseCache) peek(key parseCacheKey) bool {
+	c.mu.Lock()
+	_, ok := c.entries[key]
+	c.mu.Unlock()
+	return ok
+}
+
+func (c *ParseCache) get(key parseCacheKey) (*Page, bool) {
+	c.mu.Lock()
+	e, ok := c.entries[key]
+	if !ok {
+		c.misses++
+		c.mu.Unlock()
+		return nil, false
+	}
+	c.hits++
+	c.lru.MoveToFront(e)
+	page := e.Value.(parseCacheEntry).page
+	c.mu.Unlock()
+	res := cloneParsedPage(page)
+	res.Version = versionCounter.Add(1)
+	return res, true
+}
+
+func (c *ParseCache) put(key parseCacheKey, page *Page) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	size := int64(2048 + len(key.path))
+	for _, f := range parsedPageStrings(page) {
+		size += int64(len(*f))
+	}
+	for _, s := range [][]string{page.Tags, page.Keywords} {
+		for _, v := range s {
+			size += 32 + int64(len(v))
+		}
+	}
+	if size > c.maxBytes {
+		return
+	}
+	if e, ok := c.entries[key]; ok {
+		c.lru.MoveToFront(e)
+		return
+	}
+	for c.bytes > c.maxBytes-size {
+		oldest := c.lru.Back()
+		entry := oldest.Value.(parseCacheEntry)
+		delete(c.entries, entry.key)
+		c.bytes -= entry.size
+		c.lru.Remove(oldest)
+	}
+	if c.entries == nil {
+		c.entries = make(map[parseCacheKey]*list.Element)
+	}
+	stored := cloneParsedPage(page)
+	stored.FilePath, stored.RelPath, stored.Language = "", "", ""
+	for _, f := range parsedPageStrings(stored) {
+		*f = strings.Clone(*f)
+	}
+	for _, s := range [][]string{stored.Tags, stored.Keywords} {
+		for i, v := range s {
+			s[i] = strings.Clone(v)
+		}
+	}
+	key.path = strings.Clone(key.path)
+	c.entries[key] = c.lru.PushFront(parseCacheEntry{key: key, page: stored, size: size})
+	c.bytes += size
+}
+
+func parsedPageStrings(p *Page) []*string {
+	return []*string{
+		&p.Title, &p.Date, &p.PublishDate, &p.ExpiryDate, &p.Lastmod,
+		&p.Type, &p.Slug, &p.Description, &p.Author, &p.Image, &p.FeaturedImage,
+		&p.RawContent, &p.Build.List, &p.Build.Render,
+		&p.Cascade.Build.List, &p.Cascade.Build.Render,
+		&p.Cascade.Sitemap.ChangeFreq, &p.Sitemap.ChangeFreq,
+	}
+}
+
+func cloneParsedPage(page *Page) *Page {
+	res := *page
+	res.Tags, res.Keywords = slices.Clone(page.Tags), slices.Clone(page.Keywords)
+	res.Parent = nil
+	res.Pages, res.RegularPages, res.RegularPagesRecursive, res.Sections = nil, nil, nil, nil
+	return &res
+}
+
 // ParseFrontmatter splits a markdown file into frontmatter and body.
 func ParseFrontmatter(data []byte) (frontmatter map[string]interface{}, body string, err error) {
 	data = bytes.TrimSpace(data)
-
-	if !bytes.HasPrefix(data, []byte(frontmatterDelim)) {
+	rest, ok := bytes.CutPrefix(data, []byte(frontmatterDelim))
+	if !ok {
 		return nil, string(data), nil
 	}
-
-	// Find closing delimiter
-	end := bytes.Index(data[len(frontmatterDelim):], []byte(frontmatterDelim))
-	if end == -1 {
+	switch {
+	case bytes.HasPrefix(rest, []byte("\r\n")):
+		rest = rest[2:]
+	case bytes.HasPrefix(rest, []byte("\n")):
+		rest = rest[1:]
+	default:
+		return nil, string(data), nil
+	}
+	fmEnd, bodyStart := findClosingFrontmatterLine(rest)
+	if fmEnd < 0 {
 		return nil, "", fmt.Errorf("unclosed frontmatter")
 	}
-
-	fmData := data[len(frontmatterDelim) : len(frontmatterDelim)+end]
-	bodyData := data[len(frontmatterDelim)+end+len(frontmatterDelim):]
-
 	frontmatter = make(map[string]interface{})
-	if err := yaml.Unmarshal(fmData, &frontmatter); err != nil {
+	if err := yaml.Unmarshal(rest[:fmEnd], &frontmatter); err != nil {
 		return nil, "", fmt.Errorf("parse frontmatter: %w", err)
 	}
-
-	return frontmatter, strings.TrimSpace(string(bodyData)), nil
+	return frontmatter, strings.TrimSpace(string(rest[bodyStart:])), nil
 }
 
-// LoadPageFromFrontmatterData creates a Page from raw file data.
-// This is the exported version used by JITRenderFast and other callers that
-// need to construct a Page from already-read file bytes without going through
-// the full LoadDir pipeline.
+func findClosingFrontmatterLine(rest []byte) (fmEnd, bodyStart int) {
+	for pos := 0; pos <= len(rest); {
+		nl := bytes.IndexByte(rest[pos:], '\n')
+		line, nextPos := rest[pos:], len(rest)
+		if nl >= 0 {
+			line, nextPos = rest[pos:pos+nl], pos+nl+1
+		}
+		if bytes.Equal(bytes.TrimRight(line, " \t\r"), []byte(frontmatterDelim)) {
+			return pos, nextPos
+		}
+		if nl < 0 {
+			break
+		}
+		pos = nextPos
+	}
+	return -1, -1
+}
+
+// LoadPageFromFrontmatterData creates a Page from raw file bytes.
 func LoadPageFromFrontmatterData(data []byte, relPath string) (*Page, error) {
 	fm, body, err := ParseFrontmatter(data)
 	if err != nil {
@@ -58,234 +204,195 @@ func LoadPageFromFrontmatterData(data []byte, relPath string) (*Page, error) {
 	return loadPageFromFrontmatter(fm, body, relPath)
 }
 
-// loadPageFromFrontmatter creates a Page from parsed frontmatter and file info.
+func parsePageBytes(path string, data []byte) (*Page, error) {
+	fm, body, err := ParseFrontmatter(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	page, err := loadPageFromFrontmatter(fm, body, "")
+	if err != nil {
+		return nil, fmt.Errorf("load %s: %w", path, err)
+	}
+	return page, nil
+}
+
 func loadPageFromFrontmatter(fm map[string]interface{}, body, relPath string) (*Page, error) {
 	p := &Page{
-		RawContent: body,
-		RelPath:    relPath,
+		RawContent: body, RelPath: relPath,
+		Title: strField(fm, "title"), Description: strField(fm, "description"),
+		Author: strField(fm, "author"), Image: strField(fm, "image"),
+		FeaturedImage: strField(fm, "featured_image"), Slug: strField(fm, "slug"),
+		Type: strField(fm, "type"), Draft: boolField(fm, "draft"),
+		Hidden: boolField(fm, "hidden"), Weight: intField(fm, "weight"),
+		Tags: strSliceField(fm, "tags"), Keywords: strSliceField(fm, "keywords"),
+		Date: strField(fm, "date"), PublishDate: strField(fm, "publishDate"),
+		ExpiryDate: strField(fm, "expiryDate"),
 	}
-
-	// String fields
-	p.Title = strField(fm, "title")
-	p.Description = strField(fm, "description")
-	p.Author = strField(fm, "author")
-	p.Image = strField(fm, "image")
-	p.FeaturedImage = strField(fm, "featured_image")
-	p.Slug = strField(fm, "slug")
-	p.Type = strField(fm, "type")
-
-	// Bool fields
-	p.Draft = boolField(fm, "draft")
-	p.Hidden = boolField(fm, "hidden")
-
-	// Int fields
-	p.Weight = intField(fm, "weight")
-
-	// String slices
-	p.Tags = strSliceField(fm, "tags")
-	p.Keywords = strSliceField(fm, "keywords")
-
-	// Date parsing
-	p.Date = strField(fm, "date")
 	p.DateParsed = parseDate(p.Date)
-
-	p.PublishDate = strField(fm, "publishDate")
 	p.PublishDateParsed = parseDate(p.PublishDate)
 	if p.PublishDateParsed.IsZero() {
 		p.PublishDateParsed = p.DateParsed
 	}
-
-	p.ExpiryDate = strField(fm, "expiryDate")
 	p.ExpiryDateParsed = parseDate(p.ExpiryDate)
-
 	if lm := strField(fm, "lastmod"); lm != "" {
-		p.Lastmod = lm
-		p.LastmodParsed = parseDate(lm)
+		p.Lastmod, p.LastmodParsed = lm, parseDate(lm)
 	} else {
-		p.Lastmod = p.Date
-		p.LastmodParsed = p.DateParsed
+		p.Lastmod, p.LastmodParsed = p.Date, p.DateParsed
 	}
-
-	// Build config
+	parseBuild := func(m map[string]interface{}) config.BuildConfig {
+		return config.BuildConfig{List: strField(m, "list"), Render: strField(m, "render"), PublishResources: boolField(m, "publishResources")}
+	}
 	if bc, ok := fm["build"].(map[string]interface{}); ok {
-		p.Build = config.BuildConfig{
-			List:             strField(bc, "list"),
-			Render:           strField(bc, "render"),
-			PublishResources: boolField(bc, "publishResources"),
-		}
+		p.Build = parseBuild(bc)
 	}
-
-	// Cascade config
 	if cc, ok := fm["cascade"].(map[string]interface{}); ok {
-		p.Cascade = config.CascadeConfig{}
 		if cbc, ok := cc["build"].(map[string]interface{}); ok {
-			p.Cascade.Build = config.BuildConfig{
-				List:             strField(cbc, "list"),
-				Render:           strField(cbc, "render"),
-				PublishResources: boolField(cbc, "publishResources"),
-			}
+			p.Cascade.Build = parseBuild(cbc)
 		}
 		if sc, ok := cc["sitemap"].(map[string]interface{}); ok {
 			p.Cascade.Sitemap.Disable = boolField(sc, "disable")
 		}
 	}
-
-	// Sitemap config
 	if sc, ok := fm["sitemap"].(map[string]interface{}); ok {
 		p.Sitemap.Disable = boolField(sc, "disable")
 	}
-
 	p.Version = versionCounter.Add(1)
-
 	return p, nil
 }
 
-// LoadDir recursively loads all .md files from the content directory.
-//
-// Files are recognized by suffix per Hugo's convention:
-//   - `<name>.md`           → default language (page.Language = "")
-//   - `<name>.<lang>.md`    → sidecar for that language (e.g. foo.en.md → "en")
-//   - `<name>.<region>.md`  → sidecar for region-tagged language (e.g. foo.zh-cn.md → "zh-cn")
-//
-// The default-language code (e.g. "zh-cn") is NOT auto-applied to `<name>.md`
-// files; callers comparing languages should treat empty Language as the
-// default. Use Page.IsDefaultLanguage(defaultCode) for that check.
-func LoadDir(contentDir string) ([]*Page, error) {
-	return LoadDirWithObserver(contentDir, nil)
-}
+// LoadDir recursively loads all .md files from contentDir.
+func LoadDir(contentDir string) ([]*Page, error) { return LoadDirWithCache(contentDir, nil, nil) }
 
-// LoadDirWithObserver loads pages like LoadDir and calls observe, when non-nil,
-// with each markdown file's path and raw bytes after reading and before parsing.
-// The callback must not modify data; it should copy any bytes it retains.
+// LoadDirWithObserver loads pages and calls observe with each file's raw bytes.
 func LoadDirWithObserver(contentDir string, observe func(path string, data []byte)) ([]*Page, error) {
 	return LoadDirWithCache(contentDir, nil, observe)
 }
 
-// LoadDirWithCache loads all current Markdown files and optionally reuses parsed
-// inputs. Every file is read and observed before any cache lookup, so edits with
-// unchanged size/mtime and observer-dependent checks see the current bytes.
-// Returned pages have independent mutable state and newly assigned versions.
-// As with LoadDirWithObserver, observe must not modify the supplied bytes.
-func LoadDirWithCache(contentDir string, cache *ParseCache, observe func(path string, data []byte)) ([]*Page, error) {
-	var pages []*Page
+type loadedItem struct {
+	path, relPath, langCode string
+	data                    []byte
+	key                     parseCacheKey
+	cachedHit               bool
+	page                    *Page
+	readErr, err            error
+}
 
-	err := filepath.Walk(contentDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
+// LoadDirWithCache loads all Markdown files in parallel and optionally reuses cached parses.
+func LoadDirWithCache(contentDir string, cache *ParseCache, observe func(path string, data []byte)) ([]*Page, error) {
+	var paths []string
+	err := filepath.WalkDir(contentDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || filepath.Ext(path) != ".md" {
 			return err
 		}
-		if info.IsDir() {
-			return nil
-		}
-		if filepath.Ext(path) != ".md" {
-			return nil
-		}
-
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return fmt.Errorf("read %s: %w", path, err)
-		}
-		if observe != nil {
-			observe(path, data)
-		}
-
-		relPath, err := filepath.Rel(contentDir, path)
-		if err != nil {
-			return fmt.Errorf("relpath %s: %w", path, err)
-		}
-		// Normalize to forward slashes
-		relPath = filepath.ToSlash(relPath)
-
-		var page *Page
-		var key parseCacheKey
-		if cache != nil {
-			absolutePath, err := filepath.Abs(path)
-			if err != nil {
-				return fmt.Errorf("abspath %s: %w", path, err)
-			}
-			key = parseCacheKey{path: absolutePath, hash: sha256.Sum256(data)}
-			page, _ = cache.get(key)
-		}
-		if page == nil {
-			fm, body, err := ParseFrontmatter(data)
-			if err != nil {
-				return fmt.Errorf("parse %s: %w", path, err)
-			}
-			page, err = loadPageFromFrontmatter(fm, body, "")
-			if err != nil {
-				return fmt.Errorf("load %s: %w", path, err)
-			}
-			if cache != nil {
-				cache.put(key, page)
-			}
-		}
-
-		// Detect language from filename suffix: foo.<lang>.md → page.Language = <lang>
-		// Strip the language suffix from RelPath so
-		// paired sidecars (foo.md + foo.en.md) share identical RelPath
-		// ("posts/foo.md"). The Language field preserves sidecar identity;
-		// downstream URL/Section/sort logic uses the language-neutral RelPath
-		// so sidecars don't generate URLs like /posts/foo.en/.
-		langCode := detectLanguageFromFilename(filepath.Base(path))
-		if langCode != "" {
-			relPath = stripLanguageSuffix(relPath, langCode)
-		}
-
-		page.RelPath = relPath
-		page.FilePath = path
-		page.Language = langCode
-
-		pages = append(pages, page)
+		paths = append(paths, path)
 		return nil
 	})
-
-	return pages, err
-}
-
-// stripLanguageSuffix removes the `.<lang>` segment before `.md` from relPath.
-// Example: "posts/2020/08/0203.en.md" with lang="en" → "posts/2020/08/0203.md"
-//
-// Used by LoadDir to normalize sidecar RelPaths so paired sidecars (foo.md +
-// foo.en.md) share identical RelPath. The Language field preserves sidecar
-// identity for filtering.
-func stripLanguageSuffix(relPath, langCode string) string {
-	suffix := "." + langCode + ".md"
-	if strings.HasSuffix(relPath, suffix) {
-		return relPath[:len(relPath)-len(suffix)] + ".md"
+	if err != nil || len(paths) == 0 {
+		return nil, err
 	}
-	return relPath
+	items := make([]loadedItem, len(paths))
+	workers := min(max(runtime.GOMAXPROCS(0), 1), len(paths))
+	var nextIdx atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(paths) {
+					return
+				}
+				loadOneItem(&items[i], contentDir, paths[i], cache, observe != nil)
+			}
+		}()
+	}
+	wg.Wait()
+
+	pages := make([]*Page, 0, len(items))
+	for i := range items {
+		it := &items[i]
+		if it.readErr != nil {
+			return pages, it.readErr
+		}
+		if observe != nil {
+			observe(it.path, it.data)
+		}
+		var page *Page
+		if cache != nil && it.key.path != "" {
+			if p, ok := cache.get(it.key); ok {
+				page = p
+			} else if it.cachedHit {
+				data, err := os.ReadFile(it.path)
+				if err != nil {
+					return pages, fmt.Errorf("read %s: %w", it.path, err)
+				}
+				if page, err = parsePageBytes(it.path, data); err != nil {
+					return pages, err
+				}
+				cache.put(it.key, page)
+			}
+		}
+		if it.err != nil {
+			return pages, it.err
+		}
+		if page == nil {
+			page = it.page
+			if cache != nil {
+				cache.put(it.key, page)
+			}
+		}
+		page.RelPath, page.FilePath, page.Language = it.relPath, it.path, it.langCode
+		pages = append(pages, page)
+	}
+	return pages, nil
 }
 
-// filename's `.<lang>.md` suffix. Returns empty string when no language
-// suffix is present (the file belongs to the default language).
-//
-// Examples:
-//
-//	"foo.md"         → ""
-//	"foo.en.md"      → "en"
-//	"foo.zh-cn.md"   → "zh-cn"
-//	"_index.en.md"   → "en"
-//	"index.md"       → ""
-//	"foo.bar.md"     → "bar"  (any 2-3 letter suffix is treated as lang)
-//
-// The heuristic is: if the filename without `.md` ends with `.<2-8 lowercase
-// alphanumeric + dash chars>`, treat that suffix as the language code.
-// Anything else is the default language.
+func loadOneItem(it *loadedItem, contentDir, p string, cache *ParseCache, keepData bool) {
+	it.path = p
+	data, err := os.ReadFile(p)
+	if err != nil {
+		it.readErr = fmt.Errorf("read %s: %w", p, err)
+		return
+	}
+	if keepData {
+		it.data = data
+	}
+	relPath, err := filepath.Rel(contentDir, p)
+	if err != nil {
+		it.err = fmt.Errorf("relpath %s: %w", p, err)
+		return
+	}
+	relPath = filepath.ToSlash(relPath)
+	if lang := detectLanguageFromFilename(filepath.Base(p)); lang != "" {
+		relPath, it.langCode = strings.TrimSuffix(relPath, "."+lang+".md")+".md", lang
+	}
+	it.relPath = relPath
+	if cache != nil {
+		absPath, err := filepath.Abs(p)
+		if err != nil {
+			it.err = fmt.Errorf("abspath %s: %w", p, err)
+			return
+		}
+		it.key = parseCacheKey{path: absPath, hash: sha256.Sum256(data)}
+		if cache.peek(it.key) {
+			it.cachedHit = true
+			return
+		}
+	}
+	it.page, it.err = parsePageBytes(p, data)
+}
+
 func detectLanguageFromFilename(name string) string {
-	// Strip trailing .md
-	if !strings.HasSuffix(name, ".md") {
+	base, ok := strings.CutSuffix(name, ".md")
+	if !ok {
 		return ""
 	}
-	base := name[:len(name)-3]
-	if base == "" {
-		return ""
-	}
-	// Find last dot
-	dot := strings.LastIndex(base, ".")
+	dot := strings.LastIndexByte(base, '.')
 	if dot < 0 {
-		return "" // no language suffix
+		return ""
 	}
 	suffix := base[dot+1:]
-	// Validate: 2-8 chars, lowercase letters / digits / dashes
 	if len(suffix) < 2 || len(suffix) > 8 {
 		return ""
 	}
@@ -297,8 +404,6 @@ func detectLanguageFromFilename(name string) string {
 	return suffix
 }
 
-// Helper functions for extracting typed values from map[string]interface{}
-
 func strField(m map[string]interface{}, key string) string {
 	v, ok := m[key]
 	if !ok {
@@ -308,7 +413,6 @@ func strField(m map[string]interface{}, key string) string {
 	case string:
 		return val
 	case time.Time:
-		// YAML may parse dates into time.Time; format as RFC3339 for re-parsing
 		return val.Format("2006-01-02T15:04:05Z07:00")
 	default:
 		return fmt.Sprintf("%v", val)
@@ -316,67 +420,46 @@ func strField(m map[string]interface{}, key string) string {
 }
 
 func boolField(m map[string]interface{}, key string) bool {
-	v, ok := m[key]
-	if !ok {
-		return false
-	}
-	switch val := v.(type) {
+	switch val := m[key].(type) {
 	case bool:
 		return val
 	case string:
 		return val == "true"
-	default:
-		return false
 	}
+	return false
 }
 
 func intField(m map[string]interface{}, key string) int {
-	v, ok := m[key]
-	if !ok {
-		return 0
-	}
-	switch val := v.(type) {
+	switch val := m[key].(type) {
 	case int:
 		return val
 	case float64:
 		return int(val)
-	default:
-		return 0
 	}
+	return 0
 }
 
 func strSliceField(m map[string]interface{}, key string) []string {
-	v, ok := m[key]
-	if !ok {
-		return nil
-	}
-	switch val := v.(type) {
+	switch val := m[key].(type) {
 	case []interface{}:
-		result := make([]string, 0, len(val))
+		out := make([]string, 0, len(val))
 		for _, item := range val {
 			if s, ok := item.(string); ok {
-				result = append(result, s)
+				out = append(out, s)
 			}
 		}
-		return result
+		return out
 	case []string:
 		return val
-	default:
-		return nil
 	}
+	return nil
 }
 
 func parseDate(s string) time.Time {
 	if s == "" {
 		return time.Time{}
 	}
-	formats := []string{
-		"2006-01-02T15:04:05Z07:00",
-		"2006-01-02T15:04:05Z",
-		"2006-01-02",
-		time.RFC3339,
-	}
-	for _, f := range formats {
+	for _, f := range []string{"2006-01-02T15:04:05Z07:00", "2006-01-02T15:04:05Z", "2006-01-02", time.RFC3339} {
 		if t, err := time.Parse(f, s); err == nil {
 			return t
 		}

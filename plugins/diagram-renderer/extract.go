@@ -15,11 +15,10 @@ type diagramBlock struct {
 	Source string
 }
 
-// highlightBlockRe matches a chroma highlight wrapper and captures its data-lang
-// and inner <code> content. The renderer emits:
-//   <div class="highlight"><pre ...><code class="language-X" data-lang="X">…</code></pre></div>
-var highlightBlockRe = regexp.MustCompile(
-	`(?s)<div class="?highlight"?>.*?<code[^>]*\sdata-lang="?([^"\s>]+)"?[^>]*>(.*?)</code>.*?</div>`)
+// highlightDivRe matches a single chroma highlight wrapper without ever
+// crossing a closing </div> boundary (preventing prose deletion between blocks).
+var highlightDivRe = regexp.MustCompile(`(?s)<div class="?highlight"?>.*?</div>`)
+var diagramCodeRe = regexp.MustCompile(`(?s)<code[^>]*\sdata-lang="?([^"\s>]+)"?[^>]*>(.*?)</code>`)
 
 // spanTagRe matches any opening or closing <span> tag chroma inserts.
 var spanTagRe = regexp.MustCompile(`</?span[^>]*>`)
@@ -31,13 +30,17 @@ func findDiagramBlocks(htmlSrc string, languages []string) []diagramBlock {
 		allow[strings.ToLower(l)] = true
 	}
 	var out []diagramBlock
-	for _, m := range highlightBlockRe.FindAllStringSubmatch(htmlSrc, -1) {
+	for _, divMatch := range highlightDivRe.FindAllString(htmlSrc, -1) {
+		m := diagramCodeRe.FindStringSubmatch(divMatch)
+		if m == nil {
+			continue
+		}
 		lang := strings.ToLower(m[1])
 		if !allow[lang] {
 			continue
 		}
 		out = append(out, diagramBlock{
-			Full:   m[0],
+			Full:   divMatch,
 			Lang:   lang,
 			Source: extractSource(m[2]),
 		})

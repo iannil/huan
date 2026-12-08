@@ -1,6 +1,4 @@
-// Package langdetect provides language-mix detection helpers used by the i18n
-// audit tooling. All functions are pure (no I/O, no state) and operate on
-// already-extracted text.
+// Package langdetect provides pure language-mix detection helpers.
 package langdetect
 
 import (
@@ -9,39 +7,22 @@ import (
 )
 
 // CountLatinWords returns the number of whitespace-separated tokens in s.
-func CountLatinWords(s string) int {
-	count := 0
-	inWord := false
-	for _, r := range s {
-		if unicode.IsSpace(r) {
-			inWord = false
-			continue
-		}
-		if !inWord {
-			inWord = true
-			count++
-		}
-	}
-	return count
-}
+func CountLatinWords(s string) int { return len(strings.Fields(s)) }
 
 // CountCJKRunes returns the number of CJK Unified Ideograph (Han) runes in s.
 func CountCJKRunes(s string) int {
-	count := 0
+	n := 0
 	for _, r := range s {
 		if unicode.In(r, unicode.Han) {
-			count++
+			n++
 		}
 	}
-	return count
+	return n
 }
 
-// CJKFraction returns the fraction of CJK (Han) runes over total letter runes
-// (alphabetic + CJK). For English text this is very low (< 0.2); for Chinese
-// text it approaches 1.0. Returns 0 when there are no letters.
+// CJKFraction returns the ratio of Han runes to total letter runes in s.
 func CJKFraction(s string) float64 {
-	total := 0
-	cjk := 0
+	total, cjk := 0, 0
 	for _, r := range s {
 		if unicode.IsLetter(r) {
 			total++
@@ -56,28 +37,22 @@ func CJKFraction(s string) float64 {
 	return float64(cjk) / float64(total)
 }
 
-// CJKRunesOutsideCode counts CJK Han runes in s, EXCLUDING any that appear
-// inside fenced code blocks (``` ... ```) or inline code spans (`...`).
-// Code-embedded CJK (string literals, comments) is not a translation defect,
-// so it is not counted as prose residue.
+// CJKRunesOutsideCode counts Han runes in s outside fenced and inline code.
 func CJKRunesOutsideCode(s string) int {
-	count := 0
-	inFence := false
+	count, inFence := 0, false
 	for _, line := range strings.Split(s, "\n") {
 		if strings.HasPrefix(strings.TrimLeft(line, " \t"), "```") {
 			inFence = !inFence
 			continue
 		}
-		if inFence {
-			continue
+		if !inFence {
+			count += CountCJKRunes(StripInlineCode(line))
 		}
-		count += CountCJKRunes(StripInlineCode(line))
 	}
 	return count
 }
 
-// StripInlineCode removes inline code spans (text between backticks) from a
-// single line. Unpaired trailing backticks leave their content intact.
+// StripInlineCode removes backtick-delimited inline code spans from a single line.
 func StripInlineCode(line string) string {
 	var b strings.Builder
 	inCode := false

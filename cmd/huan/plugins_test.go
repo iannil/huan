@@ -26,7 +26,7 @@ func (s *stubDeployer) Deploy(_ context.Context, _ deploy.Options) (*deploy.Repo
 // stubImageProcessor is a minimal image.ImageProcessor for testing.
 type stubImageProcessor struct{ name string }
 
-func (s *stubImageProcessor) Name() string { return s.name }
+func (s *stubImageProcessor) Name() string              { return s.name }
 func (s *stubImageProcessor) Process(_, _ string) error { return nil }
 
 // stubPlainPlugin is a plugin that does NOT implement any capability.

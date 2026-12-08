@@ -331,7 +331,7 @@ func TestAPI_SettingsUpdate_WritesAndAudit(t *testing.T) {
 	}
 
 	rec := doJSON(t, h, http.MethodPut, "/admin/api/settings", SiteSettings{
-		Title:   "Updated",
+		Title:    "Updated",
 		Paginate: 20,
 	})
 	if rec.Code != http.StatusOK {
@@ -691,7 +691,7 @@ func TestListPlugins_NoManager_Returns503(t *testing.T) {
 // that already carried the suffix).
 func TestRealFilePath_Idempotent(t *testing.T) {
 	tests := []struct{ relPath, lang, want string }{
-		{"posts/hello.md", "en", "posts/hello.en.md"},   // neutral → suffixed
+		{"posts/hello.md", "en", "posts/hello.en.md"},    // neutral → suffixed
 		{"posts/hello.en.md", "en", "posts/hello.en.md"}, // already suffixed → unchanged (no double)
 		{"posts/hello.md", "zh-cn", "posts/hello.zh-cn.md"},
 		{"posts/hello.zh-cn.md", "zh-cn", "posts/hello.zh-cn.md"},

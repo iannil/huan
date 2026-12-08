@@ -14,7 +14,7 @@ import (
 // bind address is accepted without a token. Loopback is the default safe
 // case — the OS network stack already prevents remote access.
 func TestCheckBindSafety_LoopbackVariants_Allow(t *testing.T) {
-	cases := []string{"127.0.0.1", "::1", "localhost", ""}
+	cases := []string{"127.0.0.1", "::1", "localhost"}
 	for _, bind := range cases {
 		t.Run(bind, func(t *testing.T) {
 			if err := CheckBindSafety(bind, "", true); err != nil {
@@ -58,7 +58,7 @@ func TestCheckBindSafety_NonLoopbackWithToken_Allow(t *testing.T) {
 
 func TestIsLoopback(t *testing.T) {
 	cases := map[string]bool{
-		"":            true, // empty defaults to loopback-safe
+		"":            false, // empty binds all interfaces (:port) in net.Listen
 		"localhost":   true,
 		"127.0.0.1":   true,
 		"::1":         true,
@@ -243,7 +243,7 @@ func okHandler() http.Handler {
 }
 
 func TestCheckBindSafety_Loopback_DisabledAuth_Allow(t *testing.T) {
-	for _, bind := range []string{"", "localhost", "127.0.0.1", "::1"} {
+	for _, bind := range []string{"localhost", "127.0.0.1", "::1"} {
 		if err := CheckBindSafety(bind, "", false); err != nil {
 			t.Fatalf("loopback bind %q with auth disabled must allow: %v", bind, err)
 		}

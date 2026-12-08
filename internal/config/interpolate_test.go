@@ -16,11 +16,11 @@ func setEnvs(t *testing.T, kv map[string]string) {
 func TestInterpolate_NoVars(t *testing.T) {
 	setEnvs(t, nil)
 	in := map[string]any{
-		"baseURL":   "https://example.com/",
-		"paginate":  10,
-		"minify":    true,
-		"keywords":  []any{"a", "b"},
-		"nested":    map[string]any{"deep": "value"},
+		"baseURL":  "https://example.com/",
+		"paginate": 10,
+		"minify":   true,
+		"keywords": []any{"a", "b"},
+		"nested":   map[string]any{"deep": "value"},
 	}
 	out, err := Interpolate(in)
 	if err != nil {
@@ -64,7 +64,7 @@ func TestInterpolate_NestedMap(t *testing.T) {
 		"plugins": map[string]any{
 			"cloudflare": map[string]any{
 				"accountId": "${CLOUDFLARE_ACCOUNT_ID}",
-				"pages":      map[string]any{"project": "zhurongshuo"},
+				"pages":     map[string]any{"project": "zhurongshuo"},
 			},
 		},
 	}
@@ -184,7 +184,7 @@ func TestInterpolate_MixedStrictAndDefault(t *testing.T) {
 func TestInterpolate_DefaultWithSpecialChars(t *testing.T) {
 	// Default value may contain spaces, dashes, slashes — anything but "}".
 	in := map[string]any{
-		"url": "${MISSING:-https://example.com/path}",
+		"url":  "${MISSING:-https://example.com/path}",
 		"note": "${MISSING:-a value with spaces}",
 	}
 	out, err := Interpolate(in)

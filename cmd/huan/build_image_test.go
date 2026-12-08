@@ -10,11 +10,11 @@ import (
 
 // mockImageProcessor is a test ImageProcessor that records Process calls.
 type mockImageProcessor struct {
-	name       string
-	called     bool
-	gotOutput  string
-	gotSource  string
-	returnErr  error
+	name      string
+	called    bool
+	gotOutput string
+	gotSource string
+	returnErr error
 }
 
 func (m *mockImageProcessor) Name() string { return m.name }

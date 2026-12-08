@@ -96,10 +96,11 @@ func TestRenderPageWithCache_DraftPage(t *testing.T) {
 	tmpDir := writeJITTestSite(t)
 	cache := buildJITCacheViaFullBuild(t, tmpDir)
 
-	// A draft page should render because JIT forces IncludeDrafts=true.
+	// A draft page renders when IncludeDrafts=true is explicitly requested.
 	html, err := RenderPageWithCache(Options{
 		SourceDir:     tmpDir,
 		OutputDir:     tmpDir,
+		IncludeDrafts: true,
 		Logf:          t.Logf,
 		PipelineCache: cache,
 	}, cache, "/posts/draft-page/")

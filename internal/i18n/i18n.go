@@ -1,4 +1,4 @@
-// Package i18n loads translation files and resolves keys to translated strings.
+// Package i18n loads translation files and provides locale-aware collation.
 package i18n
 
 import (
@@ -6,21 +6,18 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/text/collate"
+	"golang.org/x/text/language"
 	"gopkg.in/yaml.v3"
 )
 
 // Bundle holds translations for a single language.
-type Bundle struct {
-	strings map[string]string
-}
+type Bundle struct{ strings map[string]string }
 
-// New creates an empty bundle.
-func New() *Bundle {
-	return &Bundle{strings: map[string]string{}}
-}
+// New creates an empty Bundle.
+func New() *Bundle { return &Bundle{strings: map[string]string{}} }
 
-// Keys returns the count of translation keys loaded. Used by build pipeline
-// for logging ("i18n bundle: en (12 keys)").
+// Keys returns the number of loaded translation keys.
 func (b *Bundle) Keys() int {
 	if b == nil {
 		return 0
@@ -28,7 +25,7 @@ func (b *Bundle) Keys() int {
 	return len(b.strings)
 }
 
-// LoadFile loads a YAML translation file (Hugo format: key: {other: "value"}).
+// LoadFile loads a Hugo-format YAML translation file (key: {other: "value"}).
 func (b *Bundle) LoadFile(path string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -46,27 +43,32 @@ func (b *Bundle) LoadFile(path string) error {
 	return nil
 }
 
-// LoadDir loads all translation files from a directory (and subdirs).
-// Each .yaml file is loaded into the bundle (later files override earlier).
+// LoadDir loads all .yaml/.yml translation files under dir.
 func (b *Bundle) LoadDir(dir string) error {
 	return filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() {
 			return err
 		}
-		ext := strings.ToLower(filepath.Ext(path))
-		if ext != ".yaml" && ext != ".yml" {
-			return nil
+		if ext := strings.ToLower(filepath.Ext(path)); ext == ".yaml" || ext == ".yml" {
+			return b.LoadFile(path)
 		}
-		return b.LoadFile(path)
+		return nil
 	})
 }
 
-// Translate returns the translation for the given key.
-// If the key is not found, returns the key itself.
-// Hugo's i18n supports arguments via fmt.Sprintf, but Hugo themes typically don't use them.
-func (b *Bundle) Translate(key string, args ...interface{}) string {
+// Translate returns the translation for key, or key itself if missing.
+func (b *Bundle) Translate(key string, _ ...interface{}) string {
 	if v, ok := b.strings[key]; ok {
 		return v
 	}
 	return key
+}
+
+// BuildCollator returns a locale-aware Collator, falling back to English.
+func BuildCollator(langCode string) *collate.Collator {
+	tag, err := language.Parse(langCode)
+	if err != nil || tag == language.Und {
+		tag = language.English
+	}
+	return collate.New(tag)
 }

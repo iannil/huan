@@ -100,10 +100,10 @@ func TestCheckLanguage_ShortProseSkipped(t *testing.T) {
 
 func TestComputeMissingEN(t *testing.T) {
 	sources := []SourceEntry{
-		{RelPath: "products/a.md", HasBody: true, HasEN: true},   // ok
-		{RelPath: "products/b.md", HasBody: true, HasEN: false},  // missing
+		{RelPath: "products/a.md", HasBody: true, HasEN: true},        // ok
+		{RelPath: "products/b.md", HasBody: true, HasEN: false},       // missing
 		{RelPath: "products/_index.md", HasBody: false, HasEN: false}, // expected (listing)
-		{RelPath: "books/c.md", HasBody: true, HasEN: false},     // missing
+		{RelPath: "books/c.md", HasBody: true, HasEN: false},          // missing
 	}
 	got := ComputeMissingEN(sources)
 	if len(got) != 2 {

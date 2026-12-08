@@ -20,11 +20,11 @@ type mockThemePlugin struct {
 	assets    fs.FS
 }
 
-func (m *mockThemePlugin) Name() string                    { return m.info.Name }
-func (m *mockThemePlugin) Info() map[string]any             { return themeInfoMap(m.info) }
-func (m *mockThemePlugin) Templates() []map[string]string   { return templateEntryMaps(m.templates) }
-func (m *mockThemePlugin) FuncMap() template.FuncMap        { return m.funcMap }
-func (m *mockThemePlugin) Assets() fs.FS                    { return m.assets }
+func (m *mockThemePlugin) Name() string                   { return m.info.Name }
+func (m *mockThemePlugin) Info() map[string]any           { return themeInfoMap(m.info) }
+func (m *mockThemePlugin) Templates() []map[string]string { return templateEntryMaps(m.templates) }
+func (m *mockThemePlugin) FuncMap() template.FuncMap      { return m.funcMap }
+func (m *mockThemePlugin) Assets() fs.FS                  { return m.assets }
 
 // themeInfoMap converts a ThemeInfo to the map form returned by
 // ThemePlugin.Info() (map[string]any for .so cross-module compatibility).
@@ -55,11 +55,13 @@ type mockThemePluginShortcodes struct {
 	assets    fs.FS
 }
 
-func (m *mockThemePluginShortcodes) Name() string                   { return m.info.Name }
-func (m *mockThemePluginShortcodes) Info() map[string]any            { return themeInfoMap(m.info) }
-func (m *mockThemePluginShortcodes) Templates() []map[string]string  { return templateEntryMaps(m.templates) }
-func (m *mockThemePluginShortcodes) FuncMap() template.FuncMap       { return m.funcMap }
-func (m *mockThemePluginShortcodes) Assets() fs.FS                   { return m.assets }
+func (m *mockThemePluginShortcodes) Name() string         { return m.info.Name }
+func (m *mockThemePluginShortcodes) Info() map[string]any { return themeInfoMap(m.info) }
+func (m *mockThemePluginShortcodes) Templates() []map[string]string {
+	return templateEntryMaps(m.templates)
+}
+func (m *mockThemePluginShortcodes) FuncMap() template.FuncMap { return m.funcMap }
+func (m *mockThemePluginShortcodes) Assets() fs.FS             { return m.assets }
 func (m *mockThemePluginShortcodes) Shortcodes() map[string]pkgplugin.ShortcodeHandler {
 	return map[string]pkgplugin.ShortcodeHandler{
 		"audio": func(ctx pkgplugin.ShortcodeContext) (string, error) {

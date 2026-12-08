@@ -8,30 +8,63 @@ import (
 	"time"
 )
 
-// handlerTimeout is the default max duration for a single handler to run.
 const handlerTimeout = 30 * time.Second
 
-// EventBus defines the interface for publishing and subscribing to events.
+// EventType identifies the kind of daemon event.
+type EventType int
+
+const (
+	EventContentChanged EventType = iota
+	EventCacheUpdated
+	EventBuildStarted
+	EventBuildCompleted
+	EventBuildFailed
+	EventServerStart
+	EventServerShutdown
+	EventPluginLoaded EventType = iota + 10
+	EventPluginUnloaded
+	EventPluginReloaded
+	EventPluginError
+)
+
+var eventTypeNames = map[EventType]string{
+	EventContentChanged: "content_changed", EventCacheUpdated: "cache_updated",
+	EventBuildStarted: "build_started", EventBuildCompleted: "build_completed",
+	EventBuildFailed: "build_failed", EventServerStart: "server_start",
+	EventServerShutdown: "server_shutdown", EventPluginLoaded: "plugin_loaded",
+	EventPluginUnloaded: "plugin_unloaded", EventPluginReloaded: "plugin_reloaded",
+	EventPluginError: "plugin_error",
+}
+
+func (et EventType) String() string {
+	if s, ok := eventTypeNames[et]; ok {
+		return s
+	}
+	return "unknown"
+}
+
+type Event struct {
+	Type      EventType
+	Timestamp time.Time
+	Payload   any
+}
+
+type Handler func(ctx context.Context, event Event) error
+
+// EventBus defines publish/subscribe event dispatch.
 type EventBus interface {
-	// Publish dispatches an event to all subscribed handlers asynchronously.
 	Publish(ctx context.Context, event Event) error
-	// Subscribe registers a handler for the given event type. Returns a handler
-	// ID that can be used to unsubscribe.
 	Subscribe(eventType EventType, handler Handler) string
-	// Unsubscribe removes a handler registered with the given ID.
 	Unsubscribe(eventType EventType, handlerID string)
-	// Close shuts down the bus and releases resources.
 	Close() error
 }
 
-// handlerEntry wraps a Handler with its ID for unsubscribe support.
 type handlerEntry struct {
 	id      string
 	handler Handler
 }
 
-// ChannelBus is the default EventBus implementation using Go channels.
-// Each event type fans out to its subscribers in separate goroutines.
+// ChannelBus fans out published events to subscribers asynchronously.
 type ChannelBus struct {
 	mu       sync.RWMutex
 	handlers map[EventType][]handlerEntry
@@ -42,10 +75,7 @@ type ChannelBus struct {
 
 // NewChannelBus creates a new ChannelBus.
 func NewChannelBus() *ChannelBus {
-	return &ChannelBus{
-		handlers: make(map[EventType][]handlerEntry),
-		logf:     log.Printf,
-	}
+	return &ChannelBus{handlers: make(map[EventType][]handlerEntry), logf: log.Printf}
 }
 
 // Publish dispatches event to all subscribers of its type.
@@ -55,10 +85,8 @@ func (b *ChannelBus) Publish(ctx context.Context, event Event) error {
 	if b.closed {
 		return fmt.Errorf("eventbus: closed")
 	}
-	entries := b.handlers[event.Type]
-	for _, entry := range entries {
-		h := entry.handler // capture for closure
-		id := entry.id
+	for _, entry := range b.handlers[event.Type] {
+		h, id := entry.handler, entry.id
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
@@ -75,9 +103,7 @@ func (b *ChannelBus) Publish(ctx context.Context, event Event) error {
 	return nil
 }
 
-// Subscribe registers a handler for eventType. Returns a unique handler ID.
-// After Close, Subscribe still works (re-initializes the handler map) so that
-// plugins or components that subscribe after the bus is closed don't panic.
+// Subscribe registers a handler for eventType and returns its handler ID.
 func (b *ChannelBus) Subscribe(eventType EventType, handler Handler) string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -103,11 +129,10 @@ func (b *ChannelBus) Unsubscribe(eventType EventType, handlerID string) {
 	}
 }
 
-// Close marks the bus as closed. Future Publish calls return an error.
+// Close marks the bus closed and clears registered handlers.
 func (b *ChannelBus) Close() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.closed = true
-	b.handlers = nil
+	b.closed, b.handlers = true, nil
 	return nil
 }

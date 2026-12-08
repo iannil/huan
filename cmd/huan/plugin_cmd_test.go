@@ -80,17 +80,17 @@ func TestMaskSensitive_NonSensitiveFieldsUntouched(t *testing.T) {
 
 func TestMaskSensitive_CaseInsensitive(t *testing.T) {
 	cases := map[string]bool{
-		"token":         true,
-		"Token":         true,
-		"TOKEN":         true,
-		"apiToken":      true,
-		"API_TOKEN":     true,
-		"accessKeyId":   true,
+		"token":           true,
+		"Token":           true,
+		"TOKEN":           true,
+		"apiToken":        true,
+		"API_TOKEN":       true,
+		"accessKeyId":     true,
 		"secretAccessKey": true,
-		"password":      true,
-		"PASSWORD":      true,
-		"mySecretVar":   true,
-		"apiKeyValue":   true,
+		"password":        true,
+		"PASSWORD":        true,
+		"mySecretVar":     true,
+		"apiKeyValue":     true,
 		// Non-sensitive
 		"project":     false,
 		"branch":      false,

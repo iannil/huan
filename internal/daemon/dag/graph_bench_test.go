@@ -52,11 +52,11 @@ func buildLargeSite(n int) *content.Site {
 
 	for i := 0; i < n; i++ {
 		pages = append(pages, &content.Page{
-			URL:      fmt.Sprintf("/posts/page-%d/", i),
-			Kind:     "page",
-			RelPath:  fmt.Sprintf("posts/page-%d.md", i),
-			Section:  "posts",
-			Tags:     []string{"go"},
+			URL:     fmt.Sprintf("/posts/page-%d/", i),
+			Kind:    "page",
+			RelPath: fmt.Sprintf("posts/page-%d.md", i),
+			Section: "posts",
+			Tags:    []string{"go"},
 		})
 	}
 

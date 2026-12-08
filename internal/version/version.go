@@ -1,5 +1,4 @@
-// Package version exposes the huan version string, embedded from the VERSION
-// file at build time.
+// Package version exposes the embedded huan version string and VCS provenance.
 package version
 
 import (
@@ -13,56 +12,34 @@ import (
 //go:embed VERSION
 var versionString string
 
-func init() {
-	// VERSION file may contain a trailing newline (common when edited by
-	// text editors); strip it so versionString is the bare semver.
-	versionString = strings.TrimSpace(versionString)
-}
+func init() { versionString = strings.TrimSpace(versionString) }
 
-// String returns the huan version (e.g. "0.1.0").
-func String() string {
-	return versionString
-}
+// String returns the embedded huan version string.
+func String() string { return versionString }
 
-// VCSInfo carries VCS (git) provenance extracted from debug.ReadBuildInfo.
-// All fields are zero-valued if the binary was built outside a git working
-// tree (e.g. via `go install` from a tarball) or with -buildvcs=false.
+// VCSInfo carries git provenance extracted from debug.ReadBuildInfo.
 type VCSInfo struct {
-	SHA         string // short SHA (first 7 chars), empty if unavailable
-	Dirty       bool   // true if working tree had uncommitted changes
-	CommitTime  string // ISO 8601 / RFC 3339 of the commit, empty if unavailable
-	Available   bool   // false when no VCS info was embedded at all
+	SHA        string
+	Dirty      bool
+	CommitTime string
+	Available  bool
 }
 
-// VCS returns VCS provenance from Go's embedded build info (Go 1.18+ auto-
-// embeds VCS settings when building from a git working tree; no -ldflags
-// injection needed). When the binary was not built from a git checkout,
-// Available is false and all other fields are zero.
-//
-// The SHA is shortened to 7 chars to match `git log --oneline` style; this
-// is enough for "which commit produced this binary" identification while
-// keeping `huan version` output compact.
+// VCS returns embedded VCS provenance from Go build info.
 func VCS() VCSInfo {
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		return VCSInfo{}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		return parseVCSSettings(info.Settings)
 	}
-	return parseVCSSettings(info.Settings)
+	return VCSInfo{}
 }
 
-// parseVCSSettings is the pure-function core of VCS, extracted so unit tests
-// can drive the parsing logic without needing to influence debug.ReadBuildInfo.
 func parseVCSSettings(settings []debug.BuildSetting) VCSInfo {
-	out := VCSInfo{}
+	var out VCSInfo
 	for _, s := range settings {
 		switch s.Key {
 		case "vcs.revision":
 			out.Available = true
-			if len(s.Value) >= 7 {
-				out.SHA = s.Value[:7]
-			} else {
-				out.SHA = s.Value
-			}
+			out.SHA = s.Value[:min(len(s.Value), 7)]
 		case "vcs.modified":
 			out.Available = true
 			out.Dirty = s.Value == "true"
@@ -74,26 +51,15 @@ func parseVCSSettings(settings []debug.BuildSetting) VCSInfo {
 	return out
 }
 
-// StringWithVCS returns the version suffixed with short SHA (and -dirty
-// marker) when VCS info is available. Falls back to plain version when not.
-// Format examples:
-//
-//	"0.1.0"                       (no VCS info)
-//	"0.1.0 (87b2836)"             (clean commit)
-//	"0.1.0 (87b2836-dirty)"       (uncommitted changes at build time)
-func StringWithVCS() string {
-	return formatVersionWithVCS(versionString, VCS())
-}
+// StringWithVCS returns the version suffixed with short SHA (and -dirty) when available.
+func StringWithVCS() string { return formatVersionWithVCS(versionString, VCS()) }
 
-// formatVersionWithVCS is the pure-function core of StringWithVCS so tests
-// can drive the formatting directly without depending on debug.ReadBuildInfo.
 func formatVersionWithVCS(v string, info VCSInfo) string {
 	if !info.Available || info.SHA == "" {
 		return v
 	}
-	suffix := info.SHA
 	if info.Dirty {
-		suffix += "-dirty"
+		return fmt.Sprintf("%s (%s-dirty)", v, info.SHA)
 	}
-	return fmt.Sprintf("%s (%s)", v, suffix)
+	return fmt.Sprintf("%s (%s)", v, info.SHA)
 }

@@ -6,7 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/iannil/huan/internal/build"
@@ -19,170 +19,165 @@ import (
 	"github.com/iannil/huan/internal/theme"
 )
 
-// BuilderOptions configures the Builder.
+// BuilderOptions configures the daemon Builder.
 type BuilderOptions struct {
-	SourceDir   string
-	OutputDir   string
-	Bus         eventbus.EventBus
-	DAG         *dag.DependencyGraph
-	JITCache    *cache.JITCache
-	Metrics     *MetricsCollector
-	BuildDrafts bool
-	Logf        func(format string, args ...any)
-
-	// OnAfterBuild is called after a successful full build completes.
-	// This is separate from the build's AfterBuild which captures the RenderPageFunc.
-	OnAfterBuild func(*build.Result) error
-
-	// PipelineCache holds reusable build state for incremental builds.
-	// Populated after the first full build (via build.Options.PipelineCache).
-	// When nil, IncrementalBuild falls back to a full build.
-	PipelineCache *build.PipelineCache
-
-	// ContentIndex is reloaded from <OutputDir>/api/*.json after each build
-	// so the /api/v1/* query API serves fresh data. Optional: when nil, the
-	// reload hook is skipped.
-	ContentIndex *contentindex.ContentIndex
-
-	// ThemeManager, if non-nil, is passed to build.Options.ThemeManager
-	// for full builds, incremental builds, and JIT rendering.
-	ThemeManager *theme.Manager
-
-	// PluginRegistry, if non-nil, is passed to build.Options.PluginRegistry
-	// so compiled plugins' PostBuildHooks (SEO injection etc.) run on
-	// daemon-served output, matching `huan build`. Regression for the
-	// E2E-found gap where daemon output had zero injection.
+	SourceDir      string
+	OutputDir      string
+	Bus            eventbus.EventBus
+	DAG            *dag.DependencyGraph
+	JITCache       *cache.JITCache
+	Metrics        *MetricsCollector
+	BuildDrafts    bool
+	Logf           func(format string, args ...any)
+	OnAfterBuild   func(*build.Result) error
+	PipelineCache  *build.PipelineCache
+	ContentIndex   *contentindex.ContentIndex
+	ThemeManager   *theme.Manager
 	PluginRegistry *plugin.Registry
 }
 
-// Builder manages the full build and incremental update pipeline.
+// Builder manages full builds, incremental rebuilds, and JIT rendering.
 type Builder struct {
 	opts         BuilderOptions
-	busy         atomic.Bool
-	pending      atomic.Bool
-	renderPageFn build.RenderPageFunc // captured from AfterBuild for JIT use
+	queueMu      sync.Mutex
+	busy         bool
+	pendingFn    func() error
+	renderPageFn build.RenderPageFunc
 	themeManager *theme.Manager
+	engine       *build.IncrementalEngine
 }
 
-// NewBuilder creates a new Builder.
+// NewBuilder creates a Builder.
 func NewBuilder(opts BuilderOptions) *Builder {
-	return &Builder{opts: opts, themeManager: opts.ThemeManager}
+	return &Builder{
+		opts:         opts,
+		themeManager: opts.ThemeManager,
+		engine:       build.NewIncrementalEngine(build.Options{SourceDir: opts.SourceDir, OutputDir: opts.OutputDir, IncludeDrafts: opts.BuildDrafts}),
+	}
 }
 
-// FullBuild runs the complete 8-stage build pipeline.
-// Uses the serialized build queue to prevent concurrent builds.
-func (b *Builder) FullBuild(ctx context.Context) error {
-	return b.QueueBuild(ctx, func() error {
-		return b.executeFullBuild(ctx)
-	})
-}
-
-// executeFullBuild is the inner build logic, called by QueueBuild.
-func (b *Builder) executeFullBuild(ctx context.Context) error {
-	_ = b.opts.Bus.Publish(ctx, eventbus.Event{
-		Type:      eventbus.EventBuildStarted,
-		Timestamp: time.Now(),
-	})
-
-	// Ensure output directory exists
-	_ = os.MkdirAll(b.opts.OutputDir, 0755)
-
-	var renderPageFn build.RenderPageFunc
-	start := time.Now()
-	result, err := build.BuildSite(build.Options{
-		SourceDir:     b.opts.SourceDir,
-		OutputDir:     b.opts.OutputDir,
-		IncludeDrafts: b.opts.BuildDrafts,
-		Logf:          b.opts.Logf,
-		PipelineCache: b.opts.PipelineCache,
-		ThemeManager:  b.themeManager,
+func (b *Builder) baseBuildOpts() build.Options {
+	return build.Options{
+		SourceDir: b.opts.SourceDir, OutputDir: b.opts.OutputDir,
+		IncludeDrafts: b.opts.BuildDrafts, Logf: b.opts.Logf,
+		PipelineCache: b.opts.PipelineCache, ThemeManager: b.themeManager,
 		PluginRegistry: b.opts.PluginRegistry,
-		AfterBuild: func(r *build.Result, fn build.RenderPageFunc) error {
-			renderPageFn = fn // capture for later JIT use
-			if b.opts.OnAfterBuild != nil {
-				return b.opts.OnAfterBuild(r)
-			}
-			return nil
-		},
-		AfterBuildSite: b.buildAndPersistDAG,
-	})
-	if err != nil {
-		_ = b.opts.Bus.Publish(ctx, eventbus.Event{
-			Type:      eventbus.EventBuildFailed,
-			Timestamp: time.Now(),
-			Payload:   err.Error(),
-		})
-		if b.opts.Metrics != nil {
-			b.opts.Metrics.RecordBuildFailure()
-		}
-		return fmt.Errorf("full build: %w", err)
 	}
+}
 
-	// Store the RenderPageFunc for JIT rendering.
-	b.renderPageFn = renderPageFn
+func (b *Builder) publish(ctx context.Context, et eventbus.EventType, payload any) {
+	_ = b.opts.Bus.Publish(ctx, eventbus.Event{Type: et, Timestamp: time.Now(), Payload: payload})
+}
 
-	// Record metrics
-	if b.opts.Metrics != nil {
-		b.opts.Metrics.RecordBuild(time.Since(start))
-	}
-
-	b.opts.Logf("builder: full build complete: %d pages, %d files, %d bytes",
-		result.PagesRendered, result.FilesWritten, result.BytesWritten)
-
-	// Invalidate JIT cache — full rebuild means all cached HTML is stale.
-	if b.opts.JITCache != nil {
-		b.opts.JITCache.Clear()
-	}
-
-	// Reload the content query index from <OutputDir>/api/*.json so the
-	// /api/v1/* handler serves fresh data after a full build.
+func (b *Builder) reloadContentIndex() {
 	if b.opts.ContentIndex != nil {
 		if err := b.opts.ContentIndex.LoadFromDir(b.opts.OutputDir); err != nil {
 			b.opts.Logf("builder: content index reload: %v", err)
 		}
 	}
-
-	_ = b.opts.Bus.Publish(ctx, eventbus.Event{
-		Type:      eventbus.EventBuildCompleted,
-		Timestamp: time.Now(),
-		Payload:   result,
-	})
-	return nil
 }
 
-// QueueBuild ensures only one build runs at a time. If a build is in progress,
-// it marks pending and returns (the running build will trigger a trailing rebuild).
-// This coalesces multiple concurrent change events into a single rebuild.
-func (b *Builder) QueueBuild(ctx context.Context, buildFn func() error) error {
-	// Try to acquire the build lock
-	if !b.busy.CompareAndSwap(false, true) {
-		// Build in progress, mark pending and return
-		b.pending.Store(true)
-		b.opts.Logf("builder: build in progress, queuing pending rebuild")
+func (b *Builder) finishIncremental(ctx context.Context, dur time.Duration, affectedURLs []string, reloadIdx bool) {
+	if b.opts.Metrics != nil {
+		b.opts.Metrics.RecordBuild(dur)
+	}
+	if b.opts.JITCache != nil {
+		for _, u := range affectedURLs {
+			b.opts.JITCache.Remove(u)
+		}
+	}
+	if reloadIdx {
+		b.reloadContentIndex()
+	}
+	b.publish(ctx, eventbus.EventBuildCompleted, map[string]any{"incremental": true, "pages": len(affectedURLs)})
+}
+
+// FullBuild runs a serialized full site build.
+func (b *Builder) FullBuild(ctx context.Context) error {
+	return b.QueueBuild(ctx, func() error { return b.executeFullBuild(ctx) })
+}
+
+func (b *Builder) executeFullBuild(ctx context.Context) error {
+	b.publish(ctx, eventbus.EventBuildStarted, nil)
+	_ = os.MkdirAll(b.opts.OutputDir, 0755)
+
+	var renderPageFn build.RenderPageFunc
+	opts := b.baseBuildOpts()
+	opts.Engine = b.engine
+	opts.AfterBuildSite = b.buildAndPersistDAG
+	opts.AfterBuild = func(r *build.Result, fn build.RenderPageFunc) error {
+		renderPageFn = fn
+		if b.opts.OnAfterBuild != nil {
+			return b.opts.OnAfterBuild(r)
+		}
 		return nil
 	}
 
-	// Execute the build, then check for pending requests
-	for {
-		err := buildFn()
-		if err != nil {
-			b.busy.Store(false)
-			return err
+	start := time.Now()
+	result, err := build.BuildSite(opts)
+	if err != nil {
+		b.engine.Reset()
+		b.publish(ctx, eventbus.EventBuildFailed, err.Error())
+		if b.opts.Metrics != nil {
+			b.opts.Metrics.RecordBuildFailure()
 		}
-
-		// Check if another rebuild was queued while we were building
-		if !b.pending.CompareAndSwap(true, false) {
-			break // no pending rebuild, exit loop
-		}
-		b.opts.Logf("builder: pending rebuild detected, running again")
+		return fmt.Errorf("full build: %w", err)
 	}
-
-	b.busy.Store(false)
+	b.renderPageFn = renderPageFn
+	if b.opts.Metrics != nil {
+		b.opts.Metrics.RecordBuild(time.Since(start))
+	}
+	b.opts.Logf("builder: full build complete: %d pages, %d files, %d bytes",
+		result.PagesRendered, result.FilesWritten, result.BytesWritten)
+	if b.opts.JITCache != nil {
+		b.opts.JITCache.Clear()
+	}
+	b.reloadContentIndex()
+	b.publish(ctx, eventbus.EventBuildCompleted, result)
 	return nil
 }
 
-// buildAndPersistDAG builds the DAG from the site and persists it to disk.
-// This is called as the AfterBuildSite callback after a successful full build.
+// QueueBuild serializes builds, coalescing concurrent triggers to the latest pendingFn.
+func (b *Builder) QueueBuild(ctx context.Context, buildFn func() error) error {
+	b.queueMu.Lock()
+	if b.busy {
+		b.pendingFn = buildFn
+		b.queueMu.Unlock()
+		if b.opts.Logf != nil {
+			b.opts.Logf("builder: build in progress, queuing pending rebuild")
+		}
+		return nil
+	}
+	b.busy = true
+	b.queueMu.Unlock()
+
+	cur := buildFn
+	var lastErr error
+	defer func() {
+		b.queueMu.Lock()
+		b.busy, b.pendingFn = false, nil
+		b.queueMu.Unlock()
+	}()
+	for {
+		if err := cur(); err != nil {
+			lastErr = err
+		}
+		b.queueMu.Lock()
+		next := b.pendingFn
+		if next == nil {
+			b.busy = false
+			b.queueMu.Unlock()
+			return lastErr
+		}
+		b.pendingFn = nil
+		b.queueMu.Unlock()
+		if b.opts.Logf != nil {
+			b.opts.Logf("builder: pending rebuild detected, running latest queued build")
+		}
+		cur = next
+	}
+}
+
 func (b *Builder) buildAndPersistDAG(site *content.Site) error {
 	b.opts.DAG.BuildFromSite(site)
 	dagPath := filepath.Join(b.opts.OutputDir, ".dag.json")
@@ -193,129 +188,73 @@ func (b *Builder) buildAndPersistDAG(site *content.Site) error {
 	return nil
 }
 
-// HandleContentChanged is called when content changes are detected.
+// HandleContentChanged dispatches a full or incremental build for content-changed events.
 func (b *Builder) HandleContentChanged(ctx context.Context, event eventbus.Event) error {
-	changedFiles := []string{}
-	if payload, ok := event.Payload.(map[string]interface{}); ok {
-		if files, ok := payload["changed_files"].([]string); ok {
-			changedFiles = files
-		}
+	var changedFiles []string
+	if payload, ok := event.Payload.(map[string]any); ok {
+		changedFiles, _ = payload["changed_files"].([]string)
 	}
-
-	// If no DAG yet, do a full build
-	if b.opts.DAG.NodeCount() == 0 {
-		b.opts.Logf("builder: no DAG, doing full build")
+	if b.opts.DAG.NodeCount() == 0 || len(changedFiles) == 0 {
+		if b.opts.Logf != nil {
+			b.opts.Logf("builder: full build triggered (dag=%d changed=%d)", b.opts.DAG.NodeCount(), len(changedFiles))
+		}
 		return b.FullBuild(ctx)
 	}
-
-	// Use the serialized build queue
-	return b.QueueBuild(ctx, func() error {
-		return b.IncrementalBuild(ctx, changedFiles)
-	})
+	return b.QueueBuild(ctx, func() error { return b.IncrementalBuild(ctx, changedFiles) })
 }
 
-// IncrementalBuild rebuilds only the pages affected by the given file changes.
-// It uses the DAG to determine affected pages and build.IncrementalRender
-// to re-render only those pages, reusing the cached pipeline state.
-//
-// Falls back to a full build when:
-//   - a template/i18n/config/theme file changed (cache invalid)
-//   - no PipelineCache is available
-//   - the DAG is empty (no prior full build)
+// IncrementalBuild rebuilds only affected pages, falling back to a full build when needed.
 func (b *Builder) IncrementalBuild(ctx context.Context, changedFiles []string) error {
-	// 1. Template/config/i18n change → full rebuild.
 	if build.HasTemplateChanges(changedFiles, b.opts.SourceDir) {
 		b.opts.Logf("builder: template/config change detected, doing full build")
 		return b.executeFullBuild(ctx)
 	}
-
-	// 2. No cache or empty DAG → full build.
+	if b.engine != nil && len(changedFiles) > 0 {
+		if handled, res, err := b.engine.TryIncremental(changedFiles); handled {
+			if err != nil {
+				b.opts.Logf("builder: stage-2 incremental render failed: %v", err)
+				return fmt.Errorf("incremental build: %w", err)
+			}
+			b.opts.Logf("builder: stage-2 incremental build complete (%d files) in %v", len(res.WrittenFiles), res.Duration)
+			reloadIdx := false
+			for _, f := range res.WrittenFiles {
+				if strings.HasPrefix(f, "api/") {
+					reloadIdx = true
+					break
+				}
+			}
+			b.finishIncremental(ctx, res.Duration, res.AffectedURLs, reloadIdx)
+			return nil
+		}
+	}
 	if b.opts.PipelineCache == nil || b.opts.DAG.NodeCount() == 0 {
 		b.opts.Logf("builder: no pipeline cache or empty DAG, doing full build")
 		return b.executeFullBuild(ctx)
 	}
 
-	// 3. Compute affected pages via DAG.
-	//
-	// Path normalization: the file watcher (fsnotify) emits absolute paths,
-	// while DAG.sources is keyed by page.RelPath — a path relative to the
-	// content/ directory (e.g. "posts/hello.md"). Without normalization,
-	// AffectedBy never matches and incremental builds silently no-op. Accept
-	// both absolute and site-relative paths; strip the SourceDir prefix and
-	// any leading content/ segment so the result matches the RelPath form.
 	normalized := normalizeChangedFiles(changedFiles, b.opts.SourceDir)
 	affected := b.opts.DAG.AffectedBy(normalized)
 	if len(affected) == 0 {
 		b.opts.Logf("builder: no pages affected by %d file changes", len(changedFiles))
 		return nil
 	}
-
-	// 4. Order by dependency (leaf first, parents last).
 	ordered := b.opts.DAG.OrderByDependency(affected)
-	b.opts.Logf("builder: incremental build: %d pages affected by %d file changes",
-		len(ordered), len(changedFiles))
-
-	// 4a. Invalidate ContentCache entries for changed files so the
-	// incremental render loads fresh content from disk.
+	b.opts.Logf("builder: incremental build: %d pages affected by %d file changes", len(ordered), len(changedFiles))
 	for _, cf := range normalized {
 		b.opts.PipelineCache.ContentCache.Invalidate(cf)
 	}
 
-	// 5. Re-render only affected pages, reusing the cached pipeline state.
 	start := time.Now()
-	err := build.IncrementalRender(build.Options{
-		SourceDir:     b.opts.SourceDir,
-		OutputDir:     b.opts.OutputDir,
-		IncludeDrafts: b.opts.BuildDrafts,
-		Logf:          b.opts.Logf,
-		PipelineCache: b.opts.PipelineCache,
-	}, b.opts.PipelineCache, ordered)
-
-	if err != nil {
+	if err := build.IncrementalRender(b.baseBuildOpts(), b.opts.PipelineCache, ordered); err != nil {
 		b.opts.Logf("builder: incremental render failed: %v", err)
 		return fmt.Errorf("incremental build: %w", err)
 	}
-
-	if b.opts.Metrics != nil {
-		b.opts.Metrics.RecordBuild(time.Since(start))
-	}
-
-	b.opts.Logf("builder: incremental build complete in %v", time.Since(start))
-
-	// Invalidate JIT cache for affected pages — their content changed.
-	if b.opts.JITCache != nil {
-		for _, url := range ordered {
-			b.opts.JITCache.Remove(url)
-		}
-	}
-
-	// Reload the content query index from <OutputDir>/api/*.json so the
-	// /api/v1/* handler serves fresh data after an incremental build.
-	if b.opts.ContentIndex != nil {
-		if err := b.opts.ContentIndex.LoadFromDir(b.opts.OutputDir); err != nil {
-			b.opts.Logf("builder: content index reload: %v", err)
-		}
-	}
-
-	// 6. Publish build-completed event with incremental marker.
-	_ = b.opts.Bus.Publish(ctx, eventbus.Event{
-		Type:      eventbus.EventBuildCompleted,
-		Timestamp: time.Now(),
-		Payload: map[string]interface{}{
-			"incremental": true,
-			"pages":       len(ordered),
-		},
-	})
+	dur := time.Since(start)
+	b.opts.Logf("builder: incremental build complete in %v", dur)
+	b.finishIncremental(ctx, dur, ordered, true)
 	return nil
 }
 
-// normalizeChangedFiles converts each changed file path to the DAG's
-// RelPath form (relative to the content/ directory, e.g. "posts/hello.md").
-//
-// Accepts absolute paths (as emitted by the fsnotify watcher), site-relative
-// paths (e.g. "content/posts/hello.md"), and already-normalized RelPaths
-// (e.g. "posts/hello.md"). Paths outside SourceDir are passed through
-// unchanged so HasTemplateChanges-style lookups still work for layouts, etc.
 func normalizeChangedFiles(files []string, sourceDir string) []string {
 	if len(files) == 0 {
 		return files
@@ -327,125 +266,64 @@ func normalizeChangedFiles(files []string, sourceDir string) []string {
 	return out
 }
 
-// normalizeOneChangedFile normalizes a single path; see normalizeChangedFiles.
 func normalizeOneChangedFile(f, sourceDir string) string {
 	if f == "" {
 		return f
 	}
-	// Convert absolute paths to site-relative first.
-	rel := f
+	rel := filepath.ToSlash(f)
 	if filepath.IsAbs(f) && sourceDir != "" {
 		if r, err := filepath.Rel(sourceDir, f); err == nil && !strings.HasPrefix(r, "..") {
 			rel = filepath.ToSlash(r)
 		}
-	} else {
-		rel = filepath.ToSlash(rel)
 	}
-	// Strip the leading "content/" segment so the result matches page.RelPath.
-	if strings.HasPrefix(rel, "content/") {
-		return strings.TrimPrefix(rel, "content/")
-	}
-	return rel
+	return strings.TrimPrefix(rel, "content/")
 }
 
-// TriggerRebuild is an external trigger (from Admin API) to rebuild.
+// TriggerRebuild publishes an admin-triggered content change event.
 func (b *Builder) TriggerRebuild() {
-	_ = b.opts.Bus.Publish(context.Background(), eventbus.Event{
-		Type:      eventbus.EventContentChanged,
-		Timestamp: time.Now(),
-		Payload:   map[string]interface{}{"trigger": "admin"},
-	})
+	b.publish(context.Background(), eventbus.EventContentChanged, map[string]any{"trigger": "admin"})
 }
 
-// RenderPageJIT renders a single page on demand for JIT fallback.
-// Reuses the cached pipeline state for speed. Returns the HTML (not written
-// to disk); the caller (serving.jitFallback) caches it in JITCache.
-//
-// Tries the fast path (JITRenderFast) first for regular pages: loads only the
-// target page, renders only its markdown, and builds only its context. Falls
-// back to the full RenderPageWithCache for list pages or when the cache is
-// not yet populated.
-//
-// Returns an error (→ 404 in serving layer) when the source file cannot
-// be resolved or does not exist on disk.
+// RenderPageJIT renders a single page on demand using cached pipeline state.
 func (b *Builder) RenderPageJIT(ctx context.Context, pageURL string) (string, error) {
-	cache := b.opts.PipelineCache
-
-	// Fast path: JITRenderFast for regular pages.
-	if cache != nil && cache.ContentCache != nil && cache.Templates != nil && cache.MDRenderer != nil {
-		if !isListPage(pageURL) {
-			html, err := build.JITRenderFast(build.Options{
-				SourceDir:     b.opts.SourceDir,
-				OutputDir:     b.opts.OutputDir,
-				IncludeDrafts: true,
-				Logf:          b.opts.Logf,
-				PipelineCache: cache,
-				PluginRegistry: b.opts.PluginRegistry,
-			}, cache, pageURL)
-			if err == nil && html != "" {
-				return html, nil
-			}
-			// On error or empty, fall through to legacy path.
-			if err != nil {
-				b.opts.Logf("JIT fast path failed for %s: %v, falling back\n", pageURL, err)
-			}
+	pc := b.opts.PipelineCache
+	if pc != nil && pc.ContentCache != nil && pc.Templates != nil && pc.MDRenderer != nil && !isListPage(pageURL) {
+		if html, err := build.JITRenderFast(b.baseBuildOpts(), pc, pageURL); err == nil && html != "" {
+			return html, nil
+		} else if err != nil {
+			b.opts.Logf("JIT fast path failed for %s: %v, falling back\n", pageURL, err)
 		}
 	}
-
-	// Legacy path: RenderPageWithCache.
-	// 1. pageURL → source file (relative to content/).
 	sourceRel, ok := resolveSourceFile(b.opts.DAG, pageURL)
 	if !ok {
 		return "", fmt.Errorf("JIT: cannot resolve source for %s", pageURL)
 	}
-
-	// 2. Verify the source file exists on disk.
 	sourcePath := filepath.Join(b.opts.SourceDir, "content", sourceRel)
 	if _, err := os.Stat(sourcePath); err != nil {
 		return "", fmt.Errorf("JIT: source not found: %s", sourcePath)
 	}
-
-	// 3. Render with cached pipeline (forces IncludeDrafts=true).
-	html, err := build.RenderPageWithCache(build.Options{
-		SourceDir:     b.opts.SourceDir,
-		OutputDir:     b.opts.OutputDir,
-		IncludeDrafts: true,
-		Logf:          b.opts.Logf,
-		PipelineCache: cache,
-	}, cache, pageURL)
+	html, err := build.RenderPageWithCache(b.baseBuildOpts(), pc, pageURL)
 	if err != nil {
 		return "", fmt.Errorf("JIT render %s: %w", pageURL, err)
 	}
-
 	return html, nil
 }
 
-// isListPage returns true for section, home, tag, taxonomy pages.
 func isListPage(pageURL string) bool {
 	clean := strings.Trim(pageURL, "/")
-	if clean == "" {
-		return true // home
-	}
-	if strings.HasPrefix(clean, "tags/") || strings.HasPrefix(clean, "categories/") {
+	if clean == "" || strings.HasPrefix(clean, "tags/") || strings.HasPrefix(clean, "categories/") {
 		return true
 	}
-	// Single segment = section index
 	parts := strings.Split(clean, "/")
 	return len(parts) == 1 && !strings.HasSuffix(parts[0], ".html")
 }
 
-// resolveSourceFile maps a page URL to its source file path (relative to
-// content/). Tries the DAG first (pages present in the last full build),
-// then falls back to URL-based derivation for pages not yet built (drafts,
-// new pages).
 func resolveSourceFile(dg *dag.DependencyGraph, pageURL string) (string, bool) {
-	// 1. DAG reverse lookup (exact, for built pages).
 	if dg != nil {
 		if src, ok := dg.SourceFromPagePath(pageURL); ok {
 			return src, true
 		}
 	}
-	// 2. URL derivation (fallback, for unbuilt pages).
 	if src := build.ResolveSourceFromURL(pageURL); src != "" {
 		return src, true
 	}

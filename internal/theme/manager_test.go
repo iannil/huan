@@ -13,7 +13,7 @@ type simpleTheme struct {
 	name string
 }
 
-func (s *simpleTheme) Name() string                  { return s.name }
+func (s *simpleTheme) Name() string                   { return s.name }
 func (s *simpleTheme) Info() map[string]any           { return map[string]any{"Name": s.name} }
 func (s *simpleTheme) Templates() []map[string]string { return nil }
 func (s *simpleTheme) FuncMap() template.FuncMap      { return nil }

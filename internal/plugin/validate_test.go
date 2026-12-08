@@ -12,7 +12,7 @@ type testSchemaPlugin struct {
 	schema Schema
 }
 
-func (p *testSchemaPlugin) Name() string { return p.name }
+func (p *testSchemaPlugin) Name() string         { return p.name }
 func (p *testSchemaPlugin) ConfigSchema() Schema { return p.schema }
 
 var _ Plugin = (*testSchemaPlugin)(nil)

@@ -1,11 +1,9 @@
 package content
 
 import (
-	"html/template"
 	"path/filepath"
 	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/collate"
@@ -15,201 +13,85 @@ import (
 	"github.com/iannil/huan/internal/i18n"
 )
 
-// BuildTree takes raw pages and assembles the content tree:
-//   - determines Kind (home, section, page)
-//   - computes URL from file path
-//   - determines Section
-//   - builds parent/child relationships
-//   - renders Markdown to HTML
-//   - filters drafts
-func BuildTree(pages []*Page, cfg *config.Config, sourceDir string) (*Site, error) {
+// BuildTree assembles pages into a Hugo-compatible site content tree.
+func BuildTree(pages []*Page, cfg *config.Config, _ string) (*Site, error) {
 	site := &Site{
-		Title:    cfg.Title,
-		BaseURL:  cfg.BaseURL,
-		Language: cfg.LanguageCode,
-		Params:   paramsToMap(cfg),
-		Menus:    cfg.Menu,
-		Config:   cfg,
-		Sections: make(map[string]*Page),
-		Data:     make(map[string]interface{}),
+		Title: cfg.Title, BaseURL: cfg.BaseURL, Language: cfg.LanguageCode,
+		Params: paramsToMap(cfg), Menus: cfg.Menu, Config: cfg,
+		Sections: make(map[string]*Page), Data: make(map[string]interface{}),
 	}
 
-	// First pass: compute URL, Kind, Section
+	sectionMap := map[string]*Page{}
+	topLevelHasNonIndex := map[string]bool{}
 	for _, p := range pages {
 		computePageMeta(p)
-	}
-
-	// Second pass: build tree structure
-	sectionMap := map[string]*Page{} // section path → section Page
-
-	for _, p := range pages {
-		// Only _index.md creates section pages. index.md is a leaf bundle page
-		// (a regular page whose URL is its containing directory).
-		base := filepath.Base(p.RelPath)
-		if base == "_index.md" {
+		if filepath.Base(p.RelPath) == "_index.md" {
+			dir := filepath.Dir(p.RelPath)
 			p.Kind = "section"
-			sectionDir := filepath.Dir(p.RelPath)
-			if sectionDir == "." {
+			if dir == "." {
 				p.Kind = "home"
 			}
-			sectionMap[sectionDir] = p
-		}
-	}
-
-	// Hugo auto-creates a section page for every top-level content directory,
-	// even when no _index.md is present. huan must do the same BEFORE parent
-	// assignment so that pages nested under that directory (e.g.
-	// posts/2026/05/2601.md) can find their section via the directory walk.
-	// Without this, zhurongshuo's posts/ (no _index.md, organized as
-	// year/month/day subdirs) would have no section page, and all its pages
-	// would be parentless orphans — leaving posts/.RegularPagesRecursive empty.
-	//
-	// Skip leaf bundles: a directory with only an index.md (no _index.md and
-	// no other content) is a leaf bundle, not a section.
-	topLevelDirs := map[string]bool{}
-	for _, p := range pages {
-		if p.Kind == "page" {
-			parts := strings.Split(filepath.ToSlash(p.RelPath), "/")
-			if len(parts) > 1 {
-				topLevelDirs[parts[0]] = true
+			sectionMap[dir] = p
+		} else if p.Kind == "page" {
+			if parts := strings.Split(filepath.ToSlash(p.RelPath), "/"); len(parts) > 1 && parts[len(parts)-1] != "index.md" {
+				topLevelHasNonIndex[parts[0]] = true
 			}
 		}
 	}
-	for dir := range topLevelDirs {
-		if _, exists := sectionMap[dir]; exists {
-			continue // a section page (with _index.md) already covers this dir
-		}
-		// Check if this dir is a leaf bundle (only has index.md, no other pages)
-		hasOtherContent := false
-		for _, p := range pages {
-			parts := strings.Split(filepath.ToSlash(p.RelPath), "/")
-			if len(parts) > 1 && parts[0] == dir {
-				base := parts[len(parts)-1]
-				if base != "index.md" {
-					hasOtherContent = true
-					break
-				}
-			}
-		}
-		if !hasOtherContent {
-			continue // skip creating section for leaf bundle
-		}
-		// Hugo title-cases the directory name when auto-creating a section
-		// page (no _index.md present). Hyphens become spaces first, then
-		// each word is title-cased: "posts" → "Posts", "my-notes" → "My Notes".
-		sectionTitle := makeSectionTitle(dir)
-		sectionPage := &Page{
-			Title:   sectionTitle,
-			Kind:    "section",
-			Section: dir,
-			URL:     "/" + dir + "/",
-			RelPath: dir + "/_index.md",
-		}
-		computePageMeta(sectionPage)
-		sectionMap[dir] = sectionPage
-		pages = append(pages, sectionPage)
+	topDirs := make([]string, 0, len(topLevelHasNonIndex))
+	for dir := range topLevelHasNonIndex {
+		topDirs = append(topDirs, dir)
 	}
-
-	// Assign parents and children
+	sort.Strings(topDirs)
+	for _, dir := range topDirs {
+		if _, exists := sectionMap[dir]; !exists {
+			title := cases.Title(language.English).String(strings.NewReplacer("-", " ", "_", " ").Replace(dir))
+			sp := &Page{Title: title, Kind: "section", Section: dir, URL: "/" + dir + "/", RelPath: dir + "/_index.md"}
+			computePageMeta(sp)
+			sectionMap[dir] = sp
+			pages = append(pages, sp)
+		}
+	}
 	for _, p := range pages {
 		if p.Kind == "home" {
 			continue
 		}
-
-		dir := filepath.Dir(p.RelPath)
-		base := filepath.Base(p.RelPath)
-
-		if base == "_index.md" {
-			// Section page: parent is the enclosing section (walk up until found)
-			parentDir := filepath.Dir(dir)
-			for parentDir != "." && parentDir != "" {
-				if parent, ok := sectionMap[parentDir]; ok {
-					p.Parent = parent
-					break
-				}
-				parentDir = filepath.Dir(parentDir)
-			}
-		} else {
-			// Regular page: parent is the nearest enclosing section.
-			// Walk up the directory tree until a section _index.md is found.
-			searchDir := dir
-			for searchDir != "." && searchDir != "" {
-				if section, ok := sectionMap[searchDir]; ok {
-					p.Parent = section
-					p.Kind = "page"
-					break
-				}
-				searchDir = filepath.Dir(searchDir)
-			}
+		search := filepath.Dir(p.RelPath)
+		if filepath.Base(p.RelPath) == "_index.md" {
+			search = filepath.Dir(search)
 		}
-	}
-
-	// Apply Hugo-style cascade inheritance: a section's _index.md may declare
-	// `cascade.build.list: never` to exclude all descendant pages from lists
-	// (RSS, sitemap, listings). Each page inherits its parent section's
-	// Cascade.Build.List unless the page explicitly sets its own Build.List.
-	// Walk up the parent chain so nested sections inherit from ancestors too.
-	{
-		// Index section pages by RelPath dir for cascade lookups.
-		sectionByDir := map[string]*Page{} // e.g. "hidden" -> *_index.md page
-		for _, p := range pages {
-			if p.Kind == "section" {
-				dir := filepath.Dir(p.RelPath)
-				sectionByDir[dir] = p
-			}
-		}
-		for _, p := range pages {
-			if p.Kind != "page" {
-				continue
-			}
-			if p.Build.List != "" {
-				continue // page explicitly sets Build.List — don't inherit
-			}
-			// Walk up the page's directory chain looking for ancestor section
-			// _index.md with a non-empty Cascade.Build.List.
-			searchDir := filepath.Dir(p.RelPath)
-			for searchDir != "." && searchDir != "" {
-				if sec, ok := sectionByDir[searchDir]; ok {
-					if sec.Cascade.Build.List != "" {
-						p.Build.List = sec.Cascade.Build.List
-						break
+		for search != "." && search != "" {
+			if sec, ok := sectionMap[search]; ok {
+				if p.Parent == nil {
+					p.Parent = sec
+					if filepath.Base(p.RelPath) != "_index.md" {
+						p.Kind = "page"
 					}
 				}
-				searchDir = filepath.Dir(searchDir)
+				if p.Kind == "page" && p.Build.List == "" && sec.Cascade.Build.List != "" {
+					p.Build.List = sec.Cascade.Build.List
+				}
+				if p.Parent != nil && (p.Kind != "page" || p.Build.List != "") {
+					break
+				}
 			}
+			search = filepath.Dir(search)
 		}
-	}
-
-	// Build section.Pages and section.RegularPages
-	// Hugo's build.list=never directive: exclude from all lists (RSS, sitemap,
-	// section listings, etc.). Pages inherit the directive via cascade above,
-	// so we filter at the source — every list collection below then naturally
-	// excludes them.
-	isListed := func(p *Page) bool {
-		return p.Build.List != "never"
 	}
 	for _, p := range pages {
-		if p.Parent != nil {
-			if p.Kind == "page" && !isListed(p) {
-				// Excluded from lists: still link via tree (Parent), but skip
-				// adding to any *Pages / RegularPages collection.
-				continue
-			}
-			p.Parent.Pages = append(p.Parent.Pages, p)
-			if p.Kind == "page" {
-				p.Parent.RegularPages = append(p.Parent.RegularPages, p)
-			}
-			if p.Kind == "section" {
-				p.Parent.Sections = append(p.Parent.Sections, p)
-			}
+		if p.Parent == nil || (p.Kind == "page" && p.Build.List == "never") {
+			continue
+		}
+		p.Parent.Pages = append(p.Parent.Pages, p)
+		switch p.Kind {
+		case "page":
+			p.Parent.RegularPages = append(p.Parent.RegularPages, p)
+		case "section":
+			p.Parent.Sections = append(p.Parent.Sections, p)
 		}
 	}
 
-	// Build the locale-aware collator once per build (construction is
-	// expensive). Used by sortPagesDefault for the Title tie-break layer.
 	coll := i18n.BuildCollator(cfg.LanguageCode)
-
-	// Sort each section's Pages by Hugo's DefaultPageSort (weight → date → title → path)
 	for _, p := range pages {
 		if len(p.Pages) > 1 {
 			sortPagesDefault(p.Pages, coll)
@@ -218,340 +100,128 @@ func BuildTree(pages []*Page, cfg *config.Config, sourceDir string) (*Site, erro
 			sortPagesDefault(p.RegularPages, coll)
 		}
 	}
-
-	// Fill RegularPagesRecursive for every section (depth-first).
-	// Done in a second pass so all direct children are populated first.
+	homeExists := false
 	for _, p := range pages {
 		if p.Kind == "section" || p.Kind == "home" {
 			p.RegularPagesRecursive = collectRegularPagesRecursive(p)
 		}
-	}
-
-	// Collect all pages and regular pages for the site.
-	// Apply build.list=never filter: never-listed pages are excluded from
-	// site.RegularPages (and thus RSS, sitemap, related content).
-	for _, p := range pages {
+		homeExists = homeExists || p.Kind == "home"
 		site.Pages = append(site.Pages, p)
 		if p.Kind == "page" && p.Build.List != "never" {
 			site.RegularPages = append(site.RegularPages, p)
 		}
 	}
-
-	// WordCount and Plain are computed in main.go after Markdown rendering
-	// (from plainified HTML, matching Hugo). Don't recompute here.
-	// Sort site.RegularPages by Hugo's DefaultPageSort (weight → date → title → path)
 	if len(site.RegularPages) > 1 {
 		sortPagesDefault(site.RegularPages, coll)
 	}
-
-	// Ensure a home page exists. Hugo creates a virtual home page even when
-	// content/_index.md is missing, so templates that range over .Site.Pages
-	// or that need a home context (e.g., for search.json) still work.
-	homeExists := false
-	for _, p := range site.Pages {
-		if p.Kind == "home" {
-			homeExists = true
-			break
-		}
-	}
 	if !homeExists {
-		homePage := &Page{
-			Title:   site.Title,
-			Kind:    "home",
-			URL:     "/",
-			RelPath: "_index.md",
+		hp := &Page{
+			Title: site.Title, Kind: "home", URL: "/", RelPath: "_index.md",
+			RegularPages: site.RegularPages, RegularPagesRecursive: site.RegularPages,
+			Pages: append([]*Page(nil), site.RegularPages...),
 		}
-		homePage.RegularPages = site.RegularPages
-		homePage.Pages = append(homePage.Pages, site.RegularPages...)
-		for _, sp := range site.Sections {
-			homePage.Pages = append(homePage.Pages, sp)
-			sp.Parent = homePage
-		}
-		homePage.RegularPagesRecursive = site.RegularPages
-		site.Pages = append([]*Page{homePage}, site.Pages...)
+		site.Pages = append([]*Page{hp}, site.Pages...)
 	}
-
-	// Build section map
-	for dir, p := range sectionMap {
-		if dir == "." {
-			continue
+	secDirs := make([]string, 0, len(sectionMap))
+	for dir := range sectionMap {
+		if dir != "." {
+			secDirs = append(secDirs, dir)
 		}
-		sectionName := strings.Split(filepath.ToSlash(dir), "/")[0]
-		site.Sections[sectionName] = p
 	}
-
+	sort.Strings(secDirs)
+	for _, dir := range secDirs {
+		slashDir := filepath.ToSlash(dir)
+		top := strings.Split(slashDir, "/")[0]
+		if _, exists := site.Sections[top]; !exists || top == slashDir {
+			site.Sections[top] = sectionMap[dir]
+		}
+	}
 	return site, nil
 }
 
-// computeSummary returns the page summary as Hugo does: HTML content up to
-// <!--more--> divider, or the first ~70 words rendered as HTML.
-// Hugo's default summary is HTML (with <p> tags), not plain text.
-func computeSummary(rawContent, renderedHTML string) template.HTML {
-	if idx := strings.Index(rawContent, "<!--more-->"); idx >= 0 {
-		// We don't have access to the markdown renderer here easily,
-		// so we return the plain text version. This is a fallback.
-		before := rawContent[:idx]
-		stripped := stripMarkdownForCount(before)
-		return template.HTML("<p>" + strings.TrimSpace(stripped) + "</p>")
-	}
-
-	// Truncate rendered HTML to ~70 words.
-	// Hugo's default summaryLength is 70 (words), but zhurongshuo sets 120.
-	// We approximate by truncating the rendered HTML.
-	// For RSS, the template often uses .Summary | plainify, so HTML tags survive.
-	return template.HTML(renderedHTML)
-}
-
-// stripMarkdownForCount removes markdown syntax to approximate the page's plain
-// text content for word counting. Hugo's WordCount runs on plainified HTML
-// (rendered HTML with tags stripped), so code block content IS counted.
-func stripMarkdownForCount(src string) string {
-	// Remove code fence markers but keep their content (Hugo counts code text).
-	s := strings.ReplaceAll(src, "```", "")
-
-	// Strip common markdown markers
-	replacers := []struct{ from, to string }{
-		{"#", ""},
-		{"*", ""},
-		{"_", ""},
-		{"`", ""},
-		{"[", ""},
-		{"]", ""},
-		{"(", ""},
-		{")", ""},
-		{">", ""},
-		{"-", ""},
-	}
-	for _, r := range replacers {
-		s = strings.ReplaceAll(s, r.from, r.to)
-	}
-	return s
-}
-
-// countWordsCJK counts words in mixed CJK + ASCII text.
-// Hugo counts each CJK character as one word; ASCII words are space-separated.
-func countWordsCJK(s string) int {
-	count := 0
-	inWord := false
-	for _, r := range s {
-		if r >= 0x4E00 && r <= 0x9FFF {
-			count++
-			inWord = false
-		} else if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
-			inWord = false
-		} else {
-			if !inWord {
-				count++
-				inWord = true
-			}
-		}
-	}
-	_ = utf8.RuneCountInString // keep import
-	return count
-}
-
-// collectRegularPagesRecursive walks a section's descendants and returns all
-// regular pages beneath it, in document order (matches Hugo's RegularPagesRecursive).
 func collectRegularPagesRecursive(section *Page) []*Page {
-	var result []*Page
-	// Direct regular pages first
-	for _, p := range section.RegularPages {
-		// Keep the content tree complete. LinkPageRelationships applies the
-		// build's draft policy; filtering here makes -D recursive lists empty.
-		result = append(result, p)
-	}
-	// Recurse into sub-sections
+	result := append([]*Page(nil), section.RegularPages...)
 	for _, sub := range section.Sections {
 		result = append(result, collectRegularPagesRecursive(sub)...)
 	}
 	return result
 }
 
-// makeSectionTitle produces a Hugo-compatible display title from a section
-// directory name when no _index.md is present. Hugo replaces hyphens with
-// spaces and title-cases each word: "posts" → "Posts", "my-notes" → "My Notes".
-// Underscores are also treated as word separators to match Hugo's path
-// sanitization. The caser uses the English locale by default (Hugo's default
-// for title-casing auto-generated section titles).
-func makeSectionTitle(dir string) string {
-	if dir == "" {
-		return dir
-	}
-	// Replace path separators with spaces.
-	name := strings.NewReplacer("-", " ", "_", " ").Replace(dir)
-	caser := cases.Title(language.English)
-	return caser.String(name)
-}
-
-// sortPagesDefault sorts pages using Hugo's DefaultPageSort algorithm
-// (resources/page/pages_sort.go:DefaultPageSort). The tie-break chain is:
-//
-//  1. Weight ascending — but weight 0 sorts last (Hugo's "unweighted goes last" rule)
-//  2. DateParsed descending
-//  3. Collator on Title ascending (Hugo uses LinkTitle with Title fallback;
-//     zhurongshuo has no LinkTitle so Title is used directly). Language-aware
-//     (zh-cn → pinyin order, en → alphabetical, etc.)
-//  4. RelPath ascending (byte-level, NOT through collator)
-//
-// Note: Hugo also has Ordinal and Weight0 (taxonomy term weight) layers
-// earlier in the chain, but huan doesn't model those concepts. zhurongshuo
-// pages have no Ordinal / Weight0 set, so omitting those layers is safe.
-//
-// The Collator must be built by the caller (typically once per build via
-// i18n.BuildCollator(site.LanguageCode)) and reused — collator construction
-// is expensive.
 func sortPagesDefault(pages []*Page, coll *collate.Collator) {
 	sort.SliceStable(pages, func(i, j int) bool {
 		a, b := pages[i], pages[j]
-
-		// Layer 1: Weight (0 sorts last; otherwise ascending)
-		if a.Weight == 0 && b.Weight != 0 {
-			return false // a sorts after b
-		}
-		if a.Weight != 0 && b.Weight == 0 {
-			return true // a sorts before b
+		if (a.Weight == 0) != (b.Weight == 0) {
+			return b.Weight == 0
 		}
 		if a.Weight != b.Weight {
 			return a.Weight < b.Weight
 		}
-
-		// Layer 2: Date desc
 		if !a.DateParsed.Equal(b.DateParsed) {
 			return a.DateParsed.After(b.DateParsed)
 		}
-
-		// Layer 3: Collator on Title asc
 		if c := coll.CompareString(a.Title, b.Title); c != 0 {
 			return c < 0
 		}
-
-		// Layer 4: RelPath asc (byte-level)
 		return a.RelPath < b.RelPath
 	})
 }
 
-// computePageMeta sets Kind, URL, Section from the file path.
 func computePageMeta(p *Page) {
 	rel := filepath.ToSlash(p.RelPath)
-	base := filepath.Base(rel)
-	dir := filepath.Dir(rel)
-
-	// _index.md is a section/home page.
-	// index.md at root is also home; index.md in subdir is a leaf bundle page.
-	// Everything else is a regular page.
-	if base == "_index.md" {
-		if dir == "." {
-			p.Kind = "home"
-		} else {
-			p.Kind = "section"
-		}
-	} else if base == "index.md" && dir == "." {
-		p.Kind = "home"
-	} else {
+	base, dir := filepath.Base(rel), filepath.Dir(rel)
+	switch {
+	case (base == "_index.md" || base == "index.md") && dir == ".":
+		p.Kind, p.Section = "home", ""
+	case base == "_index.md":
+		p.Kind = "section"
+	default:
 		p.Kind = "page"
 	}
-
-	// Determine Section (first path component).
-	// Hugo: leaf bundle (index.md in subdir) has empty Section because it IS
-	// the section's main page, not a child of a separate section.
-	parts := strings.Split(rel, "/")
-	if len(parts) > 1 && base != "index.md" {
-		p.Section = parts[0]
-	} else if len(parts) > 0 && base == "_index.md" {
-		// _index.md in subdir: section name is its directory
-		if len(parts) > 1 {
+	if p.Kind != "home" {
+		if parts := strings.Split(rel, "/"); len(parts) > 1 && base != "index.md" {
 			p.Section = parts[0]
 		}
 	}
-	// Home page has no section
-	if p.Kind == "home" {
-		p.Section = ""
-	}
-
-	// Compute URL
-	p.URL = computeURL(p)
-}
-
-// computeURL derives the page URL from its file path, matching Hugo's behavior.
-//
-// Rules:
-//   - _index.md at root → "/"
-//   - _index.md in subdir → "/{subdir}/"
-//   - index.md in subdir → "/{subdir}/" (leaf bundle: page rendered at directory URL)
-//   - regular .md → strip extension, use path as URL
-//   - If slug is set in frontmatter, use slug as the last segment
-func computeURL(p *Page) string {
-	rel := filepath.ToSlash(p.RelPath)
-	base := filepath.Base(rel)
-	dir := filepath.Dir(rel)
-
-	// _index.md → directory URL
-	if base == "_index.md" {
+	if base == "_index.md" || base == "index.md" {
 		if dir == "." {
-			return "/"
+			p.URL = "/"
+		} else {
+			p.URL = "/" + dir + "/"
 		}
-		return "/" + dir + "/"
+		return
 	}
-
-	// index.md (leaf bundle) → directory URL
-	if base == "index.md" {
-		if dir == "." {
-			return "/"
-		}
-		return "/" + dir + "/"
-	}
-
-	// Use slug if set, otherwise use filename without extension
-	lastSegment := strings.TrimSuffix(base, ".md")
+	seg := strings.TrimSuffix(base, ".md")
 	if p.Slug != "" {
-		lastSegment = p.Slug
+		var safe []string
+		for _, s := range strings.Split(strings.ReplaceAll(p.Slug, "\\", "/"), "/") {
+			if s = strings.TrimSpace(s); s != "" && s != "." && s != ".." {
+				safe = append(safe, s)
+			}
+		}
+		seg = strings.Join(safe, "/")
 	}
-
 	if dir == "." {
-		return "/" + lastSegment + "/"
+		p.URL = "/" + seg + "/"
+	} else {
+		p.URL = "/" + dir + "/" + seg + "/"
 	}
-
-	return "/" + dir + "/" + lastSegment + "/"
 }
 
-// paramsToMap converts Config.Params to map[string]interface{} for template access.
-// Hugo templates use both lowercase (.Params.subTitle) and PascalCase
-// (.Params.SubTitle, .Params.Author.name) interchangeably. We expose both forms.
 func paramsToMap(cfg *config.Config) map[string]interface{} {
-	// Build social list as []map (sortable via "sort" template function by weight)
-	socialLower := []interface{}{}
-	socialPascal := []interface{}{}
+	social := make([]interface{}, 0, len(cfg.Social))
 	for _, s := range cfg.Social {
-		entry := map[string]interface{}{
-			"name":   s.Name,
-			"url":    s.URL,
-			"weight": s.Weight,
-		}
-		socialLower = append(socialLower, entry)
-		socialPascal = append(socialPascal, entry)
+		social = append(social, map[string]interface{}{"name": s.Name, "url": s.URL, "weight": s.Weight})
 	}
-
-	m := map[string]interface{}{
-		"subTitle":        cfg.Params.SubTitle,
-		"subtitle":        cfg.Params.SubTitle,
-		"SubTitle":        cfg.Params.SubTitle,
-		"Subtitle":        cfg.Params.SubTitle,
-		"SUBTITLE":        cfg.Params.SubTitle,
-		"footerSlogan":    cfg.Params.FooterSlogan,
-		"FooterSlogan":    cfg.Params.FooterSlogan,
-		"keywords":        cfg.Params.Keywords,
-		"description":     cfg.Params.Description,
-		"copyrights":      cfg.Params.Copyrights,
-		"enableMathJax":   cfg.Params.EnableMathJax,
-		"enableSummary":   cfg.Params.EnableSummary,
-		"mainSections":    cfg.Params.MainSections,
-		"googleAnalytics": cfg.Params.GoogleAnalytics,
-		"cdnURL":          cfg.Params.CDNURL,
-		"author":          map[string]interface{}{"name": cfg.Params.Author.Name},
-		"Author":          map[string]interface{}{"name": cfg.Params.Author.Name},
-		"social":          socialLower,
-		"Social":          socialPascal,
+	author := map[string]interface{}{"name": cfg.Params.Author.Name}
+	return map[string]interface{}{
+		"subTitle": cfg.Params.SubTitle, "subtitle": cfg.Params.SubTitle,
+		"SubTitle": cfg.Params.SubTitle, "Subtitle": cfg.Params.SubTitle, "SUBTITLE": cfg.Params.SubTitle,
+		"footerSlogan": cfg.Params.FooterSlogan, "FooterSlogan": cfg.Params.FooterSlogan,
+		"keywords": cfg.Params.Keywords, "description": cfg.Params.Description,
+		"copyrights": cfg.Params.Copyrights, "enableMathJax": cfg.Params.EnableMathJax,
+		"enableSummary": cfg.Params.EnableSummary, "mainSections": cfg.Params.MainSections,
+		"googleAnalytics": cfg.Params.GoogleAnalytics, "cdnURL": cfg.Params.CDNURL,
+		"author": author, "Author": author,
+		"social": social, "Social": append([]interface{}{}, social...),
 	}
-
-	return m
 }

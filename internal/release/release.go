@@ -1,3 +1,4 @@
+// Package release implements cross-compiled local release packaging for huan.
 package release
 
 import (
@@ -7,63 +8,198 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
-	"runtime/debug"
 	"strings"
 	"time"
 
 	"github.com/iannil/huan/internal/observability"
 )
 
-// Release runs the full release pipeline:
-//  1. Validate inputs (version semver, LICENSE present, targets non-empty).
-//  2. For each target: build → archive → checksum (continue on per-target
-//     failure, collect into Report.Failures per ADR 0004 §15 / Q15 A1).
-//  3. Write checksums.txt + manifest.json atomically.
-//  4. If !opts.DryRun: move artifacts to opts.OutDir (overwriting expected
-//     files, leaving any extra files the operator may have added — Q15 B1).
-//  5. Always: clean up the temp work dir.
-//
-// ctx cancellation (Ctrl-C / signal.NotifyContext) propagates to all `go
-// build` subprocesses via the Builder (Q15 C1).
-//
-// On success, returns a populated Report. On validation failure, returns
-// (nil, error) before touching the filesystem. On per-target failure,
-// returns (report, nil) — the report's Failures slice is the truth.
+// Target describes a GOOS/GOARCH pair to compile for.
+type Target struct{ OS, Arch string }
+
+// String returns "os/arch".
+func (t Target) String() string { return t.OS + "/" + t.Arch }
+
+// StandardTargets is the default platform matrix.
+var StandardTargets = []Target{
+	{"darwin", "amd64"}, {"darwin", "arm64"},
+	{"linux", "amd64"}, {"linux", "arm64"},
+	{"windows", "amd64"},
+}
+
+// Options configures a release invocation.
+type Options struct {
+	Version, OutDir, SourceDir, TraceID string
+	Targets                             []Target
+	DryRun                              bool
+}
+
+// Artifact describes one file in the release output.
+type Artifact struct {
+	Name   string `json:"name"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+	Binary string `json:"binary"`
+	OS     string `json:"os"`
+	Arch   string `json:"arch"`
+}
+
+// Failure captures a per-target error during the release pipeline.
+type Failure struct {
+	Target Target `json:"target"`
+	Phase  string `json:"phase"`
+	Error  string `json:"error"`
+}
+
+// Report is the machine-readable outcome of a release invocation.
+type Report struct {
+	TraceID    string     `json:"trace_id"`
+	Version    string     `json:"version"`
+	GoVersion  string     `json:"go_version"`
+	GitSHA     string     `json:"git_sha,omitempty"`
+	GitDirty   bool       `json:"git_dirty,omitempty"`
+	BuildTime  string     `json:"build_time"`
+	OutDir     string     `json:"out_dir"`
+	Targets    []string   `json:"targets"`
+	Artifacts  []Artifact `json:"artifacts"`
+	DurationMs int64      `json:"duration_ms"`
+	DryRun     bool       `json:"dry_run"`
+	Failures   []Failure  `json:"failures,omitempty"`
+}
+
+// BinaryName returns "huan.exe" on windows and "huan" otherwise.
+func BinaryName(t Target) string {
+	if t.OS == "windows" {
+		return "huan.exe"
+	}
+	return "huan"
+}
+
+// ArchiveName returns the release archive filename for t and version.
+func ArchiveName(t Target, version string) string {
+	ext := "tar.gz"
+	if t.OS == "windows" {
+		ext = "zip"
+	}
+	return fmt.Sprintf("huan_%s_%s_%s.%s", version, t.OS, t.Arch, ext)
+}
+
+// ChecksumsFilename returns the shasum-compatible checksums filename.
+func ChecksumsFilename(version string) string { return fmt.Sprintf("huan_%s_checksums.txt", version) }
+
+// ManifestFilename returns the JSON manifest filename.
+func ManifestFilename(version string) string { return fmt.Sprintf("huan_%s_manifest.json", version) }
+
+// OutDir returns the per-version release directory path under outRoot.
+func OutDir(outRoot, version string) string { return filepath.Join(outRoot, version) }
+
+// HostTarget returns the current host's Target.
+func HostTarget() Target { return Target{OS: runtime.GOOS, Arch: runtime.GOARCH} }
+
+var semverPattern = regexp.MustCompile(
+	`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)` +
+		`(?:-(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*)?` +
+		`(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$`,
+)
+
+// ValidateVersion returns an error if v is not canonical semver without leading "v".
+func ValidateVersion(v string) error {
+	switch {
+	case v == "":
+		return fmt.Errorf("empty version")
+	case strings.ContainsAny(v, " \t\n\r"):
+		return fmt.Errorf("version %q contains whitespace", v)
+	case strings.HasPrefix(v, "v") || strings.HasPrefix(v, "V"):
+		return fmt.Errorf("leading v not allowed: %q (use %q)", v, v[1:])
+	case !semverPattern.MatchString(v):
+		return fmt.Errorf("not semver: %q", v)
+	}
+	return nil
+}
+
+// Builder compiles huan for a single platform target.
+type Builder interface {
+	Build(ctx context.Context, target Target, outPath string) error
+}
+
+// GoBuildBuilder cross-compiles ./cmd/huan with CGO_ENABLED=0, -trimpath, and -ldflags="-s -w".
+type GoBuildBuilder struct {
+	SourceDir string
+	Logger    *observability.Logger
+}
+
+// Build compiles huan for target into outPath.
+func (b *GoBuildBuilder) Build(ctx context.Context, target Target, outPath string) error {
+	spanID := "build-" + target.OS + "-" + target.Arch
+	b.Logger.LogFunctionStart(spanID, map[string]any{"target": target.String(), "out_path": outPath})
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		err = fmt.Errorf("mkdir %s: %w", filepath.Dir(outPath), err)
+		b.Logger.LogError(spanID, err, nil)
+		return err
+	}
+	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-ldflags=-s -w", "-o", outPath, "./cmd/huan")
+	cmd.Dir = b.SourceDir
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS="+target.OS, "GOARCH="+target.Arch)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		err = fmt.Errorf("go build %s: %w; stderr: %s", target, err, strings.TrimSpace(stderr.String()))
+		b.Logger.LogError(spanID, err, nil)
+		return err
+	}
+	b.Logger.LogFunctionEnd(spanID, 0, map[string]any{"target": target.String()})
+	return nil
+}
+
+// MockBuilder is a test double for Builder.
+type MockBuilder struct {
+	FailTargets map[Target]error
+	BuildLog    []Target
+	Content     []byte
+}
+
+// Build writes a deterministic mock binary or returns a configured error.
+func (m *MockBuilder) Build(_ context.Context, target Target, outPath string) error {
+	m.BuildLog = append(m.BuildLog, target)
+	if err, ok := m.FailTargets[target]; ok {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return fmt.Errorf("mkdir %s: %w", filepath.Dir(outPath), err)
+	}
+	content := m.Content
+	if content == nil {
+		content = []byte("mock binary for " + target.String())
+	}
+	return os.WriteFile(outPath, content, 0o755)
+}
+
+const spanMain = "release"
+
+// Release validates options, builds/archives/checksums each target, and emits checksums + manifest.
 func Release(ctx context.Context, opts Options, builder Builder, logger *observability.Logger) (*Report, error) {
 	start := time.Now()
-	traceID := logger.TraceID()
-
-	// --- Validate inputs ---
-	spanValidate := "validate"
-	logger.LogFunctionStart(spanValidate, map[string]any{
-		"version": opts.Version,
-		"targets": len(opts.Targets),
-		"dry_run": opts.DryRun,
-	})
-
+	logger.LogFunctionStart("validate", map[string]any{"version": opts.Version, "targets": len(opts.Targets), "dry_run": opts.DryRun})
 	if err := ValidateVersion(opts.Version); err != nil {
 		err = fmt.Errorf("version: %w", err)
-		logger.LogError(spanValidate, err, nil)
+		logger.LogError("validate", err, nil)
 		return nil, err
 	}
 	if len(opts.Targets) == 0 {
 		err := fmt.Errorf("no targets specified")
-		logger.LogError(spanValidate, err, nil)
+		logger.LogError("validate", err, nil)
 		return nil, err
 	}
 	licensePath := filepath.Join(opts.SourceDir, "LICENSE")
 	if _, err := os.Stat(licensePath); err != nil {
 		err = fmt.Errorf("LICENSE not found at %s — public binary release requires a license (add one before running huan release)", licensePath)
-		logger.LogError(spanValidate, err, nil)
+		logger.LogError("validate", err, nil)
 		return nil, err
 	}
-	logger.LogFunctionEnd(spanValidate, time.Since(start), nil)
+	logger.LogFunctionEnd("validate", time.Since(start), nil)
 
-	// --- Prepare temp work dir (used both for dry-run and real release). ---
-	// The temp dir holds intermediate artifacts. On dry-run, it's deleted
-	// at the end and OutDir is never touched. On real release, archives +
-	// checksums + manifest are moved to OutDir.
 	tmpRoot, err := os.MkdirTemp("", "huan-release-*")
 	if err != nil {
 		err = fmt.Errorf("mkdir temp: %w", err)
@@ -71,16 +207,11 @@ func Release(ctx context.Context, opts Options, builder Builder, logger *observa
 		return nil, err
 	}
 	defer os.RemoveAll(tmpRoot)
-	logger.Log(spanMain, observability.EventPoint, map[string]any{
-		"tmp_root": tmpRoot,
-	})
+	logger.Log(spanMain, observability.EventPoint, map[string]any{"tmp_root": tmpRoot})
 
-	// Final output dir: temp staging for dry-run, opts.OutDir for real.
-	var finalDir string
+	finalDir := opts.OutDir
 	if opts.DryRun {
 		finalDir = filepath.Join(tmpRoot, "stage")
-	} else {
-		finalDir = opts.OutDir
 	}
 	if err := os.MkdirAll(finalDir, 0o755); err != nil {
 		err = fmt.Errorf("mkdir out %s: %w", finalDir, err)
@@ -88,234 +219,107 @@ func Release(ctx context.Context, opts Options, builder Builder, logger *observa
 		return nil, err
 	}
 
+	targetStrs := make([]string, len(opts.Targets))
+	for i, t := range opts.Targets {
+		targetStrs[i] = t.String()
+	}
 	report := &Report{
-		TraceID:   traceID,
-		Version:   opts.Version,
-		GoVersion: runtime.Version(),
-		OutDir:    finalDir,
-		Targets:   targetsToStrings(opts.Targets),
-		DryRun:    opts.DryRun,
+		TraceID: logger.TraceID(), Version: opts.Version, GoVersion: runtime.Version(),
+		OutDir: finalDir, Targets: targetStrs, DryRun: opts.DryRun,
 		BuildTime: start.UTC().Format(time.RFC3339Nano),
 	}
-	// Source provenance: shell out to git rather than rely on the operator's
-	// debug.ReadBuildInfo(). The operator may have been built via `go run`
-	// (Q14 canonical invocation) which doesn't always embed VCS info, leaving
-	// the manifest without provenance. Shelling out gives us the source
-	// directory's actual git state, which is what the manifest should
-	// describe (not the operator's build state).
 	if sha, dirty, ok := gitInfo(opts.SourceDir); ok {
-		report.GitSHA = sha
-		report.GitDirty = dirty
+		report.GitSHA, report.GitDirty = sha, dirty
 	}
-
-	// --- Per-target pipeline: compile → archive → checksum. ---
 	for _, target := range opts.Targets {
-		artifact, failure := buildTarget(ctx, opts, target, builder, logger, tmpRoot, finalDir)
-		if failure != nil {
-			report.Failures = append(report.Failures, *failure)
-			continue
-		}
-		report.Artifacts = append(report.Artifacts, *artifact)
-	}
-
-	// --- Always write checksums + manifest, even if some targets failed. ---
-	// A partial release (3/5 targets succeeded) is still useful: the operator
-	// can ship those 3 platforms immediately and investigate the 2 failures
-	// separately. The checksums + manifest describe what's actually in the
-	// release, not what was requested.
-	if len(report.Artifacts) > 0 {
-		checksumsPath, err := WriteChecksumsFile(finalDir, opts.Version, report.Artifacts)
-		if err != nil {
-			logger.LogError(spanMain, err, nil)
-			report.Failures = append(report.Failures, Failure{
-				Target: Target{}, Phase: "checksum", Error: err.Error(),
-			})
+		if art, fail := buildTarget(ctx, opts, target, builder, logger, tmpRoot, finalDir); fail != nil {
+			report.Failures = append(report.Failures, *fail)
 		} else {
-			logger.Log(spanMain, observability.EventPoint, map[string]any{
-				"checksums_path": checksumsPath,
-			})
+			report.Artifacts = append(report.Artifacts, *art)
 		}
 	}
-
-	manifestPath, err := WriteManifest(finalDir, opts.Version, report)
-	if err != nil {
-		logger.LogError(spanMain, err, nil)
-		report.Failures = append(report.Failures, Failure{
-			Target: Target{}, Phase: "manifest", Error: err.Error(),
-		})
-	} else {
-		logger.Log(spanMain, observability.EventPoint, map[string]any{
-			"manifest_path": manifestPath,
-		})
+	if len(report.Artifacts) > 0 {
+		if p, err := WriteChecksumsFile(finalDir, opts.Version, report.Artifacts); err != nil {
+			logger.LogError(spanMain, err, nil)
+			report.Failures = append(report.Failures, Failure{Phase: "checksum", Error: err.Error()})
+		} else {
+			logger.Log(spanMain, observability.EventPoint, map[string]any{"checksums_path": p})
+		}
 	}
-
+	if p, err := WriteManifest(finalDir, opts.Version, report); err != nil {
+		logger.LogError(spanMain, err, nil)
+		report.Failures = append(report.Failures, Failure{Phase: "manifest", Error: err.Error()})
+	} else {
+		logger.Log(spanMain, observability.EventPoint, map[string]any{"manifest_path": p})
+	}
 	report.DurationMs = time.Since(start).Milliseconds()
-	logger.LogFunctionEnd(spanMain, time.Since(start), map[string]any{
-		"artifacts": len(report.Artifacts),
-		"failures":  len(report.Failures),
-	})
-
+	logger.LogFunctionEnd(spanMain, time.Since(start), map[string]any{"artifacts": len(report.Artifacts), "failures": len(report.Failures)})
 	return report, nil
 }
 
-const spanMain = "release"
-
-// buildTarget runs compile + archive for one target. On success, the
-// resulting archive is at <finalDir>/<ArchiveName> (real) or
-// <tmpRoot>/stage/<ArchiveName> (dry-run) and the populated Artifact is
-// returned. On failure, the populated Failure is returned and partial state
-// under tmpRoot is cleaned up by the deferred RemoveAll in Release.
-func buildTarget(
-	ctx context.Context,
-	opts Options,
-	target Target,
-	builder Builder,
-	logger *observability.Logger,
-	tmpRoot, finalDir string,
-) (*Artifact, *Failure) {
+func buildTarget(ctx context.Context, opts Options, target Target, builder Builder, logger *observability.Logger, tmpRoot, finalDir string) (*Artifact, *Failure) {
 	spanID := "target-" + target.OS + "-" + target.Arch
 	logger.LogFunctionStart(spanID, map[string]any{"target": target.String()})
-
-	// Compile into a per-target subdir of tmpRoot to avoid collisions
-	// between concurrent target builds (also gives clean isolation for
-	// debugging when something goes wrong).
+	fail := func(phase string, err error) (*Artifact, *Failure) {
+		logger.LogError(spanID, err, nil)
+		return nil, &Failure{Target: target, Phase: phase, Error: err.Error()}
+	}
 	buildDir := filepath.Join(tmpRoot, target.OS+"-"+target.Arch)
 	if err := os.MkdirAll(buildDir, 0o755); err != nil {
-		err = fmt.Errorf("mkdir %s: %w", buildDir, err)
-		logger.LogError(spanID, err, nil)
-		return nil, &Failure{Target: target, Phase: "compile", Error: err.Error()}
+		return fail("compile", fmt.Errorf("mkdir %s: %w", buildDir, err))
 	}
 	binaryPath := filepath.Join(buildDir, BinaryName(target))
 	if err := builder.Build(ctx, target, binaryPath); err != nil {
 		return nil, &Failure{Target: target, Phase: "compile", Error: err.Error()}
 	}
-
-	// Build archive members: binary + LICENSE + READMEs at the archive root.
-	members, err := archiveMembers(opts.SourceDir, binaryPath, target)
-	if err != nil {
-		logger.LogError(spanID, err, nil)
-		return nil, &Failure{Target: target, Phase: "archive", Error: err.Error()}
+	members := []ArchiveMember{{Name: BinaryName(target), Path: binaryPath, Mode: 0o755}}
+	for _, name := range []string{"LICENSE", "README.md", "README.zh-CN.md"} {
+		if p := filepath.Join(opts.SourceDir, name); func() bool { _, e := os.Stat(p); return e == nil }() {
+			members = append(members, ArchiveMember{Name: name, Path: p, Mode: 0o644})
+		}
 	}
 	archiveName := ArchiveName(target, opts.Version)
-	archiveTmpPath := filepath.Join(tmpRoot, archiveName)
-	if err := CreateArchive(archiveTmpPath, target, members); err != nil {
-		logger.LogError(spanID, err, nil)
-		return nil, &Failure{Target: target, Phase: "archive", Error: err.Error()}
+	archiveTmp := filepath.Join(tmpRoot, archiveName)
+	if err := CreateArchive(archiveTmp, target, members); err != nil {
+		return fail("archive", err)
 	}
-
-	sha, err := SHA256File(archiveTmpPath)
+	sha, err := SHA256File(archiveTmp)
 	if err != nil {
-		logger.LogError(spanID, err, nil)
-		return nil, &Failure{Target: target, Phase: "checksum", Error: err.Error()}
+		return fail("checksum", err)
 	}
-	info, err := os.Stat(archiveTmpPath)
+	info, err := os.Stat(archiveTmp)
 	if err != nil {
-		logger.LogError(spanID, err, nil)
-		return nil, &Failure{Target: target, Phase: "checksum", Error: err.Error()}
+		return fail("checksum", err)
 	}
-
-	// Move archive into final dir. Per Q15 B1: overwrite expected archive
-	// files but leave any other files in finalDir alone (operator may have
-	// added .sig / RELEASE_NOTES.md / etc).
-	finalArchivePath := filepath.Join(finalDir, archiveName)
-	if err := os.Rename(archiveTmpPath, finalArchivePath); err != nil {
-		// Rename can fail across filesystems; fall back to copy + remove.
-		if copyErr := copyFile(archiveTmpPath, finalArchivePath); copyErr != nil {
-			err = fmt.Errorf("move archive %s → %s: %w (rename err: %v)", archiveTmpPath, finalArchivePath, copyErr, err)
-			logger.LogError(spanID, err, nil)
-			return nil, &Failure{Target: target, Phase: "archive", Error: err.Error()}
+	finalArchive := filepath.Join(finalDir, archiveName)
+	if err := os.Rename(archiveTmp, finalArchive); err != nil {
+		if copyErr := copyFile(archiveTmp, finalArchive); copyErr != nil {
+			return fail("archive", fmt.Errorf("move archive %s → %s: %w (rename err: %v)", archiveTmp, finalArchive, copyErr, err))
 		}
 	}
-
-	logger.LogFunctionEnd(spanID, time.Since(time.Now()), map[string]any{
-		"target":  target.String(),
-		"sha256":  sha,
-		"size":    info.Size(),
-		"path":    finalArchivePath,
-	})
-
-	return &Artifact{
-		Name:   archiveName,
-		SHA256: sha,
-		Size:   info.Size(),
-		Binary: BinaryName(target),
-		OS:     target.OS,
-		Arch:   target.Arch,
-	}, nil
+	logger.LogFunctionEnd(spanID, 0, map[string]any{"target": target.String(), "sha256": sha, "size": info.Size(), "path": finalArchive})
+	return &Artifact{Name: archiveName, SHA256: sha, Size: info.Size(), Binary: BinaryName(target), OS: target.OS, Arch: target.Arch}, nil
 }
 
-// archiveMembers returns the list of files to pack into the target's archive.
-// Always: binary (named per BinaryName), LICENSE.
-// Optional but typically present: README.md, README.zh-CN.md.
-// Missing READMEs are skipped silently (LICENSE is mandatory and was
-// validated earlier in Release).
-func archiveMembers(sourceDir, binaryPath string, target Target) ([]ArchiveMember, error) {
-	members := []ArchiveMember{
-		{Name: BinaryName(target), Path: binaryPath, Mode: 0o755},
-	}
-
-	// Walk candidate aux files; missing ones are skipped (only LICENSE is
-	// mandatory, validated upstream).
-	candidates := []struct {
-		name string
-		mode os.FileMode
-	}{
-		{"LICENSE", 0o644},
-		{"README.md", 0o644},
-		{"README.zh-CN.md", 0o644},
-	}
-	for _, c := range candidates {
-		p := filepath.Join(sourceDir, c.name)
-		if _, err := os.Stat(p); err == nil {
-			members = append(members, ArchiveMember{Name: c.name, Path: p, Mode: c.mode})
-		}
-	}
-	return members, nil
-}
-
-// copyFile copies src to dst, preserving the source mode. Used as a fallback
-// when os.Rename fails (e.g. cross-filesystem move).
 func copyFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
-		return fmt.Errorf("open src %s: %w", src, err)
+		return err
 	}
 	defer in.Close()
 	info, err := in.Stat()
 	if err != nil {
-		return fmt.Errorf("stat src %s: %w", src, err)
+		return err
 	}
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode())
 	if err != nil {
-		return fmt.Errorf("open dst %s: %w", dst, err)
+		return err
 	}
 	defer out.Close()
-	if _, err := io.Copy(out, in); err != nil {
-		return fmt.Errorf("copy %s → %s: %w", src, dst, err)
-	}
-	return nil
+	_, err = io.Copy(out, in)
+	return err
 }
 
-// targetsToStrings converts a Target slice to "os/arch" strings for the
-// Report.Targets field.
-func targetsToStrings(targets []Target) []string {
-	out := make([]string, len(targets))
-	for i, t := range targets {
-		out[i] = t.String()
-	}
-	return out
-}
-
-// gitInfo returns the source directory's git provenance (short SHA + dirty
-// flag). Returns ok=false (no error) when sourceDir is not a git repo or git
-// is not installed — manifest provenance is best-effort, not a release
-// requirement. The release should still succeed for source dirs that aren't
-// under git (e.g. extracted tarballs).
-//
-// We shell out to `git rev-parse` and `git status` instead of reading
-// debug.ReadBuildInfo() because the latter reflects the *operator binary's*
-// build context, which may differ from the source directory's actual git
-// state. `go run` in particular doesn't reliably embed VCS settings.
 func gitInfo(sourceDir string) (sha string, dirty bool, ok bool) {
 	revCmd := exec.Command("git", "rev-parse", "--short=7", "HEAD")
 	revCmd.Dir = sourceDir
@@ -323,24 +327,13 @@ func gitInfo(sourceDir string) (sha string, dirty bool, ok bool) {
 	if err != nil {
 		return "", false, false
 	}
-	sha = strings.TrimSpace(string(revOut))
-	if sha == "" {
+	if sha = strings.TrimSpace(string(revOut)); sha == "" {
 		return "", false, false
 	}
-
 	statusCmd := exec.Command("git", "status", "--porcelain")
 	statusCmd.Dir = sourceDir
-	statusOut, err := statusCmd.Output()
-	if err != nil {
-		// Got SHA but couldn't check dirty — return SHA, assume clean.
-		return sha, false, true
+	if out, err := statusCmd.Output(); err == nil {
+		dirty = len(strings.TrimSpace(string(out))) > 0
 	}
-	dirty = len(strings.TrimSpace(string(statusOut))) > 0
 	return sha, dirty, true
 }
-
-// debug.ReadBuildInfo stays referenced via this var so the import doesn't
-// bit-rot. The operator's own build info isn't used directly by release
-// (we shell out to git for provenance per Q14), but keeping the import
-// means future refactors that want to surface Go module info still can.
-var _ = debug.ReadBuildInfo

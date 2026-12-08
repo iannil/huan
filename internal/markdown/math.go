@@ -12,9 +12,7 @@ import (
 	"github.com/yuin/goldmark/util"
 )
 
-// Math preserves TeX as HTML-escaped text for a client-side math renderer.
-// It is shared by page rendering and template markdownify. Code blocks and
-// spans remain owned by goldmark; no source-level replacements are performed.
+// Math preserves TeX as HTML-escaped text for client-side rendering.
 var Math goldmark.Extender = mathExtension{}
 
 type mathExtension struct{}
@@ -27,8 +25,10 @@ func (mathExtension) Extend(m goldmark.Markdown) {
 	m.Renderer().AddOptions(renderer.WithNodeRenderers(util.Prioritized(mathRenderer{}, 100)))
 }
 
-var kindMathInline = ast.NewNodeKind("MathInline")
-var kindMathBlock = ast.NewNodeKind("MathBlock")
+var (
+	kindMathInline = ast.NewNodeKind("MathInline")
+	kindMathBlock  = ast.NewNodeKind("MathBlock")
+)
 
 type mathInline struct {
 	ast.BaseInline
@@ -93,13 +93,10 @@ func (mathInlineParser) Parse(parent ast.Node, r text.Reader, pc parser.Context)
 				continue
 			}
 			if singleDollar {
-				// Pandoc-style dollar boundaries: no whitespace before the close and
-				// no digit after it. Thus "$5 and $10" remains ordinary prose.
 				if (i == 0 && len(value) == 1) || (i > 0 && mathSpace(line[i-1])) {
 					continue
 				}
-				after := i + 1
-				if after < len(line) && line[after] >= '0' && line[after] <= '9' {
+				if i+1 < len(line) && line[i+1] >= '0' && line[i+1] <= '9' {
 					continue
 				}
 			}
@@ -130,14 +127,16 @@ func (mathBlockParser) Open(parent ast.Node, r text.Reader, pc parser.Context) (
 	if !(bytes.Equal(open, []byte(`\[`)) || bytes.Equal(open, []byte(`$$`))) || !util.IsBlank(line[pos+len(open):]) {
 		return nil, parser.NoChildren
 	}
-	// Only claim a block with a closing delimiter. Otherwise ordinary Markdown
-	// remains available, rather than consuming the rest of an incomplete page.
+	trimSet := " \t"
+	for cur := parent; cur != nil; cur = cur.Parent() {
+		if cur.Kind() == ast.KindBlockquote {
+			trimSet = " \t>"
+			break
+		}
+	}
 	hasClose := false
-	for _, candidate := range bytes.Split(r.Source()[segment.Stop:], []byte{'\n'}) {
-		// Container markers are stripped by goldmark when Continue is called.
-		// Account for blockquotes during lookahead as well.
-		candidate = bytes.TrimLeft(candidate, " \t>")
-		if bytes.Equal(bytes.TrimSpace(candidate), close) {
+	for _, cand := range bytes.Split(r.Source()[segment.Stop:], []byte{'\n'}) {
+		if bytes.Equal(bytes.TrimSpace(bytes.TrimLeft(cand, trimSet)), close) {
 			hasClose = true
 			break
 		}
@@ -150,7 +149,7 @@ func (mathBlockParser) Open(parent ast.Node, r text.Reader, pc parser.Context) (
 	r.AdvanceToEOL()
 	return n, parser.NoChildren
 }
-func (mathBlockParser) Continue(node ast.Node, r text.Reader, pc parser.Context) parser.State {
+func (mathBlockParser) Continue(node ast.Node, r text.Reader, _ parser.Context) parser.State {
 	n := node.(*mathBlock)
 	line, segment := r.PeekLine()
 	n.Lines().Append(segment)
@@ -170,6 +169,7 @@ func (mathRenderer) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
 	reg.Register(kindMathInline, renderMath)
 	reg.Register(kindMathBlock, renderMath)
 }
+
 func renderMath(w util.BufWriter, source []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
 	if !entering {
 		return ast.WalkContinue, nil
@@ -182,8 +182,8 @@ func renderMath(w util.BufWriter, source []byte, node ast.Node, entering bool) (
 		return ast.WalkStop, err
 	}
 	for i := 0; i < node.Lines().Len(); i++ {
-		segment := node.Lines().At(i)
-		if _, err := w.WriteString(html.EscapeString(string(segment.Value(source)))); err != nil {
+		seg := node.Lines().At(i)
+		if _, err := w.WriteString(html.EscapeString(string(seg.Value(source)))); err != nil {
 			return ast.WalkStop, err
 		}
 	}

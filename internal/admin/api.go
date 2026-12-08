@@ -1,246 +1,230 @@
 package admin
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/iannil/huan/internal/plugin"
 	"github.com/iannil/huan/internal/theme"
 	"github.com/iannil/huan/internal/version"
+	"gopkg.in/yaml.v3"
 )
 
-// apiHandlerConfig holds the constructor inputs for apiHandler. Split into
-// its own struct so NewHandler can build it inline without 8-arg function
-// signatures drifting as new dependencies are added.
 type apiHandlerConfig struct {
-	contentDir     string
-	staticDir      string
-	sourceDir      string
-	rebuild        func()
-	siteTitle      string
-	baseURL        string
-	serveURL       string
-	audit          *AuditLogger
-	pluginManager  *plugin.LifecycleManager
-	themeManager   *theme.Manager
+	contentDir, staticDir, sourceDir string
+	siteTitle, baseURL, serveURL     string
+	rebuild                          func()
+	audit                            *AuditLogger
+	pluginManager                    *plugin.LifecycleManager
+	themeManager                     *theme.Manager
 }
 
-// apiHandler holds the contentOps and registers API routes.
-type apiHandler struct {
-	ops           *contentOps
-	media         *mediaOps
-	rebuild       func()
-	sourceDir     string
-	siteTitle     string
-	baseURL       string
-	serveURL      string
-	staticDir     string
-	audit         *AuditLogger
-	pluginManager *plugin.LifecycleManager
-	themeManager  *theme.Manager
+type apiHandler struct{ apiHandlerConfig }
+
+type httpError struct {
+	status int
+	msg    string
 }
 
-func newAPIHandler(cfg apiHandlerConfig) *apiHandler {
-	return &apiHandler{
-		ops:           newContentOps(cfg.contentDir),
-		media:         newMediaOps(cfg.staticDir),
-		sourceDir:     cfg.sourceDir,
-		rebuild:       cfg.rebuild,
-		siteTitle:     cfg.siteTitle,
-		baseURL:       cfg.baseURL,
-		serveURL:      cfg.serveURL,
-		staticDir:     cfg.staticDir,
-		audit:         cfg.audit,
-		pluginManager: cfg.pluginManager,
-		themeManager:  cfg.themeManager,
-	}
-}
+func (e httpError) Error() string                    { return e.msg }
+func errStatus(code int, msg string) error           { return httpError{code, msg} }
+func newAPIHandler(cfg apiHandlerConfig) *apiHandler { return &apiHandler{cfg} }
 
-func (h *apiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Normalize path: /admin/api/content/...
-	path := strings.TrimPrefix(r.URL.Path, "/admin/api")
-	path = strings.TrimPrefix(path, "/")
-
-	switch {
-	case path == "status" && r.Method == http.MethodGet:
-		h.getStatus(w, r)
-	case path == "content" && r.Method == http.MethodGet:
-		h.listContent(w, r)
-	case path == "content" && r.Method == http.MethodPost:
-		h.createContent(w, r)
-	case strings.HasPrefix(path, "content/") && r.Method == http.MethodGet:
-		rest := strings.TrimPrefix(path, "content/")
-		if strings.HasSuffix(rest, "/languages") {
-			h.getContentLanguages(w, r, strings.TrimSuffix(rest, "/languages"))
-		} else {
-			h.readContent(w, r, rest)
-		}
-	case strings.HasPrefix(path, "content/") && r.Method == http.MethodPut:
-		h.updateContent(w, r, strings.TrimPrefix(path, "content/"))
-	case strings.HasPrefix(path, "content/") && r.Method == http.MethodDelete:
-		h.deleteContent(w, r, strings.TrimPrefix(path, "content/"))
-	case path == "build" && r.Method == http.MethodPost:
-		h.triggerBuild(w, r)
-	case path == "media" && r.Method == http.MethodGet:
-		h.handleMediaList(w, r)
-	case path == "media" && r.Method == http.MethodPost:
-		h.handleMediaUpload(w, r)
-	case strings.HasPrefix(path, "media/") && r.Method == http.MethodDelete:
-		h.handleMediaDelete(w, r, strings.TrimPrefix(path, "media/"))
-	case path == "settings" && r.Method == http.MethodGet:
-		h.getSettings(w, r)
-	case path == "settings" && r.Method == http.MethodPut:
-		h.updateSettings(w, r)
-	case path == "settings/yaml" && r.Method == http.MethodGet:
-		h.getSettingsYaml(w, r)
-	case path == "settings/yaml" && r.Method == http.MethodPut:
-		h.updateSettingsYaml(w, r)
-	case path == "plugins" && r.Method == http.MethodGet:
-		h.listPlugins(w, r)
-	case path == "plugins/load" && r.Method == http.MethodPost:
-		h.loadPlugin(w, r)
-	case path == "plugins/unload" && r.Method == http.MethodPost:
-		h.unloadPlugin(w, r)
-	case path == "plugins/reload" && r.Method == http.MethodPost:
-		h.reloadPlugin(w, r)
-	case path == "theme" && r.Method == http.MethodGet:
-		h.listThemes(w, r)
-	case path == "theme/activate" && r.Method == http.MethodPost:
-		h.activateTheme(w, r)
-	case path == "theme/deactivate" && r.Method == http.MethodPost:
-		h.deactivateTheme(w, r)
-	default:
-		writeJSON(w, http.StatusNotFound, APIError{Error: "not found"})
-	}
-}
-
-func (h *apiHandler) listContent(w http.ResponseWriter, r *http.Request) {
-	sections, err := h.ops.listAll()
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, APIError{Error: err.Error()})
-		return
-	}
-	total := 0
-	var allItems []ContentItem
-	for _, items := range sections {
-		total += len(items)
-		allItems = append(allItems, items...)
-	}
-	tree := h.ops.buildTree(allItems)
-	writeJSON(w, http.StatusOK, ContentListResponse{Sections: sections, Tree: tree, Total: total})
-}
-
-func (h *apiHandler) readContent(w http.ResponseWriter, r *http.Request, relPath string) {
-	detail, err := h.ops.readOne(relPath)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, APIError{Error: err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, detail)
-}
-
-func (h *apiHandler) getContentLanguages(w http.ResponseWriter, r *http.Request, relPath string) {
-	relPath = strings.TrimPrefix(relPath, "/")
-	siblings, err := h.ops.siblings(relPath)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, APIError{Error: err.Error()})
-		return
-	}
-	current := detectLanguage(relPath)
-	writeJSON(w, http.StatusOK, SiblingResponse{Current: current, Siblings: siblings})
-}
-
-func (h *apiHandler) createContent(w http.ResponseWriter, r *http.Request) {
-	var req CreateContentRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, APIError{Error: "invalid JSON: " + err.Error()})
-		return
-	}
-	if req.Title == "" || req.Filename == "" {
-		writeJSON(w, http.StatusBadRequest, APIError{Error: "title and filename are required"})
-		return
-	}
-
-	detail, err := h.ops.create(req)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, APIError{Error: err.Error()})
-		return
-	}
-	// L4 audit: create has no "before" SHA (file didn't exist).
-	h.auditLog(AuditRecord{
-		Action:   ActionContentCreate,
-		Path:     detail.RelPath,
-		AfterSHA: safeSHA(filepath.Join(h.ops.contentDir, detail.RelPath)),
-	})
-	writeJSON(w, http.StatusCreated, detail)
-}
-
-func (h *apiHandler) updateContent(w http.ResponseWriter, r *http.Request, relPath string) {
-	var req UpdateContentRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, APIError{Error: "invalid JSON: " + err.Error()})
-		return
-	}
-
-	fullPath := filepath.Join(h.ops.contentDir, relPath)
-	beforeSHA := safeSHA(fullPath)
-	detail, err := h.ops.update(relPath, req)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, APIError{Error: err.Error()})
-		return
-	}
-	h.auditLog(AuditRecord{
-		Action:    ActionContentUpdate,
-		Path:      relPath,
-		BeforeSHA: beforeSHA,
-		AfterSHA:  safeSHA(fullPath),
-	})
-	writeJSON(w, http.StatusOK, detail)
-}
-
-func (h *apiHandler) deleteContent(w http.ResponseWriter, r *http.Request, relPath string) {
-	fullPath := filepath.Join(h.ops.contentDir, relPath)
-	beforeSHA := safeSHA(fullPath)
-	if err := h.ops.remove(relPath); err != nil {
-		writeJSON(w, http.StatusInternalServerError, APIError{Error: err.Error()})
-		return
-	}
-	h.auditLog(AuditRecord{
-		Action:    ActionContentDelete,
-		Path:      relPath,
-		BeforeSHA: beforeSHA,
-	})
-	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
-}
-
-// writeJSON writes a JSON response with the given status code.
-func writeJSON(w http.ResponseWriter, status int, v interface{}) {
+func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(v)
 }
 
-func (h *apiHandler) getStatus(w http.ResponseWriter, r *http.Request) {
-	sections, err := h.ops.listAll()
+func decodeJSON(r *http.Request, dst any) error {
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		return errStatus(http.StatusBadRequest, "invalid JSON: "+err.Error())
+	}
+	return nil
+}
+
+func (h *apiHandler) writeOutcome(w http.ResponseWriter, status int, body any, err error) {
 	if err != nil {
+		var he httpError
+		if errors.As(err, &he) {
+			writeJSON(w, he.status, APIError{Error: he.msg})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, APIError{Error: err.Error()})
 		return
 	}
-	total := 0
-	drafts := 0
-	published := 0
-	langSet := make(map[string]bool)
-	breakdown := make(map[string]int)
-	var allItems []ContentItem
+	if status != 0 {
+		writeJSON(w, status, body)
+	}
+}
+
+func (h *apiHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	status, body, err := h.dispatch(w, r)
+	h.writeOutcome(w, status, body, err)
+}
+
+func (h *apiHandler) dispatch(w http.ResponseWriter, r *http.Request) (int, any, error) {
+	p := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/admin/api"), "/")
+	switch r.Method + " " + p {
+	case "GET status":
+		return h.getStatus()
+	case "GET content":
+		sections, all, err := h.listContentFiles()
+		return http.StatusOK, ContentListResponse{Sections: sections, Tree: buildTree(all), Total: len(all)}, err
+	case "POST content":
+		return h.handleCreateContent(r)
+	case "POST build":
+		if h.rebuild == nil {
+			return 0, nil, errStatus(http.StatusServiceUnavailable, "rebuild not available")
+		}
+		go h.rebuild()
+		return http.StatusAccepted, map[string]string{"status": "rebuild triggered"}, nil
+	case "GET media":
+		resp, err := h.listMedia()
+		return http.StatusOK, resp, err
+	case "POST media":
+		return h.uploadMedia(r)
+	case "GET settings":
+		s, err := readSettings(h.sourceDir)
+		return http.StatusOK, s, err
+	case "PUT settings":
+		var s SiteSettings
+		if err := decodeJSON(r, &s); err != nil {
+			return 0, nil, err
+		}
+		return h.saveSettings(ActionSettingsUpdate, http.StatusInternalServerError, func() error { return updateSettings(h.sourceDir, &s) })
+	case "GET settings/yaml":
+		data, err := os.ReadFile(filepath.Join(h.sourceDir, "huan.yaml"))
+		if err != nil {
+			return 0, nil, fmt.Errorf("read huan.yaml: %w", err)
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Write(data)
+		return 0, nil, nil
+	case "PUT settings/yaml":
+		var body struct {
+			Content string `json:"content"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			return 0, nil, err
+		}
+		return h.saveSettings(ActionSettingsYAML, http.StatusBadRequest, func() error {
+			var check map[string]any
+			if err := yaml.Unmarshal([]byte(body.Content), &check); err != nil {
+				return fmt.Errorf("invalid YAML: %w", err)
+			}
+			return os.WriteFile(filepath.Join(h.sourceDir, "huan.yaml"), []byte(body.Content), 0o644)
+		})
+	case "GET plugins":
+		if h.pluginManager == nil {
+			return 0, nil, errStatus(http.StatusServiceUnavailable, "plugin manager unavailable")
+		}
+		plugins := h.pluginManager.List()
+		return http.StatusOK, map[string]any{"plugins": plugins, "total": len(plugins)}, nil
+	case "POST plugins/load", "POST plugins/unload", "POST plugins/reload":
+		return h.managePlugin(r, strings.TrimPrefix(p, "plugins/"))
+	case "GET theme":
+		return h.listThemes()
+	case "POST theme/activate":
+		if h.themeManager == nil {
+			return 0, nil, errStatus(http.StatusServiceUnavailable, "theme manager unavailable")
+		}
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			return 0, nil, err
+		}
+		if err := h.themeManager.Activate(req.Name); err != nil {
+			return 0, nil, errStatus(http.StatusBadRequest, err.Error())
+		}
+		return http.StatusOK, map[string]string{"status": "ok", "theme": req.Name}, nil
+	case "POST theme/deactivate":
+		if h.themeManager == nil {
+			return 0, nil, errStatus(http.StatusServiceUnavailable, "theme manager unavailable")
+		}
+		h.themeManager.Deactivate()
+		return http.StatusOK, map[string]string{"status": "ok"}, nil
+	}
+	if rest, ok := strings.CutPrefix(p, "content/"); ok {
+		return h.dispatchContent(r, rest)
+	}
+	if rest, ok := strings.CutPrefix(p, "media/"); ok && r.Method == http.MethodDelete {
+		return h.deleteMedia(rest)
+	}
+	return 0, nil, errStatus(http.StatusNotFound, "not found")
+}
+
+func (h *apiHandler) handleCreateContent(r *http.Request) (int, any, error) {
+	var req CreateContentRequest
+	if err := decodeJSON(r, &req); err != nil {
+		return 0, nil, err
+	}
+	if req.Title == "" || req.Filename == "" {
+		return 0, nil, errStatus(http.StatusBadRequest, "title and filename are required")
+	}
+	detail, err := h.createContentFile(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	h.auditLog(AuditRecord{Action: ActionContentCreate, Path: detail.RelPath, AfterSHA: safeSHA(filepath.Join(h.contentDir, detail.RelPath))})
+	return http.StatusCreated, detail, nil
+}
+
+func (h *apiHandler) dispatchContent(r *http.Request, rest string) (int, any, error) {
+	switch r.Method {
+	case http.MethodGet:
+		if base, isLang := strings.CutSuffix(rest, "/languages"); isLang {
+			base = strings.TrimPrefix(base, "/")
+			sibs, err := h.contentSiblings(base)
+			return http.StatusOK, SiblingResponse{Current: detectLanguage(base), Siblings: sibs}, err
+		}
+		detail, err := h.readContentFile(rest)
+		if err != nil {
+			return 0, nil, errStatus(http.StatusNotFound, err.Error())
+		}
+		return http.StatusOK, detail, nil
+	case http.MethodPut:
+		var req UpdateContentRequest
+		if err := decodeJSON(r, &req); err != nil {
+			return 0, nil, err
+		}
+		full := filepath.Join(h.contentDir, rest)
+		before := safeSHA(full)
+		detail, err := h.updateContentFile(rest, req)
+		if err != nil {
+			return 0, nil, err
+		}
+		h.auditLog(AuditRecord{Action: ActionContentUpdate, Path: rest, BeforeSHA: before, AfterSHA: safeSHA(full)})
+		return http.StatusOK, detail, nil
+	case http.MethodDelete:
+		before := safeSHA(filepath.Join(h.contentDir, rest))
+		if err := h.removeContentFile(rest); err != nil {
+			return 0, nil, err
+		}
+		h.auditLog(AuditRecord{Action: ActionContentDelete, Path: rest, BeforeSHA: before})
+		return http.StatusOK, map[string]string{"status": "deleted"}, nil
+	}
+	return 0, nil, errStatus(http.StatusNotFound, "not found")
+}
+
+func (h *apiHandler) getStatus() (int, any, error) {
+	sections, all, err := h.listContentFiles()
+	if err != nil {
+		return 0, nil, err
+	}
+	drafts, langSet, breakdown := 0, map[string]bool{}, make(map[string]int, len(sections))
 	for sec, items := range sections {
-		n := len(items)
-		breakdown[sec] = n
-		total += n
+		breakdown[sec] = len(items)
 		for _, item := range items {
 			if item.Draft {
 				drafts++
@@ -249,345 +233,345 @@ func (h *apiHandler) getStatus(w http.ResponseWriter, r *http.Request) {
 				langSet[item.Language] = true
 			}
 		}
-		allItems = append(allItems, items...)
 	}
-	published = total - drafts
 	langs := make([]string, 0, len(langSet))
 	for l := range langSet {
 		langs = append(langs, l)
 	}
-
-	// Recent content: up to 5 items sorted by date (newest first, items without date last)
-	sort.Slice(allItems, func(i, j int) bool {
-		if allItems[i].Date == "" && allItems[j].Date == "" {
-			return allItems[i].RelPath > allItems[j].RelPath
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].Date == all[j].Date {
+			return all[i].RelPath > all[j].RelPath
 		}
-		if allItems[i].Date == "" {
-			return false
+		if all[i].Date == "" || all[j].Date == "" {
+			return all[i].Date != ""
 		}
-		if allItems[j].Date == "" {
-			return true
-		}
-		return allItems[i].Date > allItems[j].Date
+		return all[i].Date > all[j].Date
 	})
-	recentLimit := 5
-	if len(allItems) < recentLimit {
-		recentLimit = len(allItems)
-	}
-	recentContent := make([]ContentItem, recentLimit)
-	copy(recentContent, allItems[:recentLimit])
-
-	// Media count
-	mediaCount := 0
-	if h.media != nil {
-		if mediaResp, err := h.media.listAll(); err == nil {
-			mediaCount = mediaResp.Total
+	mediaCount, title := 0, h.siteTitle
+	if h.staticDir != "" {
+		if m, err := h.listMedia(); err == nil {
+			mediaCount = m.Total
 		}
 	}
-
-	// siteTitle is read live from settings so a settings PUT (which triggers
-	// an async rebuild) is immediately reflected in status.title — the
-	// handler-built static copy would otherwise keep the stale title on the
-	// Dashboard header/overview.
-	title := h.siteTitle
 	if s, err := readSettings(h.sourceDir); err == nil && s.Title != "" {
 		title = s.Title
 	}
-	writeJSON(w, http.StatusOK, StatusResponse{
-		Title:            title,
-		BaseURL:          h.baseURL,
-		ServeURL:         h.serveURL,
-		Version:          version.String(),
-		Total:            total,
-		Published:        published,
-		Drafts:           drafts,
-		Sections:         len(sections),
-		Languages:        langs,
-		MediaCount:       mediaCount,
-		SectionBreakdown: breakdown,
-		RecentContent:    recentContent,
-	})
+	return http.StatusOK, StatusResponse{
+		Title: title, BaseURL: h.baseURL, ServeURL: h.serveURL, Version: version.String(),
+		Total: len(all), Published: len(all) - drafts, Drafts: drafts,
+		Sections: len(sections), Languages: langs, MediaCount: mediaCount,
+		SectionBreakdown: breakdown, RecentContent: append([]ContentItem(nil), all[:min(5, len(all))]...),
+	}, nil
 }
 
-func (h *apiHandler) triggerBuild(w http.ResponseWriter, r *http.Request) {
-	if h.rebuild == nil {
-		writeJSON(w, http.StatusServiceUnavailable, APIError{Error: "rebuild not available"})
-		return
-	}
-	go h.rebuild()
-	writeJSON(w, http.StatusAccepted, map[string]string{"status": "rebuild triggered"})
-}
-
-func (h *apiHandler) getSettings(w http.ResponseWriter, r *http.Request) {
-	s, err := readSettings(h.sourceDir)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, APIError{Error: err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, s)
-}
-
-func (h *apiHandler) updateSettings(w http.ResponseWriter, r *http.Request) {
-	var s SiteSettings
-	if err := json.NewDecoder(r.Body).Decode(&s); err != nil {
-		writeJSON(w, http.StatusBadRequest, APIError{Error: "invalid JSON: " + err.Error()})
-		return
-	}
+func (h *apiHandler) saveSettings(action AuditAction, errCode int, writeFn func() error) (int, any, error) {
 	yamlPath := filepath.Join(h.sourceDir, "huan.yaml")
-	beforeSHA := safeSHA(yamlPath)
-	if err := updateSettings(h.sourceDir, &s); err != nil {
-		writeJSON(w, http.StatusInternalServerError, APIError{Error: err.Error()})
-		return
+	before := safeSHA(yamlPath)
+	if err := writeFn(); err != nil {
+		return 0, nil, errStatus(errCode, err.Error())
 	}
-	h.auditLog(AuditRecord{
-		Action:    ActionSettingsUpdate,
-		Path:      "huan.yaml",
-		BeforeSHA: beforeSHA,
-		AfterSHA:  safeSHA(yamlPath),
-	})
-	// Trigger rebuild after saving settings
+	h.auditLog(AuditRecord{Action: action, Path: "huan.yaml", BeforeSHA: before, AfterSHA: safeSHA(yamlPath)})
 	if h.rebuild != nil {
 		go h.rebuild()
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
+	return http.StatusOK, map[string]string{"status": "saved"}, nil
 }
 
-func (h *apiHandler) getSettingsYaml(w http.ResponseWriter, r *http.Request) {
-	content, err := readSettingsYaml(h.sourceDir)
+var pluginErrCodes = map[error]int{
+	plugin.ErrPluginNameConflict: http.StatusConflict,
+	plugin.ErrMissingInitSymbol:  http.StatusBadRequest,
+	plugin.ErrPluginNotFound:     http.StatusNotFound,
+}
+
+func (h *apiHandler) managePlugin(r *http.Request, op string) (int, any, error) {
+	if h.pluginManager == nil {
+		return 0, nil, errStatus(http.StatusServiceUnavailable, "plugin manager unavailable")
+	}
+	var req PluginManageRequest
+	if err := decodeJSON(r, &req); err != nil {
+		return 0, nil, err
+	}
+	var resp PluginManageResponse
+	var err error
+	switch op {
+	case "load":
+		if req.Path == "" {
+			return 0, nil, errStatus(http.StatusBadRequest, "path is required")
+		}
+		var p plugin.Plugin
+		if p, err = h.pluginManager.Load(req.Path, nil); err == nil {
+			h.auditLog(AuditRecord{Action: ActionPluginLoad, Path: req.Path})
+			resp = PluginManageResponse{Status: "loaded", Plugin: &plugin.PluginInfo{Name: p.Name(), Source: "loaded", Status: "active"}}
+		}
+	case "unload":
+		if req.Name == "" {
+			return 0, nil, errStatus(http.StatusBadRequest, "name is required")
+		}
+		if err = h.pluginManager.Unload(req.Name); err == nil {
+			h.auditLog(AuditRecord{Action: ActionPluginUnload, Path: req.Name})
+			resp = PluginManageResponse{Status: "unloaded"}
+		}
+	case "reload":
+		if req.Name == "" || req.Path == "" {
+			return 0, nil, errStatus(http.StatusBadRequest, "name and path are required")
+		}
+		if err = h.pluginManager.Reload(req.Name, req.Path, nil); err == nil {
+			h.auditLog(AuditRecord{Action: ActionPluginReload, Path: req.Name})
+			resp = PluginManageResponse{Status: "reloaded"}
+		}
+	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, APIError{Error: err.Error()})
-		return
-	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Write([]byte(content))
-}
-
-func (h *apiHandler) updateSettingsYaml(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Content string `json:"content"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, APIError{Error: "invalid JSON: " + err.Error()})
-		return
-	}
-	yamlPath := filepath.Join(h.sourceDir, "huan.yaml")
-	beforeSHA := safeSHA(yamlPath)
-	if err := updateSettingsYaml(h.sourceDir, body.Content); err != nil {
-		writeJSON(w, http.StatusBadRequest, APIError{Error: err.Error()})
-		return
-	}
-	h.auditLog(AuditRecord{
-		Action:    ActionSettingsYAML,
-		Path:      "huan.yaml",
-		BeforeSHA: beforeSHA,
-		AfterSHA:  safeSHA(yamlPath),
-	})
-	// Trigger rebuild after saving YAML
-	if h.rebuild != nil {
-		go h.rebuild()
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
-}
-
-// listPlugins returns all registered plugins.
-func (h *apiHandler) listPlugins(w http.ResponseWriter, r *http.Request) {
-	if h.pluginManager == nil {
-		writeJSON(w, http.StatusServiceUnavailable, APIError{Error: "plugin manager unavailable"})
-		return
-	}
-	plugins := h.pluginManager.List()
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"plugins": plugins,
-		"total":   len(plugins),
-	})
-}
-
-// loadPlugin loads a .so plugin from the given path.
-func (h *apiHandler) loadPlugin(w http.ResponseWriter, r *http.Request) {
-	if h.pluginManager == nil {
-		writeJSON(w, http.StatusServiceUnavailable, APIError{Error: "plugin manager unavailable"})
-		return
-	}
-	var req PluginManageRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, APIError{Error: "invalid JSON: " + err.Error()})
-		return
-	}
-	if req.Path == "" {
-		writeJSON(w, http.StatusBadRequest, APIError{Error: "path is required"})
-		return
-	}
-	p, err := h.pluginManager.Load(req.Path, nil)
-	if err != nil {
-		status := http.StatusInternalServerError
-		if err == plugin.ErrPluginNameConflict {
-			status = http.StatusConflict
-		} else if err == plugin.ErrMissingInitSymbol {
-			status = http.StatusBadRequest
+		if code, ok := pluginErrCodes[err]; ok {
+			return 0, nil, errStatus(code, err.Error())
 		}
-		writeJSON(w, status, APIError{Error: err.Error()})
-		return
+		return 0, nil, err
 	}
-	h.auditLog(AuditRecord{
-		Action: ActionPluginLoad,
-		Path:   req.Path,
-	})
-	writeJSON(w, http.StatusOK, PluginManageResponse{
-		Status: "loaded",
-		Plugin: &plugin.PluginInfo{Name: p.Name(), Source: "loaded", Status: "active"},
-	})
+	return http.StatusOK, resp, nil
 }
 
-// unloadPlugin unloads a plugin by name.
-func (h *apiHandler) unloadPlugin(w http.ResponseWriter, r *http.Request) {
-	if h.pluginManager == nil {
-		writeJSON(w, http.StatusServiceUnavailable, APIError{Error: "plugin manager unavailable"})
-		return
-	}
-	var req PluginManageRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, APIError{Error: "invalid JSON: " + err.Error()})
-		return
-	}
-	if req.Name == "" {
-		writeJSON(w, http.StatusBadRequest, APIError{Error: "name is required"})
-		return
-	}
-	if err := h.pluginManager.Unload(req.Name); err != nil {
-		status := http.StatusInternalServerError
-		if err == plugin.ErrPluginNotFound {
-			status = http.StatusNotFound
-		}
-		writeJSON(w, status, APIError{Error: err.Error()})
-		return
-	}
-	h.auditLog(AuditRecord{
-		Action: ActionPluginUnload,
-		Path:   req.Name,
-	})
-	writeJSON(w, http.StatusOK, PluginManageResponse{Status: "unloaded"})
-}
-
-// reloadPlugin reloads a plugin with a new .so file.
-func (h *apiHandler) reloadPlugin(w http.ResponseWriter, r *http.Request) {
-	if h.pluginManager == nil {
-		writeJSON(w, http.StatusServiceUnavailable, APIError{Error: "plugin manager unavailable"})
-		return
-	}
-	var req PluginManageRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, APIError{Error: "invalid JSON: " + err.Error()})
-		return
-	}
-	if req.Name == "" || req.Path == "" {
-		writeJSON(w, http.StatusBadRequest, APIError{Error: "name and path are required"})
-		return
-	}
-	if err := h.pluginManager.Reload(req.Name, req.Path, nil); err != nil {
-		status := http.StatusInternalServerError
-		if err == plugin.ErrPluginNotFound {
-			status = http.StatusNotFound
-		}
-		writeJSON(w, status, APIError{Error: err.Error()})
-		return
-	}
-	h.auditLog(AuditRecord{
-		Action: ActionPluginReload,
-		Path:   req.Name,
-	})
-	writeJSON(w, http.StatusOK, PluginManageResponse{Status: "reloaded"})
-}
-
-// listThemes returns all available theme plugins with their metadata.
-func (h *apiHandler) listThemes(w http.ResponseWriter, r *http.Request) {
+func (h *apiHandler) listThemes() (int, any, error) {
 	if h.themeManager == nil {
-		writeJSON(w, http.StatusOK, ThemeListResponse{Themes: []ThemeInfo{}})
-		return
+		return http.StatusOK, ThemeListResponse{Themes: []ThemeInfo{}}, nil
 	}
-	available := h.themeManager.ListAvailable()
-	active := h.themeManager.ActiveName()
+	available, active := h.themeManager.ListAvailable(), h.themeManager.ActiveName()
 	themes := make([]ThemeInfo, 0, len(available))
 	for _, tp := range available {
-		rawInfo := tp.Info()
+		info := theme.DecodeInfo(tp.Info())
 		themes = append(themes, ThemeInfo{
-			Name:        valStr(rawInfo["Name"]),
-			Version:     valStr(rawInfo["Version"]),
-			Author:      valStr(rawInfo["Author"]),
-			Description: valStr(rawInfo["Description"]),
-			Active:      valStr(rawInfo["Name"]) == active,
-			Templates:   len(tp.Templates()),
-			Funcs:       len(tp.FuncMap()),
+			Name: info.Name, Version: info.Version, Author: info.Author, Description: info.Description,
+			Active: info.Name == active, Templates: len(tp.Templates()), Funcs: len(tp.FuncMap()),
 		})
 	}
-	writeJSON(w, http.StatusOK, ThemeListResponse{
-		Themes: themes,
-		Active: active,
-	})
+	return http.StatusOK, ThemeListResponse{Themes: themes, Active: active}, nil
 }
 
-// activateTheme activates a theme plugin by name.
-func (h *apiHandler) activateTheme(w http.ResponseWriter, r *http.Request) {
-	if h.themeManager == nil {
-		writeJSON(w, http.StatusServiceUnavailable, APIError{Error: "theme manager unavailable"})
-		return
-	}
-	var req struct {
-		Name string `json:"name"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, APIError{Error: "invalid request"})
-		return
-	}
-	if err := h.themeManager.Activate(req.Name); err != nil {
-		writeJSON(w, http.StatusBadRequest, APIError{Error: err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "theme": req.Name})
-}
-
-// deactivateTheme deactivates the current active theme.
-func (h *apiHandler) deactivateTheme(w http.ResponseWriter, r *http.Request) {
-	if h.themeManager == nil {
-		writeJSON(w, http.StatusServiceUnavailable, APIError{Error: "theme manager unavailable"})
-		return
-	}
-	h.themeManager.Deactivate()
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-}
-
-// auditLog is a nil-safe wrapper: if audit logger is unset (e.g., in tests
-// with no memoryDir), the call is a no-op. Errors are logged via the
-// server's logf but never propagate to the HTTP response — a failed audit
-// log entry must not block the write operation.
 func (h *apiHandler) auditLog(rec AuditRecord) {
-	if h.audit == nil {
-		return
-	}
-	if err := h.audit.Log(rec); err != nil {
-		// Best-effort: print to stderr; the write op already succeeded.
-		fmt.Fprintf(os.Stderr, "huan: admin audit log failed: %v\n", err)
+	if h.audit != nil {
+		if err := h.audit.Log(rec); err != nil {
+			fmt.Fprintf(os.Stderr, "huan: admin audit log failed: %v\n", err)
+		}
 	}
 }
 
-// safeSHA returns the hex SHA256 of filePath, or "" if the file cannot be
-// read (including "not exists" — which is the expected case for create
-// before-SHA and delete after-SHA).
-func safeSHA(filePath string) string {
-	sha, err := ComputeSHA256(filePath)
+func safeSHA(filePath string) string { sha, _ := ComputeSHA256(filePath); return sha }
+
+func readSettings(sourceDir string) (*SiteSettings, error) {
+	data, err := os.ReadFile(filepath.Join(sourceDir, "huan.yaml"))
 	if err != nil {
-		return ""
+		return nil, fmt.Errorf("read huan.yaml: %w", err)
 	}
-	return sha
+	var s SiteSettings
+	if err := yaml.Unmarshal(data, &s); err != nil {
+		return nil, fmt.Errorf("parse site settings: %w", err)
+	}
+	return &s, nil
 }
 
+func updateSettings(sourceDir string, s *SiteSettings) error {
+	path := filepath.Join(sourceDir, "huan.yaml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read huan.yaml: %w", err)
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return fmt.Errorf("parse yaml node tree: %w", err)
+	}
+	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		doc = yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{{Kind: yaml.MappingNode}}}
+	}
+	root := doc.Content[0]
+	for k, v := range map[string]any{
+		"title": s.Title, "enableEmoji": s.EnableEmoji, "minify": s.Minify,
+		"paginate": s.Paginate, "summaryLength": s.SummaryLen,
+	} {
+		setScalarField(root, v, k)
+	}
+	for k, v := range map[string]any{
+		"subTitle": s.Params.SubTitle, "footerSlogan": s.Params.FooterSlogan,
+		"description": s.Params.Description, "copyrights": s.Params.Copyrights,
+		"googleAnalytics": s.Params.GoogleAnalytics, "cdnURL": s.Params.CDNURL,
+		"enableMathJax": s.Params.EnableMathJax, "enableSummary": s.Params.EnableSummary,
+	} {
+		setScalarField(root, v, "params", k)
+	}
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		return fmt.Errorf("encode yaml: %w", err)
+	}
+	enc.Close()
+	return os.WriteFile(path, buf.Bytes(), 0o644)
+}
 
-// valStr extracts a string value from an interface{} for safe map access.
-func valStr(v any) string {
-	if v == nil {
-		return ""
+func setScalarField(node *yaml.Node, val any, path ...string) {
+	for _, key := range path {
+		var next *yaml.Node
+		for i := 0; i < len(node.Content)-1; i += 2 {
+			if node.Content[i].Value == key {
+				next = node.Content[i+1]
+				break
+			}
+		}
+		if next == nil {
+			return
+		}
+		node = next
 	}
-	if s, ok := v.(string); ok {
-		return s
+	node.Kind = yaml.ScalarNode
+	switch v := val.(type) {
+	case string:
+		node.Tag, node.Value = "!!str", v
+	case bool:
+		node.Tag, node.Value = "!!bool", strconv.FormatBool(v)
+	case int:
+		node.Tag, node.Value = "!!int", strconv.Itoa(v)
 	}
-	return ""
+}
+
+type mediaItem struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+	Size int64  `json:"size"`
+	Ext  string `json:"ext"`
+}
+
+type mediaListResponse struct {
+	Files  []mediaItem            `json:"files"`
+	Groups map[string][]mediaItem `json:"groups"`
+	Total  int                    `json:"total"`
+}
+
+var mediaExts = map[string]bool{
+	".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true, ".avif": true,
+	".svg": true, ".bmp": true, ".ico": true, ".mp4": true, ".webm": true, ".ogg": true,
+	".mp3": true, ".wav": true, ".flac": true, ".pdf": true, ".zip": true, ".gz": true,
+}
+
+func (h *apiHandler) listMedia() (*mediaListResponse, error) {
+	groups := make(map[string][]mediaItem)
+	var all []mediaItem
+	err := filepath.WalkDir(h.staticDir, func(fpath string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		ext := strings.ToLower(filepath.Ext(fpath))
+		if !mediaExts[ext] {
+			return nil
+		}
+		if info, err := d.Info(); err == nil {
+			rel, _ := filepath.Rel(h.staticDir, fpath)
+			item := mediaItem{Name: d.Name(), Path: rel, Size: info.Size(), Ext: ext}
+			dir := filepath.Dir(rel)
+			if dir == "." {
+				dir = "/"
+			}
+			groups[dir] = append(groups[dir], item)
+			all = append(all, item)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("walk static dir: %w", err)
+	}
+	return &mediaListResponse{Files: all, Groups: groups, Total: len(all)}, nil
+}
+
+func (h *apiHandler) uploadMedia(r *http.Request) (int, any, error) {
+	if err := r.ParseMultipartForm(50 << 20); err != nil {
+		return 0, nil, errStatus(http.StatusBadRequest, "invalid form: "+err.Error())
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		return 0, nil, errStatus(http.StatusBadRequest, "missing file: "+err.Error())
+	}
+	defer file.Close()
+
+	dir, ext := coalesce(r.FormValue("dir"), "."), strings.ToLower(filepath.Ext(header.Filename))
+	if !mediaExts[ext] {
+		return 0, nil, errStatus(http.StatusBadRequest, "unsupported file type: "+ext)
+	}
+	targetDir, err := confineToRoot(h.staticDir, dir, true)
+	if err != nil {
+		return 0, nil, errStatus(http.StatusForbidden, "path traversal denied")
+	}
+	base := filepath.Base(header.Filename)
+	if base == "." || base == ".." || base != header.Filename || strings.ContainsAny(base, `/\`) {
+		return 0, nil, errStatus(http.StatusForbidden, "invalid filename")
+	}
+	targetPath, err := confineToRoot(h.staticDir, filepath.Join(dir, base), false)
+	if err != nil {
+		return 0, nil, errStatus(http.StatusForbidden, "path traversal denied")
+	}
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return 0, nil, fmt.Errorf("create dir: %w", err)
+	}
+	dst, err := os.Create(targetPath)
+	if err != nil {
+		return 0, nil, fmt.Errorf("create file: %w", err)
+	}
+	defer dst.Close()
+	written, err := io.Copy(dst, file)
+	if err != nil {
+		os.Remove(targetPath)
+		return 0, nil, fmt.Errorf("write file: %w", err)
+	}
+	rel, _ := filepath.Rel(h.staticDir, targetPath)
+	return http.StatusCreated, mediaItem{Name: header.Filename, Path: rel, Size: written, Ext: ext}, nil
+}
+
+func (h *apiHandler) deleteMedia(relPath string) (int, any, error) {
+	fullPath, err := confineToRoot(h.staticDir, relPath, false)
+	if err != nil {
+		return 0, nil, errStatus(http.StatusForbidden, "path traversal denied")
+	}
+	if err := os.Remove(fullPath); err != nil {
+		return 0, nil, err
+	}
+	return http.StatusOK, map[string]string{"status": "deleted"}, nil
+}
+
+func (h *apiHandler) handleMediaDelete(w http.ResponseWriter, r *http.Request, relPath string) {
+	status, body, err := h.deleteMedia(relPath)
+	h.writeOutcome(w, status, body, err)
+}
+
+func escapesRoot(absRoot, target string) bool {
+	r, err := filepath.Rel(absRoot, target)
+	return err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator))
+}
+
+func confineToRoot(root, rel string, allowRoot bool) (string, error) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(absRoot); err == nil {
+		absRoot = resolved
+	}
+	if filepath.IsAbs(rel) {
+		return "", fmt.Errorf("absolute path not allowed")
+	}
+	candidate := filepath.Join(absRoot, filepath.Clean(rel))
+	if escapesRoot(absRoot, candidate) {
+		return "", fmt.Errorf("path escapes root")
+	}
+	if r, _ := filepath.Rel(absRoot, candidate); !allowRoot && (r == "." || r == "") {
+		return "", fmt.Errorf("root path not allowed")
+	}
+	for check := candidate; ; {
+		if resolved, err := filepath.EvalSymlinks(check); err == nil {
+			if escapesRoot(absRoot, resolved) {
+				return "", fmt.Errorf("symlink escapes root")
+			}
+			break
+		}
+		parent := filepath.Dir(check)
+		if parent == check {
+			break
+		}
+		check = parent
+	}
+	return candidate, nil
 }

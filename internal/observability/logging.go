@@ -1,11 +1,4 @@
-// Package observability provides cross-cutting structured logging used by
-// huan's release/deploy pipelines. The Logger emits JSON lines per
-// CLAUDE.md's Full-Lifecycle Observability mandate.
-//
-// Logger was previously in internal/deploy/logging.go; it was extracted into
-// its own package once release became the second consumer. The abstraction is
-// domain-agnostic (no deploy/release specifics); Report-shaped types stay in
-// their domain packages because their fields differ.
+// Package observability provides structured JSON-lines logging for pipelines.
 package observability
 
 import (
@@ -18,8 +11,7 @@ import (
 	"time"
 )
 
-// EventType enumerates the structured log event types mandated by CLAUDE.md
-// (Full-Lifecycle Observability).
+// EventType enumerates structured log event types.
 type EventType string
 
 const (
@@ -30,65 +22,39 @@ const (
 	EventPoint         EventType = "Point"
 )
 
-// Logger emits JSON-structured log lines to stderr (default). Each line has:
-//
-//	{
-//	  "timestamp": "2026-06-13T...",
-//	  "trace_id": "<invocation id>",
-//	  "span_id": "<step id within this invocation>",
-//	  "event_type": "Function_Start|Function_End|Branch|Error|Point",
-//	  "payload": { ... arbitrary fields ... }
-//	}
-//
-// The Logger keeps no state about active spans — callers pass an explicit
-// spanID per call. This avoids the implicit-global-state footguns common in
-// context-based loggers and makes the log calls grep-friendly.
-//
-// Logger is safe for concurrent use.
+// Logger emits JSON-structured log lines with trace and span correlation.
 type Logger struct {
 	traceID string
 	out     io.Writer
 	enc     *json.Encoder
 }
 
-// NewLogger returns a Logger that writes to stderr. traceID is propagated to
-// every log line for correlation; if empty, a random one is generated.
-func NewLogger(traceID string) *Logger {
-	return NewLoggerWithWriter(traceID, os.Stderr)
-}
+// NewLogger returns a Logger writing to stderr.
+func NewLogger(traceID string) *Logger { return NewLoggerWithWriter(traceID, os.Stderr) }
 
-// NewLoggerWithWriter is like NewLogger but lets tests inject a buffer.
-// traceID is auto-generated when empty, matching NewLogger's contract.
+// NewLoggerWithWriter returns a Logger writing to w, generating a traceID when empty.
 func NewLoggerWithWriter(traceID string, w io.Writer) *Logger {
 	if traceID == "" {
 		traceID = NewTraceID()
 	}
-	l := &Logger{
-		traceID: traceID,
-		out:     w,
-	}
-	l.enc = json.NewEncoder(l.out)
-	return l
+	return &Logger{traceID: traceID, out: w, enc: json.NewEncoder(w)}
 }
 
-// NewTraceID generates a random 16-byte hex-encoded id (32 chars). Exported
-// so callers can pre-generate a trace id and use it both in early-return
-// Report values and in the Logger.
+// NewTraceID generates a random 16-byte hex-encoded trace ID.
 func NewTraceID() string {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
-		// rand.Read should never fail; fall back to timestamp if it does.
 		return fmt.Sprintf("fallback-%d", time.Now().UnixNano())
 	}
 	return hex.EncodeToString(b)
 }
 
-// TraceID returns the trace id used for all lines from this logger.
+// TraceID returns the trace ID used by this logger.
 func (l *Logger) TraceID() string { return l.traceID }
 
-// Log emits one structured log line. payload may be nil.
+// Log emits one structured JSON log line.
 func (l *Logger) Log(spanID string, event EventType, payload map[string]any) {
-	entry := struct {
+	_ = l.enc.Encode(struct {
 		Timestamp string         `json:"timestamp"`
 		TraceID   string         `json:"trace_id"`
 		SpanID    string         `json:"span_id"`
@@ -100,33 +66,28 @@ func (l *Logger) Log(spanID string, event EventType, payload map[string]any) {
 		SpanID:    spanID,
 		EventType: event,
 		Payload:   payload,
-	}
-	_ = l.enc.Encode(entry)
+	})
 }
 
-// LogError is a convenience wrapper for error events.
+// LogError emits an EventError line with err included in payload.
 func (l *Logger) LogError(spanID string, err error, payload map[string]any) {
 	if payload == nil {
-		payload = make(map[string]any)
+		payload = map[string]any{}
 	}
 	payload["error"] = err.Error()
 	l.Log(spanID, EventError, payload)
 }
 
-// LogFunctionStart and LogFunctionEnd record the boundary of a logical step
-// (e.g. an HTTP API call or a sub-command phase). They return the same
-// spanID for chaining.
-//
-//	start := l.LogFunctionStart("upload-file", map[string]any{"path": p})
-//	defer l.LogFunctionEnd(start, time.Since(...), nil)
+// LogFunctionStart emits an EventFunctionStart line and returns spanID.
 func (l *Logger) LogFunctionStart(spanID string, payload map[string]any) string {
 	l.Log(spanID, EventFunctionStart, payload)
 	return spanID
 }
 
+// LogFunctionEnd emits an EventFunctionEnd line with duration_ms in payload.
 func (l *Logger) LogFunctionEnd(spanID string, duration time.Duration, payload map[string]any) {
 	if payload == nil {
-		payload = make(map[string]any)
+		payload = map[string]any{}
 	}
 	payload["duration_ms"] = duration.Milliseconds()
 	l.Log(spanID, EventFunctionEnd, payload)

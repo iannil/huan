@@ -211,18 +211,36 @@ type EnhanceOptions struct {
 	DefaultChangefreq map[string]string
 }
 
-// urlEntry represents a single <url> element in sitemap.xml.
-type urlEntry struct {
-	Loc        string  `xml:"loc"`
-	Lastmod    string  `xml:"lastmod,omitempty"`
-	Changefreq string  `xml:"changefreq,omitempty"`
-	Priority   float64 `xml:"priority,omitempty"`
+// xhtmlLink preserves <xhtml:link rel="alternate" hreflang="..." href="..."/> entries.
+type xhtmlLink struct {
+	XMLName  xml.Name
+	Rel      string `xml:"rel,attr"`
+	Hreflang string `xml:"hreflang,attr"`
+	Href     string `xml:"href,attr"`
 }
 
-// urlSet is the root element of sitemap.xml.
+// urlEntry represents a single <url> element in sitemap.xml.
+type urlEntry struct {
+	Loc        string      `xml:"loc"`
+	Lastmod    string      `xml:"lastmod,omitempty"`
+	Changefreq string      `xml:"changefreq,omitempty"`
+	Priority   float64     `xml:"priority,omitempty"`
+	Links      []xhtmlLink `xml:"http://www.w3.org/1999/xhtml link,omitempty"`
+}
+
+// urlSet is the root element parsed from sitemap.xml.
 type urlSet struct {
 	XMLName xml.Name   `xml:"urlset"`
 	URLs    []urlEntry `xml:"url"`
+}
+
+// urlSetOut is the root element marshaled back to sitemap.xml, preserving
+// standard sitemap and xhtml namespaces when present.
+type urlSetOut struct {
+	XMLName    xml.Name   `xml:"urlset"`
+	Xmlns      string     `xml:"xmlns,attr,omitempty"`
+	XmlnsXHTML string     `xml:"xmlns:xhtml,attr,omitempty"`
+	URLs       []urlEntry `xml:"url"`
 }
 
 // EnhanceSitemap reads sitemap XML, fills in missing priority/changefreq, and returns the enhanced XML.
@@ -237,6 +255,7 @@ func EnhanceSitemap(src string, opts *EnhanceOptions) string {
 	}
 
 	changed := false
+	hasXHTML := strings.Contains(src, "http://www.w3.org/1999/xhtml")
 	for i, u := range us.URLs {
 		kind := GuessKindFromURL(u.Loc)
 
@@ -255,14 +274,26 @@ func EnhanceSitemap(src string, opts *EnhanceOptions) string {
 				changed = true
 			}
 		}
+		for li := range us.URLs[i].Links {
+			hasXHTML = true
+			us.URLs[i].Links[li].XMLName = xml.Name{Local: "xhtml:link"}
+		}
 	}
 
 	if !changed {
 		return src
 	}
 
+	out := urlSetOut{URLs: us.URLs}
+	if strings.Contains(src, "sitemaps.org/schemas/sitemap/0.9") {
+		out.Xmlns = "http://www.sitemaps.org/schemas/sitemap/0.9"
+	}
+	if hasXHTML {
+		out.XmlnsXHTML = "http://www.w3.org/1999/xhtml"
+	}
+
 	// Re-marshal with nice formatting
-	output, err := xml.MarshalIndent(us, "", "  ")
+	output, err := xml.MarshalIndent(out, "", "  ")
 	if err != nil {
 		return src
 	}

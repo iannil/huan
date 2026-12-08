@@ -12,227 +12,142 @@ import (
 // Context is what a shortcode handler receives.
 type Context struct {
 	Params map[string]string
-	Inner  string // content between {{< x >}}...{{< /x >}}
+	Inner  string
 	Args   []string
 	Page   *content.Page
 	Site   *content.Site
 }
 
-// Handler is a function that renders a shortcode.
+// Handler renders a shortcode invocation.
 type Handler func(ctx *Context) (string, error)
 
-// Registry holds all registered shortcode handlers.
-type Registry struct {
-	handlers map[string]Handler
-}
+// Registry holds registered shortcode handlers.
+type Registry struct{ handlers map[string]Handler }
 
-// NewRegistry creates a new shortcode registry with built-in shortcodes registered.
+// NewRegistry creates a Registry preloaded with built-in shortcodes.
 func NewRegistry() *Registry {
-	r := &Registry{handlers: map[string]Handler{}}
-	r.registerBuiltins()
+	r := &Registry{handlers: map[string]Handler{"audio": AudioHandler, "img": ImgHandler}}
 	return r
 }
 
 // Register adds or replaces a shortcode handler.
-func (r *Registry) Register(name string, handler Handler) {
-	r.handlers[name] = handler
-}
+func (r *Registry) Register(name string, handler Handler) { r.handlers[name] = handler }
 
 // Has reports whether a shortcode is registered.
-func (r *Registry) Has(name string) bool {
-	_, ok := r.handlers[name]
-	return ok
+func (r *Registry) Has(name string) bool { _, ok := r.handlers[name]; return ok }
+
+// AudioHandler implements {{< audio src="..." title="..." >}}.
+func AudioHandler(ctx *Context) (string, error) {
+	src, title := ctx.Params["src"], ctx.Params["title"]
+	var titleHTML string
+	if title != "" {
+		titleHTML = fmt.Sprintf(`<p class="audio-title">%s</p>`, title)
+	}
+	return fmt.Sprintf(`<div class="audio-player">%s<audio controls preload="metadata">`+
+		`<source src="%s" type="audio/mpeg"><source src="%s" type="audio/ogg"><source src="%s" type="audio/wav">`+
+		`您的浏览器不支持音频播放。</audio></div>`, titleHTML, src, src, src), nil
 }
 
-// registerBuiltins registers the built-in shortcodes used by the site.
-func (r *Registry) registerBuiltins() {
-	r.Register("audio", AudioHandler)
-	r.Register("img", ImgHandler)
+// ImgHandler implements {{< img src="..." title="..." >}}.
+func ImgHandler(ctx *Context) (string, error) {
+	src, title := ctx.Params["src"], ctx.Params["title"]
+	return fmt.Sprintf(`<div class="fancybox"><a data-fancybox="gallery" href="%s" data-caption="%s"><img src="%s" /></a></div>`, src, title, src), nil
 }
 
-// shortcodeRe matches Hugo shortcode invocations:
-//   {{< name args >}}           - inline, no body
-//   {{< name args >}}...{{< /name >}}  - block, with body
-//   {{% name args %}}           - inline, processed as markdown
-var shortcodeOpenRe = regexp.MustCompile(`\{\{[<%]\s*(\w+)([^>/%]*?)[>/%]\s*\}\}`)
-var shortcodeCloseRe = regexp.MustCompile(`\{\{[<%]\s*/(\w+)\s*[>/%]\s*\}\}`)
+var shortcodeOpenRe = regexp.MustCompile(`\{\{[<%]\s*(\w+)((?:[^}%>]|%[^}]|>[^}])*?)[>%]\s*\}\}`)
 
-// Expand processes all shortcodes in the given markdown body.
-// It handles both inline (self-closing) and block (with inner content) forms.
-// Unknown shortcodes are left in place untouched.
+// Expand processes all block and inline shortcodes in body, leaving unknown ones untouched.
 func (r *Registry) Expand(body string, page *content.Page, site *content.Site) (string, error) {
 	if !strings.Contains(body, "{{") {
 		return body, nil
 	}
-
-	// Process block shortcodes first (those with matching close tags)
-	result, err := r.expandBlock(body, page, site)
+	res, err := r.expandPass(body, page, site, true)
 	if err != nil {
 		return "", err
 	}
-
-	// Then process remaining inline shortcodes
-	result, err = r.expandInline(result, page, site)
-	if err != nil {
-		return "", err
-	}
-
-	return result, nil
+	return r.expandPass(res, page, site, false)
 }
 
-// expandBlock handles shortcodes with open/close tags: {{< name >}}...{{< /name >}}
-func (r *Registry) expandBlock(body string, page *content.Page, site *content.Site) (string, error) {
-	// Loop until no more block shortcodes are found
-	for {
-		loc := shortcodeOpenRe.FindStringSubmatchIndex(body)
-		if loc == nil {
+func (r *Registry) expandPass(body string, page *content.Page, site *content.Site, block bool) (string, error) {
+	for pos := 0; pos < len(body); {
+		rel := shortcodeOpenRe.FindStringSubmatchIndex(body[pos:])
+		if rel == nil {
 			break
 		}
-
-		name := body[loc[2]:loc[3]]
-
-		// Find matching close tag
-		closePattern := fmt.Sprintf(`\{\{[<%%]\s*/%s\s*[>/%%]\s*\}\}`, regexp.QuoteMeta(name))
-		closeRe, err := regexp.Compile(closePattern)
-		if err != nil {
-			return "", err
+		openStart, openEnd := pos+rel[0], pos+rel[1]
+		name := body[pos+rel[2] : pos+rel[3]]
+		argsStr := strings.TrimSpace(body[pos+rel[4] : pos+rel[5]])
+		endIdx, inner := openEnd, ""
+		if block {
+			closeRe, err := regexp.Compile(fmt.Sprintf(`\{\{[<%%]\s*/%s\s*[>%%]\s*\}\}`, regexp.QuoteMeta(name)))
+			if err != nil {
+				return "", err
+			}
+			cLoc := closeRe.FindStringIndex(body[openEnd:])
+			if cLoc == nil {
+				pos = openEnd
+				continue
+			}
+			inner = body[openEnd : openEnd+cLoc[0]]
+			endIdx = openEnd + cLoc[1]
+		} else if strings.HasPrefix(name, "/") {
+			pos = openEnd
+			continue
 		}
-
-		closeLoc := closeRe.FindStringIndex(body[loc[1]:])
-		if closeLoc == nil {
-			// No close tag, treat as inline - skip
-			break
-		}
-
-		openStart := loc[0]
-		openEnd := loc[1]
-		closeStart := loc[1] + closeLoc[0]
-		closeEnd := loc[1] + closeLoc[1]
-
-		inner := body[openEnd:closeStart]
-
-		// Parse args from open tag
-		argsStr := strings.TrimSpace(body[loc[4]:loc[5]])
-		params := parseParams(argsStr)
-
 		handler, ok := r.handlers[name]
 		if !ok {
-			// Unknown shortcode, leave it
-			break
+			pos = endIdx
+			continue
 		}
-
-		output, err := handler(&Context{
-			Params: params,
-			Inner:  inner,
-			Page:   page,
-			Site:   site,
-		})
+		out, err := handler(&Context{Params: parseParams(argsStr), Inner: inner, Page: page, Site: site})
 		if err != nil {
 			return "", fmt.Errorf("shortcode %s: %w", name, err)
 		}
-
-		body = body[:openStart] + output + body[closeEnd:]
+		body = body[:openStart] + out + body[endIdx:]
+		pos = openStart + len(out)
 	}
-
 	return body, nil
 }
 
-// expandInline handles self-closing shortcodes: {{< name args >}}
-func (r *Registry) expandInline(body string, page *content.Page, site *content.Site) (string, error) {
-	for {
-		loc := shortcodeOpenRe.FindStringSubmatchIndex(body)
-		if loc == nil {
-			break
-		}
-
-		name := body[loc[2]:loc[3]]
-
-		// Skip if this is actually a close tag (caught by regex)
-		if strings.HasPrefix(body[loc[2]:loc[3]], "/") {
-			break
-		}
-
-		openStart := loc[0]
-		openEnd := loc[1]
-
-		handler, ok := r.handlers[name]
-		if !ok {
-			// Unknown shortcode, leave it untouched and break
-			break
-		}
-
-		argsStr := strings.TrimSpace(body[loc[4]:loc[5]])
-		params := parseParams(argsStr)
-
-		output, err := handler(&Context{
-			Params: params,
-			Page:   page,
-			Site:   site,
-		})
-		if err != nil {
-			return "", fmt.Errorf("shortcode %s: %w", name, err)
-		}
-
-		body = body[:openStart] + output + body[openEnd:]
-	}
-
-	return body, nil
-}
-
-// parseParams parses shortcode arguments into a key=value map.
-// Supports both named (key="value") and positional args.
-// Positional args are stored under keys "0", "1", etc.
 func parseParams(s string) map[string]string {
-	if s == "" {
-		return map[string]string{}
-	}
-
 	params := map[string]string{}
+	if s == "" {
+		return params
+	}
 	pos := 0
-
-	// Tokenize, respecting quotes
-	tokens := tokenizeArgs(s)
-	for _, tok := range tokens {
-		if idx := strings.Index(tok, "="); idx >= 0 {
-			key := strings.TrimSpace(tok[:idx])
-			val := strings.Trim(strings.TrimSpace(tok[idx+1:]), `"'`)
-			params[key] = val
+	for _, tok := range tokenizeArgs(s) {
+		if k, v, ok := strings.Cut(tok, "="); ok {
+			params[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), `"'`)
 		} else {
 			params[fmt.Sprintf("%d", pos)] = strings.Trim(tok, `"'`)
 			pos++
 		}
 	}
-
 	return params
 }
 
-// tokenizeArgs splits an args string into key="value" or positional tokens,
-// respecting double-quoted values.
 func tokenizeArgs(s string) []string {
 	var tokens []string
-	var current strings.Builder
+	var cur strings.Builder
 	inQuote := false
-
 	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch c {
+		switch c := s[i]; c {
 		case '"':
 			inQuote = !inQuote
-			current.WriteByte(c)
+			cur.WriteByte(c)
 		case ' ', '\t':
 			if inQuote {
-				current.WriteByte(c)
-			} else if current.Len() > 0 {
-				tokens = append(tokens, current.String())
-				current.Reset()
+				cur.WriteByte(c)
+			} else if cur.Len() > 0 {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
 			}
 		default:
-			current.WriteByte(c)
+			cur.WriteByte(c)
 		}
 	}
-	if current.Len() > 0 {
-		tokens = append(tokens, current.String())
+	if cur.Len() > 0 {
+		tokens = append(tokens, cur.String())
 	}
-
 	return tokens
 }

@@ -29,7 +29,7 @@ func TestBuildTaxonomyContext_RegularPagesAreTermPages(t *testing.T) {
 	lookup := map[*content.Page]*tmpl.Context{alphaPage: alphaCtx, betaPage: betaCtx}
 
 	site := &content.Site{
-		Pages:     []*content.Page{alphaPage, betaPage},
+		Pages: []*content.Page{alphaPage, betaPage},
 		Taxonomies: map[string]content.Taxonomy{
 			"tags": {
 				"alpha": {alphaPage},

@@ -1,272 +1,392 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
+	"runtime/pprof"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/iannil/huan/internal/build"
-	"github.com/iannil/huan/internal/build/snapshot"
 	"github.com/iannil/huan/internal/config"
+	"github.com/iannil/huan/internal/daemon"
+	"github.com/iannil/huan/internal/deploy"
+	"github.com/iannil/huan/internal/image"
+	"github.com/iannil/huan/internal/observability"
 	"github.com/iannil/huan/internal/plugin"
+	"github.com/iannil/huan/internal/release"
 	"github.com/iannil/huan/internal/theme"
+	"github.com/iannil/huan/internal/version"
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 )
 
-var sourceDir string
-
-var rootCmd = &cobra.Command{
-	Use:   "huan",
-	Short: "A static site generator",
-	Long:  "huan is a static site generator written in Go for file-based content publishing.",
-}
+var (
+	sourceDir string
+	rootCmd   = &cobra.Command{
+		Use:   "huan",
+		Short: "A static site generator",
+		Long:  "huan is a static site generator written in Go for file-based content publishing.",
+	}
+	daemonCmd = newCmd("daemon", "Start the production content server", nil, func(cmd *cobra.Command, _ []string) error {
+		fmt.Println("huan daemon: starting (v0.6.0) ...")
+		cfg, err := config.Load(sourceDir)
+		if err != nil {
+			return fmt.Errorf("daemon: load config: %w", err)
+		}
+		disablePlugin := flagBool(cmd, "disable-plugin")
+		var reg *plugin.Registry
+		if !disablePlugin {
+			if reg, err = newPluginRegistry(cfg, sourceDir, ""); err != nil {
+				return fmt.Errorf("daemon: register compiled plugins: %w", err)
+			}
+		}
+		return daemon.Run(daemon.Options{
+			SourceDir: sourceDir, ConfigPath: flagStr(cmd, "config"), Port: flagStr(cmd, "port"),
+			Bind: flagStr(cmd, "bind"), TLSCert: flagStr(cmd, "tls-cert"), TLSKey: flagStr(cmd, "tls-key"),
+			Systemd: flagBool(cmd, "systemd"), BuildDrafts: flagBool(cmd, "buildDrafts"),
+			PluginDir: flagStr(cmd, "plugin-dir"), DisablePlugin: disablePlugin,
+			PluginRegistry: reg, ThemeManager: initThemeManager(cfg, reg, cmd.ErrOrStderr()),
+		})
+	})
+)
 
 func init() {
 	rootCmd.PersistentFlags().StringVarP(&sourceDir, "source", "s", ".", "source directory containing huan.yaml and content/")
-}
-
-// newBuildCmd returns the `build` command with all of its flags.
-func newBuildCmd() *cobra.Command {
-	buildCmd := &cobra.Command{
-		Use:   "build",
-		Short: "Build the site",
-		RunE:  runBuild,
-	}
-	addBuildCacheFlags(buildCmd)
-	addBuildVerifyFlags(buildCmd)
-	buildCmd.Flags().BoolP("buildDrafts", "D", false, "include draft content")
-	buildCmd.Flags().BoolP("buildFuture", "F", false, "include content with publishDate in the future")
-	buildCmd.Flags().BoolP("buildExpired", "E", false, "include expired content")
-	buildCmd.Flags().StringP("destination", "d", "", "filesystem path to write files to (overrides publishDir)")
-	buildCmd.Flags().StringP("baseURL", "b", "", "hostname to the root (overrides baseURL)")
-	buildCmd.Flags().Bool("timings", false, "report build stage durations")
-	buildCmd.Flags().Bool("minify", false, "minify output (overrides config)")
-	buildCmd.Flags().String("plugins", "", "path to plugins directory (overrides sourceDir/plugins/)")
-	return buildCmd
+	rootCmd.AddCommand(devCmd, daemonCmd)
+	f := daemonCmd.Flags()
+	f.String("port", "8080", "HTTP listen port")
+	f.String("bind", "0.0.0.0", "interface to bind")
+	f.String("config", "", "daemon config file path (daemon.yaml)")
+	f.String("tls-cert", "", "TLS certificate path")
+	f.String("tls-key", "", "TLS private key path")
+	f.Bool("systemd", false, "enable systemd notify integration")
+	f.BoolP("buildDrafts", "D", false, "include draft content")
+	f.String("plugin-dir", "", "plugin directory (default: <sourceDir>/plugins)")
+	f.Bool("disable-plugin", false, "disable plugin loading")
 }
 
 func main() {
-	buildCmd := newBuildCmd()
-
-	// serveCmd is the deprecated alias for devCmd.
-	// Kept for backward compatibility; removed in the next major version.
-	serveCmd := &cobra.Command{
-		Use:        "serve",
-		Short:      "DEPRECATED: use 'huan dev' instead",
-		Hidden:     true,
-		Deprecated: "use 'huan dev' instead",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return runDev(cmd, args)
-		},
-	}
-
+	serveCmd := &cobra.Command{Use: "serve", Short: "DEPRECATED: use 'huan dev' instead", Hidden: true, Deprecated: "use 'huan dev' instead", RunE: runDev}
 	serveCmd.Flags().AddFlagSet(devCmd.Flags())
-
-	rootCmd.AddCommand(buildCmd, serveCmd, newDeployCmd(), newPluginCmd(), newReleaseCmd(), newVersionCmd(), newEnvCmd(), newConfigCmd(), newListCmd(), newNewCmd(), newSyncCmd(), newTocCmd(), newExportCmd(), newThemeCmd())
-
+	rootCmd.AddCommand(
+		newBuildCmd(), serveCmd, newDeployCmd(), newPluginCmd(), newReleaseCmd(),
+		newVersionCmd(), newEnvCmd(), newConfigCmd(), newListCmd(), newNewCmd(),
+		newSyncCmd(), newTocCmd(), newExportCmd(), newThemeCmd(),
+	)
 	if err := rootCmd.Execute(); err != nil {
 		os.Exit(1)
 	}
 }
 
-func runBuild(cmd *cobra.Command, args []string) (buildErr error) {
-	stopProfile := startCPUProfile()
-	defer stopProfile()
-	// Build is a short-lived batch process: a higher GC target trades peak
-	// memory (~600MB -> ~900MB on a 2.7k-page bilingual site) for roughly
-	// 10% less wall time, measured by alternating GOGC=100/200/400 runs.
-	// An explicit GOGC from the environment always wins.
-	if os.Getenv("GOGC") == "" {
-		debug.SetGCPercent(200)
-	}
-	timings := commandTimings(cmd)
-	start := time.Now()
-	defer func() { reportTimings(cmd, timings, "build total", start, buildErr) }()
-	// --known-instability files are validated before anything is built.
-	verify, err := parseVerifyRequest(cmd)
-	if err != nil {
-		return err
-	}
-	env, err := prepareSiteBuild(cmd, timings, sourceDir)
-	if err != nil {
-		return err
-	}
-	if err := runPrimaryBuild(cmd, timings, env); err != nil {
-		return err
-	}
-	if verify == nil {
+func newCmd(use, short string, args cobra.PositionalArgs, run func(*cobra.Command, []string) error, subs ...*cobra.Command) *cobra.Command {
+	c := &cobra.Command{Use: use, Short: short, Args: args, RunE: run}
+	c.AddCommand(subs...)
+	return c
+}
+
+func runServe(cmd *cobra.Command, args []string) error {
+	fmt.Println("WARNING: 'huan serve' is deprecated, use 'huan dev' instead")
+	return runDev(cmd, args)
+}
+
+func newVersionCmd() *cobra.Command {
+	return newCmd("version", "Display version", nil, func(*cobra.Command, []string) error {
+		fmt.Printf("huan %s\n", version.StringWithVCS())
 		return nil
-	}
-	// The snapshot session is finished and the markdown cache closed by now.
-	return timings.Measure("cli", "verify", func() error { return runBuildVerify(cmd, env, verify) })
-}
-
-// siteBuildEnv is what every build of one `build` run shares: the loaded
-// config, the parsed flags, the plugin registry and the theme manager. The
-// normal build and the --verify clean build both run from it.
-type siteBuildEnv struct {
-	cfg               *config.Config
-	sourceDir         string
-	outputDir         string // publish dir of the normal build
-	includeDrafts     bool
-	includeFuture     bool
-	includeExpired    bool
-	baseURLOverride   string
-	minifyOverride    *bool
-	pluginsDir        string // --plugins value; "" means <source>/plugins
-	reg               *plugin.Registry
-	themeMgr          *theme.Manager
-	parallelLanguages bool
-}
-
-// siteBuildRun is what differs between the normal build and the --verify
-// clean build.
-type siteBuildRun struct {
-	outputDir     string
-	timings       *build.Timings
-	markdownCache *build.MarkdownCache
-	logf          func(format string, args ...any)
-	summary       io.Writer // receives the multi-language summary line
-	session       *snapshot.Session
-}
-
-// prepareSiteBuild loads the config of source, reads the build flags and
-// prepares the plugin registry and the theme manager.
-func prepareSiteBuild(cmd *cobra.Command, timings *build.Timings, source string) (*siteBuildEnv, error) {
-	var cfg *config.Config
-	err := timings.Measure("cli", "config preparation", func() error {
-		var err error
-		cfg, err = config.Load(source)
-		return err
 	})
-	if err != nil {
-		return nil, fmt.Errorf("load config: %w", err)
-	}
+}
 
-	env := &siteBuildEnv{cfg: cfg, sourceDir: source}
-	env.outputDir = filepath.Join(source, cfg.PublishDir)
-	if dest, _ := cmd.Flags().GetString("destination"); dest != "" {
-		env.outputDir = dest
-	}
-
-	env.includeDrafts, _ = cmd.Flags().GetBool("buildDrafts")
-	env.includeFuture, _ = cmd.Flags().GetBool("buildFuture")
-	env.includeExpired, _ = cmd.Flags().GetBool("buildExpired")
-
-	if cmd.Flags().Changed("minify") {
-		m, _ := cmd.Flags().GetBool("minify")
-		env.minifyOverride = &m
-	}
-
-	if bu, _ := cmd.Flags().GetString("baseURL"); bu != "" {
-		env.baseURLOverride = bu
-	}
-
-	// Create plugin registry and theme manager
-	env.pluginsDir, _ = cmd.Flags().GetString("plugins")
-	_ = timings.Measure("cli", "registry + theme preparation", func() error {
-		env.reg, _ = newPluginRegistry(cfg, source, env.pluginsDir)
-		env.themeMgr = theme.NewManager(env.reg)
-		if cfg.Theme != "" {
-			if err := env.themeMgr.Activate(cfg.Theme); err != nil {
-				fmt.Fprintf(os.Stderr, "huan: theme activate %q: %v\n", cfg.Theme, err)
+func newEnvCmd() *cobra.Command {
+	return newCmd("env", "Display version and environment info", nil, func(*cobra.Command, []string) error {
+		fmt.Printf("huan %s\n", version.StringWithVCS())
+		if vcs := version.VCS(); vcs.Available {
+			fmt.Printf("vcs %s %s %s\n", vcs.SHA, vcs.CommitTime, map[bool]string{false: "clean", true: "dirty"}[vcs.Dirty])
+		} else {
+			fmt.Println("vcs (unavailable)")
+		}
+		fmt.Printf("go %s\nplatform %s/%s\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
+		if info, ok := debug.ReadBuildInfo(); ok {
+			for _, mod := range info.Deps {
+				fmt.Printf("dep %s %s\n", mod.Path, mod.Version)
 			}
 		}
-
 		return nil
 	})
-
-	env.parallelLanguages = os.Getenv("HUAN_PARALLEL_LANGS") == "1"
-	return env, nil
 }
 
-// runPrimaryBuild is the normal build into env.outputDir, with the snapshot
-// session and the markdown cache. Both are finished by its deferred calls,
-// so they are done when it returns.
-func runPrimaryBuild(cmd *cobra.Command, timings *build.Timings, env *siteBuildEnv) (buildErr error) {
-	var snap *buildSnapshot
-	if env.reg != nil {
-		snap = startBuildSnapshot(cmd, timings, buildSnapshotInput{
-			cfg:        env.cfg,
-			reg:        env.reg,
-			themeMgr:   env.themeMgr,
-			pluginsDir: env.pluginsDir,
-			sourceDir:  env.sourceDir,
-			outputDir:  env.outputDir,
-			params:     buildSnapshotParams(env.includeDrafts, env.includeFuture, env.includeExpired, env.baseURLOverride, env.minifyOverride),
-			parallel:   env.cfg.IsMultiLanguage() && env.parallelLanguages,
-		})
-	}
-	// Runs after the image pipeline on every return path, with its result,
-	// and on a panic.
-	defer finishSnapshot(snap, &buildErr)
-
-	markdownCache := commandMarkdownCache(cmd, timings)
-	defer func() { pruneCommandCache(cmd, markdownCache, timings); markdownCache.Close() }()
-
-	return runSiteBuild(env, siteBuildRun{
-		outputDir:     env.outputDir,
-		timings:       timings,
-		markdownCache: markdownCache,
-		logf:          func(format string, args ...any) { fmt.Fprintf(cmd.OutOrStdout(), format, args...) },
-		summary:       os.Stdout,
-		session:       snap.Session(),
-	})
-}
-
-// buildOptions is the build.Options of one build of env.
-func (env *siteBuildEnv) buildOptions(run siteBuildRun) build.Options {
-	opts := build.Options{
-		Timings:         run.timings,
-		MarkdownCache:   run.markdownCache,
-		Logf:            run.logf,
-		SourceDir:       env.sourceDir,
-		OutputDir:       run.outputDir,
-		IncludeDrafts:   env.includeDrafts,
-		IncludeFuture:   env.includeFuture,
-		IncludeExpired:  env.includeExpired,
-		BaseURLOverride: env.baseURLOverride,
-		MinifyOverride:  env.minifyOverride,
-		PluginRegistry:  env.reg,
-		ThemeManager:    env.themeMgr,
-		Snapshot:        run.session,
-	}
-	if env.cfg.IsMultiLanguage() {
-		opts.ParallelLanguages = env.parallelLanguages
-	}
-	return opts
-}
-
-// runSiteBuild builds env into run.outputDir and then runs the image
-// pipeline on it.
-func runSiteBuild(env *siteBuildEnv, run siteBuildRun) error {
-	imagePipeline := func() error { return runImagePipeline(env.sourceDir, run.outputDir, env.reg) }
-	opts := env.buildOptions(run)
-
-	// Multi-language dispatch: when huan.yaml declares a languages: block,
-	// route through BuildMultiSite which renders each language under its
-	// baseURL prefix. Single-language configs use the existing BuildSite path.
-	if env.cfg.IsMultiLanguage() {
-		multiResult, err := build.BuildMultiSite(opts)
+func newConfigCmd() *cobra.Command {
+	return newCmd("config", "Display project configuration", nil, func(*cobra.Command, []string) error {
+		cfg, err := config.Load(sourceDir)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintln(run.summary, build.SummarizeMultiSite(multiResult))
-
-		// Run image pipeline after build if configured
-		if err := run.timings.Measure("cli", "image processing", imagePipeline); err != nil {
-			return fmt.Errorf("after build: %w", err)
+		out, err := yaml.Marshal(cfg)
+		if err != nil {
+			return fmt.Errorf("marshal config: %w", err)
 		}
+		fmt.Print(string(out))
+		return nil
+	})
+}
+
+func newDeployCmd() *cobra.Command {
+	cf := newCmd("cloudflare [target]", "Deploy via Cloudflare (Pages in PR1; R2 in PR2; Worker in PR3)", cobra.MaximumNArgs(1), func(cmd *cobra.Command, args []string) error {
+		cfg, err := config.Load(sourceDir)
+		if err != nil {
+			return fmt.Errorf("load config: %w", err)
+		}
+		target, outputDir := "pages", filepath.Join(sourceDir, cfg.PublishDir)
+		if len(args) > 0 {
+			target = args[0]
+		}
+		if flagBool(cmd, "build") {
+			if _, err := build.BuildSite(build.Options{SourceDir: sourceDir, OutputDir: outputDir}); err != nil {
+				return fmt.Errorf("build: %w", err)
+			}
+		}
+		deployer, err := findCapabilityPlugin[deploy.Deployer](cfg, flagStr(cmd, "plugin-dir"), "deploy.Deployer", "deployer", "a deployer")
+		if err != nil {
+			return err
+		}
+		concurrency := flagInt(cmd, "concurrency")
+		if concurrency <= 0 {
+			concurrency = min(runtime.GOMAXPROCS(0), 8)
+		}
+		r, err := deployer.Deploy(context.Background(), deploy.Options{
+			SourceDir: sourceDir, OutputDir: outputDir, Targets: []string{target},
+			DryRun: flagBool(cmd, "dry-run"), Concurrency: concurrency,
+			Pages: &deploy.PagesOptions{Branch: flagStr(cmd, "branch"), CommitSHA: flagStr(cmd, "commit-sha"), CommitMessage: flagStr(cmd, "commit-message")},
+			R2:    &deploy.R2Options{Prune: flagBool(cmd, "prune")},
+		})
+		if r != nil {
+			fmt.Printf("deploy target=%s trace_id=%s\n  attempted=%d succeeded=%d skipped=%d failed=%d duration_ms=%d\n",
+				r.Target, r.TraceID, r.Attempted, r.Succeeded, r.Skipped, r.Failed, r.DurationMs)
+			if len(r.Failures) > 0 {
+				fmt.Printf("  failures (%d):\n", len(r.Failures))
+				for _, f := range r.Failures {
+					fmt.Printf("    %s [%s]: %s\n", f.Path, f.Stage, f.Error)
+				}
+			}
+		}
+		return err
+	})
+	f := cf.Flags()
+	f.Bool("build", false, "build the site before deploying")
+	f.Bool("dry-run", false, "compute manifests but do not perform network calls")
+	f.String("branch", "", "override yaml pages.branch (use 'preview' for CF Pages preview deployment)")
+	f.Int("concurrency", 0, "max CPU-bound goroutines for hashing/base64 (0 = min(GOMAXPROCS, 8))")
+	f.String("commit-sha", "", "commit SHA to attach to the deployment (default: git HEAD)")
+	f.String("commit-message", "", "commit message to attach (default: git log -1)")
+	f.Bool("prune", false, "(r2 only) delete remote objects under your configured to: prefixes that are not in local sync set")
+	f.String("plugin-dir", "", "directory containing .so plugin files (default: <source>/plugins)")
+	return newCmd("deploy", "Deploy the site to a remote target", nil, nil, cf)
+}
+
+func newReleaseCmd() *cobra.Command {
+	cmd := newCmd("release", "Cross-compile huan and package release artifacts", nil, func(cmd *cobra.Command, _ []string) error {
+		targets, err := parseTargetsFlag(flagStr(cmd, "targets"))
+		if err != nil {
+			return fmt.Errorf("--targets: %w", err)
+		}
+		ver := version.String()
+		if err := release.ValidateVersion(ver); err != nil {
+			return fmt.Errorf("VERSION file: %w", err)
+		}
+		outDir := fallback(flagStr(cmd, "out-dir"), filepath.Join(sourceDir, "release", ver))
+		traceID := observability.NewTraceID()
+		logger := observability.NewLogger(traceID)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		r, err := release.Release(ctx, release.Options{
+			Version: ver, OutDir: outDir, Targets: targets, SourceDir: sourceDir,
+			DryRun: flagBool(cmd, "dry-run"), TraceID: traceID,
+		}, &release.GoBuildBuilder{SourceDir: sourceDir, Logger: logger}, logger)
+		if r != nil {
+			status := map[bool]string{false: "ok", true: "partial"}[len(r.Failures) > 0]
+			if r.DryRun {
+				status = "dry-run"
+			}
+			fmt.Printf("release version=%s trace_id=%s status=%s\n  artifacts=%d failures=%d duration_ms=%d\n",
+				r.Version, r.TraceID, status, len(r.Artifacts), len(r.Failures), r.DurationMs)
+			if r.GitSHA != "" {
+				fmt.Printf("  git_sha=%s%s go=%s\n", r.GitSHA, map[bool]string{true: " (dirty)"}[r.GitDirty], r.GoVersion)
+			}
+			if !r.DryRun {
+				fmt.Printf("  out_dir=%s\n", r.OutDir)
+			}
+			for _, a := range r.Artifacts {
+				fmt.Printf("  artifact %s sha256=%s size=%d\n", a.Name, a.SHA256, a.Size)
+			}
+			for _, fl := range r.Failures {
+				fmt.Printf("  failure target=%s phase=%s error=%s\n", fl.Target, fl.Phase, fl.Error)
+			}
+			_ = json.NewEncoder(os.Stderr).Encode(r)
+		}
+		return err
+	})
+	f := cmd.Flags()
+	f.String("targets", "all", "comma-separated GOOS/GOARCH list, 'all' for the 5 standard targets, or 'current' for the host platform")
+	f.Bool("dry-run", false, "build into a temp dir, write nothing to /release/, delete temp at the end")
+	f.String("out-dir", "", "override the output directory (default: <sourceDir>/release/<version>/)")
+	return cmd
+}
+
+func parseTargetsFlag(flag string) ([]release.Target, error) {
+	switch flag {
+	case "all":
+		return release.StandardTargets, nil
+	case "current":
+		return []release.Target{release.HostTarget()}, nil
+	case "":
+		return nil, fmt.Errorf("empty targets flag")
+	}
+	var out []release.Target
+	for _, p := range strings.Split(flag, ",") {
+		if p = strings.TrimSpace(p); p == "" {
+			continue
+		}
+		goos, arch, ok := strings.Cut(p, "/")
+		if !ok || goos == "" || arch == "" {
+			return nil, fmt.Errorf("invalid target %q (expected os/arch like darwin/arm64)", p)
+		}
+		out = append(out, release.Target{OS: goos, Arch: arch})
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no targets parsed from %q", flag)
+	}
+	return out, nil
+}
+
+func startCPUProfile() func() {
+	if p := os.Getenv("HUAN_CPUPROFILE"); p != "" {
+		f, err := os.Create(p)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cpuprofile: %v\n", err)
+		} else if err := pprof.StartCPUProfile(f); err != nil {
+			fmt.Fprintf(os.Stderr, "cpuprofile: %v\n", err)
+			_ = f.Close()
+		} else {
+			return func() { pprof.StopCPUProfile(); _ = f.Close() }
+		}
+	}
+	return func() {}
+}
+
+func commandTimings(cmd *cobra.Command) *build.Timings {
+	if flagBool(cmd, "timings") {
+		return build.NewTimings()
+	}
+	return nil
+}
+
+func reportTimings(cmd *cobra.Command, c *build.Timings, stage string, start time.Time, err error) {
+	c.Record("cli", stage, time.Since(start), err != nil)
+	c.Report(func(format string, args ...any) { fmt.Fprintf(cmd.OutOrStdout(), format, args...) })
+}
+
+func runImagePipeline(sourceDir, outputDir string, registry *plugin.Registry) error {
+	if registry == nil {
 		return nil
 	}
+	return image.RunProcessors(outputDir, sourceDir, registry)
+}
 
-	if _, err := build.BuildSite(opts); err != nil {
+func flagStr(cmd *cobra.Command, name string) string { v, _ := cmd.Flags().GetString(name); return v }
+func flagBool(cmd *cobra.Command, name string) bool  { v, _ := cmd.Flags().GetBool(name); return v }
+func flagInt(cmd *cobra.Command, name string) int    { v, _ := cmd.Flags().GetInt(name); return v }
+
+func fallback(v, def string) string {
+	if v != "" {
+		return v
+	}
+	return def
+}
+
+func resolvePath(base, p string) string {
+	if filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Join(base, p)
+}
+
+func cmdCtx(cmd *cobra.Command) context.Context {
+	if ctx := cmd.Context(); ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+func withRegistry(fn func(*config.Config, *plugin.Registry, []string) error) func(*cobra.Command, []string) error {
+	return func(_ *cobra.Command, args []string) error {
+		cfg, err := config.Load(sourceDir)
+		if err != nil {
+			return fmt.Errorf("load config: %w", err)
+		}
+		reg, err := newPluginRegistry(cfg, sourceDir, "")
+		if err != nil {
+			return fmt.Errorf("plugin registry: %w", err)
+		}
+		return fn(cfg, reg, args)
+	}
+}
+
+func initThemeManager(cfg *config.Config, reg *plugin.Registry, errOut io.Writer) *theme.Manager {
+	mgr := theme.NewManager(reg)
+	if cfg.Theme != "" {
+		if err := mgr.Activate(cfg.Theme); err != nil {
+			fmt.Fprintf(errOut, "huan: theme activate %q: %v\n", cfg.Theme, err)
+		}
+	}
+	return mgr
+}
+
+func findCapabilityPlugin[T any](cfg *config.Config, pluginDir, capName, role, articleRole string) (T, error) {
+	var zero T
+	reg, err := newPluginRegistry(cfg, sourceDir, "")
+	if err != nil {
+		return zero, fmt.Errorf("plugin registry: %w", err)
+	}
+	found := plugin.Find[T](reg)
+	if len(found) == 0 {
+		loadConfiguredPlugins(reg, fallback(pluginDir, plugin.DirFromSource(sourceDir)), sourceDir, cfg.Plugins)
+		found = plugin.Find[T](reg)
+	}
+	if len(found) == 0 {
+		if hint := diagnoseCapabilityGap(reg, capName); hint != "" {
+			return zero, fmt.Errorf("no %s plugin available: %s", role, hint)
+		}
+		return zero, fmt.Errorf("no %s plugin available (declare %s plugin under huan.yaml plugins)", role, articleRole)
+	}
+	return found[0], nil
+}
+
+func executeSiteBuild(cfg *config.Config, opts build.Options, summary io.Writer, imgRegFn func() *plugin.Registry, imgErrPrefix string) error {
+	if cfg.IsMultiLanguage() {
+		res, err := build.BuildMultiSite(opts)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(summary, build.SummarizeMultiSite(res))
+	} else if _, err := build.BuildSite(opts); err != nil {
 		return err
 	}
-
-	// Run image pipeline after build if configured
-	return run.timings.Measure("cli", "image processing", imagePipeline)
+	imgReg := imgRegFn()
+	if err := opts.Timings.Measure("cli", "image processing", func() error {
+		return runImagePipeline(opts.SourceDir, opts.OutputDir, imgReg)
+	}); err != nil {
+		if imgErrPrefix != "" {
+			return fmt.Errorf("%s: %w", imgErrPrefix, err)
+		}
+		return err
+	}
+	return nil
 }

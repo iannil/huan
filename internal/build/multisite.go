@@ -16,17 +16,9 @@ import (
 	"github.com/iannil/huan/internal/content"
 )
 
-// MultiSiteResult aggregates per-language build results. Returned by
-// BuildMultiSite when huan.yaml declares more than one language under the
-// `languages:` block (see docs/adr/0007-i18n-build-system.md).
+// MultiSiteResult aggregates per-language build results.
 type MultiSiteResult struct {
-	// PerLanguage holds the build result for each configured language, with
-	// the default language first, then the rest in weight-ascending then
-	// code-alphabetical order (matches config.SortedLanguages(), with the
-	// default hoisted to the front).
-	PerLanguage []LanguageBuildResult
-
-	// TotalDuration is the wall-clock time of the entire multi-language build.
+	PerLanguage   []LanguageBuildResult
 	TotalDuration time.Duration
 }
 
@@ -36,174 +28,152 @@ type LanguageBuildResult struct {
 	Result *Result
 }
 
-// BuildMultiSite renders the site once per configured language, outputting
-// each language's files under its baseURL prefix.
-//
-// Behavior:
-//  1. Load config + content once (shared across languages).
-//  2. Build AvailableTranslations map: for each page's RelPath, which languages
-//     have actual sidecar files. Used by buildTranslationLinks to filter
-//     hreflang output to only existing translations.
-//  3. For each language (sorted by weight):
-//     a. Clone the master cfg.
-//     b. Override Title/LanguageCode per `languages.<code>` config.
-//     c. Append language baseURL to cfg.BaseURL when non-empty (e.g. /en).
-//     d. Append language baseURL to opts.OutputDir when non-empty.
-//     e. Set PageFilter: default-lang pages (Language="" or matches default code)
-//     go to the default build; sidecar pages (Language="<code>") go to
-//     their respective language build.
-//     f. Call BuildSite with CfgOverride + PageFilter + AvailableTranslations.
-//
-// Single-language backward compatibility: when cfg.Languages is empty, callers
-// should use BuildSite directly. BuildMultiSite returns an error in that case
-// (caller bug, not a runtime condition).
+// BuildMultiSite renders the site once per configured language under each language's baseURL prefix.
 func BuildMultiSite(opts Options) (*MultiSiteResult, error) {
-	multiStart := time.Now()
-
-	// Load master config once.
-	var masterCfg *config.Config
-	err := opts.Timings.Measure("multi", "load config", func() error { var err error; masterCfg, err = config.Load(opts.SourceDir); return err })
+	result, masterCfg, subs, avail, err := buildMultiSite(opts, opts.Engine != nil)
 	if err != nil {
-		return nil, fmt.Errorf("load config: %w", err)
+		return result, err
+	}
+	if opts.Engine != nil {
+		opts.Engine.captureMultiLang(masterCfg, opts, subs, avail)
+	}
+	return result, nil
+}
+
+func buildMultiSite(opts Options, captureEngines bool) (*MultiSiteResult, *config.Config, []*langSubEngine, map[string]map[string]bool, error) {
+	multiStart := time.Now()
+	var masterCfg *config.Config
+	if err := opts.Timings.Measure("multi", "load config", func() error {
+		var err error
+		masterCfg, err = config.Load(opts.SourceDir)
+		return err
+	}); err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("load config: %w", err)
 	}
 	if !masterCfg.IsMultiLanguage() {
-		return nil, fmt.Errorf("BuildMultiSite: cfg has no languages: block; use BuildSite for single-language builds")
+		return nil, nil, nil, nil, fmt.Errorf("BuildMultiSite: cfg has no languages: block; use BuildSite for single-language builds")
 	}
-
-	// serve mode passes a dev BaseURL override; apply it at the master level so
-	// per-language prefixes (e.g. /en/) are computed from the dev URL. Cleared
-	// per-language below so BuildSite doesn't re-clobber the computed prefix.
 	if opts.BaseURLOverride != "" {
 		masterCfg.BaseURL = opts.BaseURLOverride
 	}
 
-	// Load raw content and data once and derive AvailableTranslations.
-	// This lets hreflang output skip languages that don't have sidecar files
-	// for a given page (prevents SEO 404s).
 	var inputs *buildInputs
-	err = opts.Timings.Measure("multi", "shared input preparation", func() error {
+	if err := opts.Timings.Measure("multi", "shared input preparation", func() error {
 		var err error
 		inputs, err = loadBuildInputsWithCache(opts.SourceDir, masterCfg, opts.Timings, opts.ParseCache)
 		return err
-	})
-	if err != nil {
-		return nil, err
+	}); err != nil {
+		return nil, nil, nil, nil, err
 	}
 
-	available := inputs.available
 	defaultCode := masterCfg.DefaultLanguageCode()
 	result := &MultiSiteResult{}
-
-	// SortedLanguages orders by weight/code only, which does NOT guarantee the
-	// default language comes first (a user may give a non-default language a
-	// smaller weight). Since the default language builds into the publishDir
-	// root and cleanPublishDir wipes it, it MUST build first — otherwise a
-	// later default build would delete other languages' output under the root.
-	// Move the default language to the front, preserving weight/code order
-	// among the rest.
 	langs := masterCfg.SortedLanguages()
+	// Default language builds into publishDir root and cleans it, so hoist it first.
 	for i, entry := range langs {
 		if entry.Code == defaultCode {
-			langs = slices.Delete(langs, i, i+1)
-			langs = slices.Insert(langs, 0, entry)
+			langs = slices.Insert(slices.Delete(langs, i, i+1), 0, entry)
 			break
 		}
 	}
 
-	// Prepare one build spec per language. Serial mode writes straight into
-	// opts.OutputDir (default language first, then each language under its
-	// baseURL prefix). Parallel mode writes each language into an isolated
-	// staging dir and renames them into place at the end, because the
-	// default language's cleanPublishDir would otherwise wipe the root while
-	// a concurrent language is still writing under it.
 	specs := make([]languageSpec, 0, len(langs))
+	var subs []*langSubEngine
+	if captureEngines {
+		subs = make([]*langSubEngine, 0, len(langs))
+	}
 	for _, entry := range langs {
-		specs = append(specs, makeLanguageSpec(opts, masterCfg, entry, defaultCode, available))
+		spec := makeLanguageSpec(opts, masterCfg, entry, defaultCode, inputs.available)
+		if captureEngines {
+			sub := NewIncrementalEngine(spec.opts)
+			spec.opts.Engine = sub
+			subs = append(subs, &langSubEngine{
+				code: spec.code, isDefault: spec.isDefault, urlPrefix: spec.urlPrefix,
+				staticRoot: spec.opts.StaticRoot, engine: sub,
+			})
+		}
+		specs = append(specs, spec)
 	}
 
 	if opts.ParallelLanguages && len(specs) > 1 {
-		// Staging dirs lie outside the publish dir, which a snapshot session
-		// cannot map: parallel language builds never record a snapshot.
 		detachSnapshot(opts.Snapshot, specs)
 		if err := opts.Timings.Measure("multi", "parallel language builds", func() error {
-			return buildLanguagesParallel(opts, specs, inputs, masterCfg)
+			return buildLanguagesParallel(opts, specs, inputs)
 		}); err != nil {
-			return result, err
+			return result, nil, nil, nil, err
 		}
 	} else {
 		registerSnapshotLanguages(opts.Snapshot, specs)
 		for i := range specs {
 			built, err := buildSiteWithInputs(specs[i].opts, inputs)
 			if err != nil {
-				return result, fmt.Errorf("build language %s: %w", specs[i].code, err)
+				return result, nil, nil, nil, fmt.Errorf("build language %s: %w", specs[i].code, err)
 			}
 			specs[i].result = built
 		}
 	}
 
-	for _, s := range specs {
-		result.PerLanguage = append(result.PerLanguage, LanguageBuildResult{
-			Code:   s.code,
-			Result: s.result,
-		})
+	if captureEngines {
+		for _, ls := range subs {
+			finalDir := opts.OutputDir
+			if !ls.isDefault {
+				finalDir = filepath.Join(opts.OutputDir, filepath.FromSlash(ls.urlPrefix))
+			}
+			ls.engine.RebindOutputDir(finalDir)
+		}
 	}
 
+	for _, s := range specs {
+		result.PerLanguage = append(result.PerLanguage, LanguageBuildResult{Code: s.code, Result: s.result})
+	}
 	result.TotalDuration = time.Since(multiStart)
-	return result, nil
+	return result, masterCfg, subs, inputs.available, nil
 }
 
-// languageSpec is one language's fully prepared build.
 type languageSpec struct {
 	code       string
 	isDefault  bool
-	urlPrefix  string // trimmed lang.BaseURL, empty for default/root
-	stagingDir string // parallel mode only
+	urlPrefix  string
+	stagingDir string
 	opts       Options
 	result     *Result
 }
 
 func makeLanguageSpec(opts Options, masterCfg *config.Config, entry config.LanguageEntry, defaultCode string, available map[string]map[string]bool) languageSpec {
-	code := entry.Code
-	lang := entry.Lang
+	code, lang := entry.Code, entry.Lang
 	isDefault := code == defaultCode
 	urlPrefix := strings.Trim(lang.BaseURL, "/")
 
-	langCfg := *masterCfg // shallow copy; only top-level fields overridden
+	langCfg := *masterCfg
 	if lang.Title != "" {
 		langCfg.Title = lang.Title
 	}
 	applyLanguageParams(&langCfg.Params, lang.Params)
+	langCfg.LanguageCode = code
 	if lang.LanguageCode != "" {
 		langCfg.LanguageCode = lang.LanguageCode
-	} else {
-		langCfg.LanguageCode = code
 	}
 	if lang.BaseURL != "" {
-		base := strings.TrimRight(masterCfg.BaseURL, "/")
-		langCfg.BaseURL = base + "/" + strings.Trim(lang.BaseURL, "/") + "/"
+		langCfg.BaseURL = strings.TrimRight(masterCfg.BaseURL, "/") + "/" + urlPrefix + "/"
 	}
 
 	langOpts := opts
+	langOpts.Engine = nil
 	langOpts.BaseURLOverride = ""
-	if isDefault {
-		langOpts.OutputDir = opts.OutputDir
-	} else {
+	if !isDefault {
 		langOpts.OutputDir = filepath.Join(opts.OutputDir, filepath.FromSlash(urlPrefix))
 	}
 	langOpts.CfgOverride = &langCfg
 	langOpts.AvailableTranslations = available
 	langOpts.StaticExclude = lang.StaticExclude
 	langOpts.StaticRoot = lang.StaticRoot
-	// Every language is verified to carry the shared static tree: the language
-	// versions must correspond file-for-file, never borrow each other's assets.
 	langOpts.CheckStaticParity = true
 	langOpts.PageFilter = makeLanguagePageFilter(code, defaultCode, isDefault, lang)
 	langOpts.snapshotLang = code
-
 	return languageSpec{code: code, isDefault: isDefault, urlPrefix: urlPrefix, opts: langOpts}
 }
 
-func buildLanguagesParallel(opts Options, specs []languageSpec, inputs *buildInputs, masterCfg *config.Config) error {
+func buildLanguagesParallel(opts Options, specs []languageSpec, inputs *buildInputs) error {
 	stagingRoot, err := os.MkdirTemp(filepath.Dir(opts.OutputDir), ".huan-multi-*")
 	if err != nil {
 		return fmt.Errorf("create multi-language staging: %w", err)
@@ -214,21 +184,19 @@ func buildLanguagesParallel(opts Options, specs []languageSpec, inputs *buildInp
 	var wg sync.WaitGroup
 	errs := make([]error, len(specs))
 	for i := range specs {
-		i := i
-		stageDir := filepath.Join(stagingRoot, sanitizeStagingName(specs[i].code))
-		specs[i].opts.OutputDir = stageDir
-		specs[i].opts.MaxWorkers = perLangWorkers
-		specs[i].stagingDir = stageDir
+		name := strings.NewReplacer("/", "_", "\\", "_").Replace(specs[i].code)
+		if name == "" {
+			name = "default"
+		}
+		stageDir := filepath.Join(stagingRoot, name)
+		specs[i].opts.OutputDir, specs[i].opts.MaxWorkers, specs[i].stagingDir = stageDir, perLangWorkers, stageDir
 		wg.Add(1)
-		go func() {
+		go func(i int) {
 			defer wg.Done()
-			built, buildErr := buildSiteWithInputs(specs[i].opts, inputs)
-			specs[i].result = built
-			errs[i] = buildErr
-		}()
+			specs[i].result, errs[i] = buildSiteWithInputs(specs[i].opts, inputs)
+		}(i)
 	}
 	wg.Wait()
-
 	for i, err := range errs {
 		if err != nil {
 			return fmt.Errorf("build language %s: %w", specs[i].code, err)
@@ -238,56 +206,32 @@ func buildLanguagesParallel(opts Options, specs []languageSpec, inputs *buildInp
 }
 
 func parallelLanguageWorkers(langCount, requested int) int {
-	if langCount < 1 {
-		langCount = 1
-	}
 	total := requested
 	if total <= 0 {
 		total = runtime.GOMAXPROCS(0)
 	}
-	if total < 1 {
-		total = 1
-	}
-	share := total / langCount
-	if share < 1 {
-		share = 1
-	}
-	return share
-}
-
-func sanitizeStagingName(code string) string {
-	code = strings.ReplaceAll(code, "/", "_")
-	code = strings.ReplaceAll(code, "\\", "_")
-	if code == "" {
-		return "default"
-	}
-	return code
+	return max(max(total, 1)/max(langCount, 1), 1)
 }
 
 func makeLanguagePageFilter(code, defaultCode string, isDefault bool, lang config.LanguageConfig) func(*content.Page) bool {
-	excluded := lang.ExcludeSections
-	catalog := lang.CatalogSections
-	neutral := lang.NeutralSections
-	cc := code
-	def := defaultCode
 	return func(p *content.Page) bool {
 		if isDefault {
-			return p.Language == "" || p.Language == cc
+			return p.Language == "" || p.Language == code
 		}
 		top := config.TopSection(p.RelPath)
 		isIndex := strings.HasPrefix(filepath.Base(p.RelPath), "_index.")
 		switch {
-		case sectionInList(top, excluded):
+		case slices.Contains(lang.ExcludeSections, top):
 			return false
-		case sectionInList(top, catalog):
-			return isIndex && p.Language == cc
-		case sectionInList(top, neutral):
+		case slices.Contains(lang.CatalogSections, top):
+			return isIndex && p.Language == code
+		case slices.Contains(lang.NeutralSections, top):
 			if isIndex {
-				return p.Language == cc
+				return p.Language == code
 			}
-			return p.Language == "" || p.Language == def
+			return p.Language == "" || p.Language == defaultCode
 		default:
-			return p.Language == cc
+			return p.Language == code
 		}
 	}
 }
@@ -296,11 +240,8 @@ func mergeStagedLanguageOutputs(finalDir string, staged []languageSpec) error {
 	if err := os.RemoveAll(finalDir); err != nil {
 		return fmt.Errorf("remove previous publish dir: %w", err)
 	}
-	// Prefer rename over copy. Default language staging becomes the publish
-	// root; other languages rename under their URL prefix. Do NOT MkdirAll
-	// finalDir first — an empty destination forces a full tree copy.
 	var defaultLang *languageSpec
-	others := make([]languageSpec, 0, len(staged))
+	var others []languageSpec
 	for i := range staged {
 		if staged[i].isDefault {
 			defaultLang = &staged[i]
@@ -318,8 +259,7 @@ func mergeStagedLanguageOutputs(finalDir string, staged []languageSpec) error {
 		if s.urlPrefix == "" {
 			return fmt.Errorf("language %s: non-default language needs baseURL prefix for parallel merge", s.code)
 		}
-		dest := filepath.Join(finalDir, filepath.FromSlash(s.urlPrefix))
-		if err := promoteStagedDir(s.stagingDir, dest); err != nil {
+		if err := promoteStagedDir(s.stagingDir, filepath.Join(finalDir, filepath.FromSlash(s.urlPrefix))); err != nil {
 			return fmt.Errorf("merge language %s: %w", s.code, err)
 		}
 	}
@@ -331,7 +271,6 @@ func promoteStagedDir(src, dest string) error {
 		return err
 	}
 	if _, err := os.Stat(dest); err == nil {
-		// Destination exists unexpectedly; merge by copy.
 		return copyDirMerge(src, dest)
 	} else if !os.IsNotExist(err) {
 		return err
@@ -339,7 +278,6 @@ func promoteStagedDir(src, dest string) error {
 	if err := os.Rename(src, dest); err == nil {
 		return nil
 	}
-	// Cross-device rename failure → copy fallback.
 	return copyDirMerge(src, dest)
 }
 
@@ -359,34 +297,21 @@ func copyDirMerge(src, dest string) error {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
-		return copyFileReplace(path, target)
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+		if err != nil {
+			return err
+		}
+		defer out.Close()
+		_, err = io.Copy(out, in)
+		return err
 	})
 }
 
-func copyFileReplace(src, dest string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-	_, err = io.Copy(out, in)
-	return err
-}
-
-// sectionInList reports whether the given top-level section name is present in
-// list. Used by the per-language PageFilter to classify pages.
-func sectionInList(top string, list []string) bool {
-	return slices.Contains(list, top)
-}
-
-// applyLanguageParams overrides top-level Params with per-language values.
-// Only non-empty per-language fields win; empty fields keep the top-level
-// value (partial override, matching the previous site_translations behavior).
 func applyLanguageParams(dst *config.ParamsConfig, lang config.LanguageParamsConfig) {
 	if lang.SubTitle != "" {
 		dst.SubTitle = lang.SubTitle
@@ -402,44 +327,18 @@ func applyLanguageParams(dst *config.ParamsConfig, lang config.LanguageParamsCon
 	}
 }
 
-// buildAvailableTranslations scans the content directory and returns a map
-// from language-neutral RelPath (e.g. "posts/foo.md") to the set of language
-// codes that have an actual sidecar file.
-//
-// Examples:
-//   - "posts/foo.md" + "posts/foo.en.md" exists → {"posts/foo.md": {"": true, "en": true}}
-//   - "posts/bar.md" only → {"posts/bar.md": {"": true}}
-//
-// The default language (Language="") is always available for any page that
-// exists at all. Non-default languages are only marked available when the
-// .<lang>.md sidecar file is present.
-//
-// Auto-created pages (home, auto-section) are NOT in this map — they're
-// synthesized per-build, not from .md files. buildTranslationLinks treats
-// absence from the map as "all languages available" for these pages.
-func buildAvailableTranslations(sourceDir string, cfg *config.Config) (map[string]map[string]bool, error) {
-	contentDir := filepath.Join(sourceDir, "content")
-	pages, err := content.LoadDir(contentDir)
-	if err != nil {
-		return nil, err
-	}
-	return availableTranslationsFromPages(pages, cfg), nil
-}
-
-// SummarizeMultiSite returns a one-line summary string for a MultiSiteResult,
-// suitable for CLI output. Format: "built N languages: zh-cn=X pages en=Y pages (Dduration)".
+// SummarizeMultiSite formats a one-line CLI summary for a MultiSiteResult.
 func SummarizeMultiSite(r *MultiSiteResult) string {
 	if r == nil || len(r.PerLanguage) == 0 {
 		return "no languages built"
 	}
-	var parts []string
+	parts := make([]string, 0, len(r.PerLanguage))
 	for _, lb := range r.PerLanguage {
 		if lb.Result == nil {
-			parts = append(parts, fmt.Sprintf("%s=?", lb.Code))
-			continue
+			parts = append(parts, lb.Code+"=?")
+		} else {
+			parts = append(parts, fmt.Sprintf("%s=%d pages", lb.Code, lb.Result.PagesRendered))
 		}
-		parts = append(parts, fmt.Sprintf("%s=%d pages", lb.Code, lb.Result.PagesRendered))
 	}
-	return fmt.Sprintf("built %d languages: %s (%s)",
-		len(r.PerLanguage), strings.Join(parts, " "), r.TotalDuration.Round(time.Millisecond))
+	return fmt.Sprintf("built %d languages: %s (%s)", len(r.PerLanguage), strings.Join(parts, " "), r.TotalDuration.Round(time.Millisecond))
 }

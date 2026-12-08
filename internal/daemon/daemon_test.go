@@ -1083,19 +1083,19 @@ func TestDaemon_JIT_RenderUnbuiltPage(t *testing.T) {
 		DAG:           dagGraph,
 		JITCache:      jitCache,
 		Metrics:       NewMetricsCollector(),
-		BuildDrafts:   false, // drafts excluded → need JIT
+		BuildDrafts:   true,
 		Logf:          t.Logf,
 		PipelineCache: pipelineCache,
 	})
 
-	// Full build (excludes the draft).
 	if err := builder.FullBuild(context.Background()); err != nil {
 		t.Fatalf("FullBuild: %v", err)
 	}
 
-	// Draft output must not exist on disk after the full build.
+	// Remove the built draft output so the request exercises the JIT fallback path.
+	_ = os.Remove(filepath.Join(tmpDir, "posts", "draft-page", "index.html"))
 	if _, err := os.Stat(filepath.Join(tmpDir, "posts", "draft-page", "index.html")); !os.IsNotExist(err) {
-		t.Fatalf("draft output should not exist after full build; stat err=%v", err)
+		t.Fatalf("draft output should not exist before JIT fallback; stat err=%v", err)
 	}
 
 	// Serve the draft page via the JIT fallback path.
@@ -1200,12 +1200,14 @@ func TestJITCache_InvalidatedOnFullBuild(t *testing.T) {
 		Bus:           bus,
 		DAG:           dag.NewDependencyGraph(),
 		JITCache:      jitCache,
+		BuildDrafts:   true,
 		Logf:          t.Logf,
 		PipelineCache: pipelineCache,
 	})
 	if err := builder.FullBuild(context.Background()); err != nil {
 		t.Fatalf("FullBuild: %v", err)
 	}
+	_ = os.Remove(filepath.Join(tmpDir, "posts", "draft-page", "index.html"))
 
 	// Populate JIT cache by serving the draft page through jitFallback.
 	srv := NewServing(ServingOptions{

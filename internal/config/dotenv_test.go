@@ -153,11 +153,11 @@ func TestIsValidEnvKey(t *testing.T) {
 		{"ABC_DEF", true},
 		{"ABC_123", true},
 		{"_PRIVATE", true},
-		{"a", false},                  // lowercase
-		{"1ABC", false},               // starts with digit
-		{"ABC-DEF", false},            // dash
-		{"ABC.DEF", false},            // dot
-		{"中文", false},                  // non-ASCII
+		{"a", false},       // lowercase
+		{"1ABC", false},    // starts with digit
+		{"ABC-DEF", false}, // dash
+		{"ABC.DEF", false}, // dot
+		{"中文", false},      // non-ASCII
 	}
 	for _, tc := range tests {
 		got := isValidEnvKey(tc.key)
@@ -175,10 +175,10 @@ func TestStripEnvValueQuotes(t *testing.T) {
 		{`"value"`, "value"},
 		{`'value'`, "value"},
 		{`value`, "value"},
-		{`"value`, `"value`},          // unmatched quote, unchanged
-		{`value"`, `value"`},          // unmatched quote, unchanged
-		{`""`, ""},                    // empty quoted
-		{`v`, "v"},                    // too short to quote-strip
+		{`"value`, `"value`}, // unmatched quote, unchanged
+		{`value"`, `value"`}, // unmatched quote, unchanged
+		{`""`, ""},           // empty quoted
+		{`v`, "v"},           // too short to quote-strip
 		{`"embedded "quotes" inside"`, `embedded "quotes" inside`}, // double-quote strip only outermost
 	}
 	for _, tc := range tests {

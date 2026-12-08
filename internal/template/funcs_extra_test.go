@@ -535,13 +535,13 @@ func TestFuncMap_Truncate(t *testing.T) {
 	fm := FuncMap("https://example.com/")
 	f := fm["truncate"]
 
-	result := f.(func(int, string) string)(5, "hello world")
+	result := f.(func(int, interface{}) string)(5, "hello world")
 	if result != "hello…" {
 		t.Errorf("truncate(5, hello world): got %s, want 'hello…'", result)
 	}
 
 	// Short string
-	result2 := f.(func(int, string) string)(100, "hi")
+	result2 := f.(func(int, interface{}) string)(100, "hi")
 	if result2 != "hi" {
 		t.Errorf("truncate long limit: got %s, want 'hi'", result2)
 	}

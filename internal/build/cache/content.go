@@ -1,24 +1,20 @@
-// Package cache provides caching utilities for the build pipeline.
-//
-// ContentCache (the main type in this package) caches loaded page content
-// keyed by content-relative path, with LRU eviction and mtime-based
-// invalidation. It is safe for concurrent use.
+// Package cache provides content and per-build template context caches for the build pipeline.
 package cache
 
 import (
 	"container/list"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/iannil/huan/internal/content"
+	tmpl "github.com/iannil/huan/internal/template"
 )
 
-// LoadPageFunc loads a single page from the given content-relative path.
-// Returns the loaded page and the file's modification time.
+// LoadPageFunc loads a single page from the given content-relative path and returns its mtime.
 type LoadPageFunc func(path string) (*content.Page, time.Time, error)
 
-// pageEntry is a single entry in the ContentCache.
 type pageEntry struct {
 	key     string
 	page    *content.Page
@@ -26,9 +22,7 @@ type pageEntry struct {
 	element *list.Element
 }
 
-// ContentCache provides LRU caching for loaded content pages.
-// Key is the content-relative path (e.g. "posts/hello.md").
-// Cache entries are invalidated when the file's mtime changes.
+// ContentCache provides thread-safe LRU caching for loaded content pages keyed by content-relative path.
 type ContentCache struct {
 	mu    sync.RWMutex
 	items map[string]*pageEntry
@@ -36,103 +30,73 @@ type ContentCache struct {
 	max   int
 }
 
-// NewContentCache creates a ContentCache with the given max entries.
-// max must be > 0; values <= 0 are treated as 5000.
+// NewContentCache creates a ContentCache with the given max entries (default 5000 if <= 0).
 func NewContentCache(max int) *ContentCache {
 	if max <= 0 {
 		max = 5000
 	}
-	return &ContentCache{
-		items: make(map[string]*pageEntry),
-		lru:   list.New(),
-		max:   max,
-	}
+	return &ContentCache{items: make(map[string]*pageEntry), lru: list.New(), max: max}
 }
 
-// GetOrLoad returns the cached page for path if it exists.
-// If the cache misses, it calls loadFn to load the page, caches it (evicting
-// the LRU entry if at capacity), and returns the result. loadFn is only called
-// when needed.
-//
-// NOTE: This cache uses caller-driven invalidation — callers must call
-// Invalidate/InvalidateByPrefix/Clear when files change (typically via the
-// file watcher in daemon mode). The cache does NOT re-stat the filesystem
-// on GetOrLoad, so stale entries are returned until explicitly invalidated.
-//
-// Concurrent calls to GetOrLoad with the same path are safe: only one
-// goroutine calls loadFn; the others wait and receive the cached result.
+// GetOrLoad returns the cached page for path or loads and caches it via loadFn.
 func (c *ContentCache) GetOrLoad(path string, loadFn LoadPageFunc) (*content.Page, error) {
-	// Fast path: check cache under read lock.
-	c.mu.RLock()
-	if entry, exists := c.items[path]; exists {
-		c.lru.MoveToFront(entry.element)
-		c.mu.RUnlock()
-		return entry.page, nil
-	}
-	c.mu.RUnlock()
-
-	// Slow path: acquire write lock, double-check, then load if needed.
-	c.mu.Lock()
+	c.mu.Lock() // write lock required because MoveToFront mutates the LRU list
 	defer c.mu.Unlock()
-
-	// Double-check: another goroutine may have loaded and stored while we
-	// were between RUnlock and Lock.
-	if entry, exists := c.items[path]; exists {
-		c.lru.MoveToFront(entry.element)
-		return entry.page, nil
+	if e, ok := c.items[path]; ok {
+		c.lru.MoveToFront(e.element)
+		return e.page, nil
 	}
-
-	// Load via loadFn.
 	pg, mtime, err := loadFn(path)
 	if err != nil {
 		return nil, fmt.Errorf("content cache: load %s: %w", path, err)
 	}
+	c.putLocked(path, pg, mtime)
+	return pg, nil
+}
 
-	// Evict LRU if at capacity.
+// Store unconditionally inserts or updates the cache entry for path.
+func (c *ContentCache) Store(path string, pg *content.Page, mtime time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.items[path]; ok {
+		c.lru.Remove(e.element)
+		delete(c.items, path)
+	}
+	c.putLocked(path, pg, mtime)
+}
+
+func (c *ContentCache) putLocked(path string, pg *content.Page, mtime time.Time) {
 	for c.lru.Len() >= c.max {
 		oldest := c.lru.Back()
 		if oldest == nil {
 			break
 		}
-		oldKey := oldest.Value.(*pageEntry).key
-		delete(c.items, oldKey)
+		delete(c.items, oldest.Value.(*pageEntry).key)
 		c.lru.Remove(oldest)
 	}
-
-	elem := c.lru.PushFront(&pageEntry{
-		key:   path,
-		page:  pg,
-		mtime: mtime,
-	})
-	c.items[path] = &pageEntry{
-		key:     path,
-		page:    pg,
-		mtime:   mtime,
-		element: elem,
-	}
-
-	return pg, nil
+	e := &pageEntry{key: path, page: pg, mtime: mtime}
+	e.element = c.lru.PushFront(e)
+	c.items[path] = e
 }
 
 // Invalidate removes a single entry from the cache by path.
 func (c *ContentCache) Invalidate(path string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if entry, exists := c.items[path]; exists {
-		c.lru.Remove(entry.element)
+	if e, ok := c.items[path]; ok {
+		c.lru.Remove(e.element)
 		delete(c.items, path)
 	}
 }
 
-// InvalidateByPrefix removes all entries whose key starts with the given prefix.
-// Useful for directory-level invalidation when files are added or removed.
+// InvalidateByPrefix removes all entries whose key starts with prefix.
 func (c *ContentCache) InvalidateByPrefix(prefix string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for key, entry := range c.items {
-		if len(key) >= len(prefix) && key[:len(prefix)] == prefix {
-			c.lru.Remove(entry.element)
-			delete(c.items, key)
+	for k, e := range c.items {
+		if strings.HasPrefix(k, prefix) {
+			c.lru.Remove(e.element)
+			delete(c.items, k)
 		}
 	}
 }
@@ -141,49 +105,7 @@ func (c *ContentCache) InvalidateByPrefix(prefix string) {
 func (c *ContentCache) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.items = make(map[string]*pageEntry)
-	c.lru = list.New()
-}
-
-// Store inserts or updates a cache entry for path with the given page and mtime.
-// This is a single-lock write operation without the double-checked loading
-// overhead of GetOrLoad. Use it when you already have fresh data and just
-// want to populate the cache (e.g., write-through pattern from full builds).
-//
-// Unlike GetOrLoad, Store does not call loadFn and does not check for existing
-// entries — it unconditionally writes the entry.
-func (c *ContentCache) Store(path string, pg *content.Page, mtime time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	// If an entry already exists, remove it from the LRU list first.
-	if entry, exists := c.items[path]; exists {
-		c.lru.Remove(entry.element)
-		delete(c.items, path)
-	}
-
-	// Evict LRU if at capacity.
-	for c.lru.Len() >= c.max {
-		oldest := c.lru.Back()
-		if oldest == nil {
-			break
-		}
-		oldKey := oldest.Value.(*pageEntry).key
-		delete(c.items, oldKey)
-		c.lru.Remove(oldest)
-	}
-
-	elem := c.lru.PushFront(&pageEntry{
-		key:   path,
-		page:  pg,
-		mtime: mtime,
-	})
-	c.items[path] = &pageEntry{
-		key:     path,
-		page:    pg,
-		mtime:   mtime,
-		element: elem,
-	}
+	c.items, c.lru = make(map[string]*pageEntry), list.New()
 }
 
 // Len returns the current number of cached entries.
@@ -191,4 +113,58 @@ func (c *ContentCache) Len() int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.lru.Len()
+}
+
+// ContextCache caches per-page template contexts invalidated on page version changes.
+type ContextCache struct {
+	mu    sync.RWMutex
+	items map[*content.Page]cachedContext
+}
+
+type cachedContext struct {
+	ctx         *tmpl.Context
+	pageVersion uint64
+}
+
+// NewContextCache creates a new ContextCache.
+func NewContextCache() *ContextCache {
+	return &ContextCache{items: make(map[*content.Page]cachedContext)}
+}
+
+// Get returns the cached template context for pg if its version matches, else nil.
+func (c *ContextCache) Get(pg *content.Page) *tmpl.Context {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if e, ok := c.items[pg]; ok && e.pageVersion == pg.Version {
+		return e.ctx
+	}
+	return nil
+}
+
+// Set stores a template context for pg associated with its current version.
+func (c *ContextCache) Set(pg *content.Page, ctx *tmpl.Context) {
+	c.mu.Lock()
+	c.items[pg] = cachedContext{ctx: ctx, pageVersion: pg.Version}
+	c.mu.Unlock()
+}
+
+// Invalidate removes the cache entry for pg, if any.
+func (c *ContextCache) Invalidate(pg *content.Page) {
+	c.mu.Lock()
+	delete(c.items, pg)
+	c.mu.Unlock()
+}
+
+// Clear removes all entries from the cache.
+func (c *ContextCache) Clear() {
+	c.mu.Lock()
+	c.items = make(map[*content.Page]cachedContext)
+	c.mu.Unlock()
+}
+
+// Len returns the number of cached entries.
+func (c *ContextCache) Len() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.items)
 }

@@ -33,9 +33,9 @@ func TestWriteThemePluginAssets(t *testing.T) {
 	if err := reg.Register(&mockThemePlugin{
 		name: "zhurongshuo",
 		assets: fstest.MapFS{
-			"css/zozo.css":        {Data: []byte("body{}")},
-			"js/zozo.js":          {Data: []byte("console.log(1)")},
-			"images/favicon.ico":  {Data: []byte("ico")},
+			"css/zozo.css":       {Data: []byte("body{}")},
+			"js/zozo.js":         {Data: []byte("console.log(1)")},
+			"images/favicon.ico": {Data: []byte("ico")},
 		},
 	}); err != nil {
 		t.Fatal(err)

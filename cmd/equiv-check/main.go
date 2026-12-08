@@ -21,7 +21,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, "missing -a or -b")
 		os.Exit(2)
 	}
-
 	allowlist := map[string]bool{}
 	if allowlistPath != "" {
 		f, err := os.Open(allowlistPath)
@@ -30,32 +29,24 @@ func main() {
 			os.Exit(2)
 		}
 		defer f.Close()
-		scanner := bufio.NewScanner(f)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line != "" && !strings.HasPrefix(line, "#") {
+		for sc := bufio.NewScanner(f); sc.Scan(); {
+			if line := strings.TrimSpace(sc.Text()); line != "" && !strings.HasPrefix(line, "#") {
 				allowlist[line] = true
 			}
 		}
 	}
-
-	var modes []equiv.Mode
-	switch mode {
-	case "all":
-		modes = []equiv.Mode{equiv.ModeNormalized, equiv.ModeSEO, equiv.ModeAI, equiv.ModeByte}
-	case "byte":
-		modes = []equiv.Mode{equiv.ModeByte}
-	case "normalized":
-		modes = []equiv.Mode{equiv.ModeNormalized}
-	case "seo":
-		modes = []equiv.Mode{equiv.ModeSEO}
-	case "ai":
-		modes = []equiv.Mode{equiv.ModeAI}
-	default:
+	modeMap := map[string][]equiv.Mode{
+		"all":        {equiv.ModeNormalized, equiv.ModeSEO, equiv.ModeAI, equiv.ModeByte},
+		"byte":       {equiv.ModeByte},
+		"normalized": {equiv.ModeNormalized},
+		"seo":        {equiv.ModeSEO},
+		"ai":         {equiv.ModeAI},
+	}
+	modes, ok := modeMap[mode]
+	if !ok {
 		fmt.Fprintf(os.Stderr, "unknown mode: %s\n", mode)
 		os.Exit(2)
 	}
-
 	failed := false
 	for _, m := range modes {
 		rep, err := equiv.CompareDirs(m, dirA, dirB, allowlist)

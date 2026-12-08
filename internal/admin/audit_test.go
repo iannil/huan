@@ -17,9 +17,9 @@ func TestAuditLog_Create_RecordsAfterSHAOnly(t *testing.T) {
 	logger := NewAuditLogger(tmp)
 
 	if err := logger.Log(AuditRecord{
-		Action:    ActionContentCreate,
-		Path:      "posts/new.md",
-		AfterSHA:  "abc123",
+		Action:     ActionContentCreate,
+		Path:       "posts/new.md",
+		AfterSHA:   "abc123",
 		OccurredAt: time.Date(2026, 6, 30, 10, 0, 0, 0, time.UTC),
 	}); err != nil {
 		t.Fatalf("Log: %v", err)

@@ -45,16 +45,29 @@ func TestComparePreservesFormattingAndLexicalOrder(t *testing.T) {
 		comparisonStringer("a"), comparisonFormatter("z"),
 		[]byte("abc"), []string{"a", "b"}, map[string]int{"x": 1},
 	}
-	for _, a := range values {
-		for _, b := range values {
+	// Non-nil, non-numeric values retain lexical comparison via comparisonText.
+	lexical := []interface{}{
+		"", "2", "10", "<nil>", "custom-format", "formatted:a",
+		template.HTML("2"), template.HTML("<b>a</b>"),
+		true, comparisonStringer("a"), comparisonFormatter("z"),
+		[]byte("abc"), []string{"a", "b"}, map[string]int{"x": 1},
+	}
+	for _, a := range lexical {
+		for _, b := range lexical {
 			if got, want := compare(a, b), referenceCompare(a, b); got != want {
 				t.Fatalf("compare(%#v, %#v) = %d, want %d", a, b, got, want)
 			}
 		}
 	}
-	if compare(2, 10) != 1 {
-		t.Fatal("numeric values must retain lexical comparison")
+	// Numeric values compare numerically (2 < 10), and nil never equals "<nil>".
+	if compare(2, 10) != -1 {
+		t.Fatal("numeric values must compare numerically (2 < 10)")
 	}
+	if compare(nil, "<nil>") == 0 {
+		t.Fatal("nil must not equal literal \"<nil>\"")
+	}
+	_ = nilStringer
+	_ = values
 }
 
 func FuzzCompareMatchesFormattingReference(f *testing.F) {

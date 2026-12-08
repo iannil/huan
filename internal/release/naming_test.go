@@ -25,9 +25,9 @@ func TestBinaryName(t *testing.T) {
 
 func TestArchiveName(t *testing.T) {
 	cases := []struct {
-		target  Target
-		want    string
-		suffix  string
+		target Target
+		want   string
+		suffix string
 	}{
 		{Target{OS: "darwin", Arch: "arm64"}, "huan_0.1.0_darwin_arm64.tar.gz", ".tar.gz"},
 		{Target{OS: "linux", Arch: "amd64"}, "huan_0.1.0_linux_amd64.tar.gz", ".tar.gz"},

@@ -1,67 +1,36 @@
 // Package plugin provides canonical type definitions for the huan plugin system.
-//
-// Both huan internal code and .so plugins import these types, solving Go's
-// cross-module type assertion problem for interface-based capability discovery.
-//
-// Plugin is the minimal base interface every plugin satisfies. Capability
-// interfaces (e.g. pkg/plugin.PostBuildHook, pkg/plugin.ThemePlugin) embed Plugin and
-// add domain-specific methods. The Registry holds plugins keyed by Name();
-// Find[T] returns the subset implementing a given capability.
 package plugin
 
 import (
+	"context"
 	"fmt"
+	"html/template"
+	"io/fs"
+	"slices"
 	"sort"
 )
 
-// Plugin is the base interface every plugin satisfies. Capability interfaces
-// embed Plugin and add methods.
-//
-// Plugin intentionally has only Name(): config injection happens via the
-// plugin's constructor (e.g. seoinjector.New(cfg)), not via an Init method.
-type Plugin interface {
-	// Name is the plugin's unique identifier. It matches the yaml key under
-	// plugins: (e.g. Name()=="seo_injector" pairs with yaml plugins.seo_injector.*).
-	Name() string
-}
+// Plugin is the base interface every plugin satisfies.
+type Plugin interface{ Name() string }
 
 // LoadWarning records one .so that failed to load during a directory scan.
-// Name is the .so file name; Err is the loader error. Load failures are
-// non-fatal — scanning continues with the remaining files. Printing is the
-// caller's job (the CLI prints to stderr; the desktop app surfaces warnings
-// in its startup diagnostics), so a Finder-launched .app never loses them.
 type LoadWarning struct {
 	Name string
 	Err  error
 }
 
-// Registry holds plugins keyed by Name(). The order slice preserves
-// registration order for deterministic iteration in Find[T] and All.
+// Registry holds plugins keyed by Name() in deterministic registration order.
 type Registry struct {
-	plugins map[string]Plugin
-	order   []string
-	// Warnings lists plugins that failed to load while building this
-	// registry. Empty after a clean scan. Callers decide how to surface
-	// them (see LoadWarning).
-	Warnings []LoadWarning
-	// ConfigWarnings lists config-level plugin problems found while
-	// validating huan.yaml plugin configs against schemas — e.g. a plugin
-	// declared in yaml whose .so file is missing. Raw human-readable warn
-	// text, one entry per warning; empty after a clean validation. Printing
-	// is the caller's job, so a Finder-launched .app never loses them.
+	plugins        map[string]Plugin
+	order          []string
+	Warnings       []LoadWarning
 	ConfigWarnings []string
 }
 
 // NewRegistry returns an empty Registry.
-func NewRegistry() *Registry {
-	return &Registry{
-		plugins: make(map[string]Plugin),
-	}
-}
+func NewRegistry() *Registry { return &Registry{plugins: make(map[string]Plugin)} }
 
-// Register adds a plugin to the registry. Returns an error if a plugin with
-// the same Name() is already registered — duplicate registration is treated
-// as a programming error rather than silently overwritten.
+// Register adds a plugin to the registry, rejecting nil, empty, or duplicate names.
 func (r *Registry) Register(p Plugin) error {
 	if p == nil {
 		return fmt.Errorf("plugin: register nil")
@@ -79,13 +48,9 @@ func (r *Registry) Register(p Plugin) error {
 }
 
 // Get returns the plugin with the given name and a found flag.
-func (r *Registry) Get(name string) (Plugin, bool) {
-	p, ok := r.plugins[name]
-	return p, ok
-}
+func (r *Registry) Get(name string) (Plugin, bool) { p, ok := r.plugins[name]; return p, ok }
 
-// All returns all registered plugins in registration order. The returned
-// slice is a copy; callers may mutate it without affecting the registry.
+// All returns a copy of all registered plugins in registration order.
 func (r *Registry) All() []Plugin {
 	out := make([]Plugin, 0, len(r.order))
 	for _, name := range r.order {
@@ -94,38 +59,27 @@ func (r *Registry) All() []Plugin {
 	return out
 }
 
-// Unregister removes a plugin by name. Returns false if the name wasn't
-// registered. After Unregister, the plugin is no longer returned by Get,
-// All, Names, or Find[T].
+// Unregister removes a plugin by name and reports whether it existed.
 func (r *Registry) Unregister(name string) bool {
 	if _, exists := r.plugins[name]; !exists {
 		return false
 	}
 	delete(r.plugins, name)
-	for i, n := range r.order {
-		if n == name {
-			r.order = append(r.order[:i], r.order[i+1:]...)
-			break
-		}
-	}
+	r.order = slices.DeleteFunc(r.order, func(n string) bool { return n == name })
 	return true
 }
 
 // Names returns all registered plugin names in registration order.
-func (r *Registry) Names() []string {
-	out := make([]string, len(r.order))
-	copy(out, r.order)
+func (r *Registry) Names() []string { return slices.Clone(r.order) }
+
+// SortedNames returns registered plugin names in lexicographic order.
+func (r *Registry) SortedNames() []string {
+	out := r.Names()
+	sort.Strings(out)
 	return out
 }
 
-// Find returns all registered plugins implementing capability T, in
-// registration order. T is typically a capability interface such as
-// pkg/plugin.PostBuildHook or pkg/plugin.ThemePlugin.
-//
-// Example:
-//
-//	hooks := plugin.Find[pkgplugin.PostBuildHook](registry)
-//	for _, h := range hooks { ... }
+// Find returns all registered plugins implementing capability T in registration order.
 func Find[T any](r *Registry) []T {
 	var out []T
 	for _, p := range r.All() {
@@ -133,15 +87,6 @@ func Find[T any](r *Registry) []T {
 			out = append(out, t)
 		}
 	}
-	return out
-}
-
-// SortedNames returns registered plugin names in lexicographic order. Useful
-// for CLI listing where deterministic alphabetical output is preferred over
-// registration order.
-func (r *Registry) SortedNames() []string {
-	out := r.Names()
-	sort.Strings(out)
 	return out
 }
 
@@ -155,30 +100,111 @@ type PluginMeta struct {
 	IsOfficial bool     `json:"isOfficial"`
 }
 
-// MetadataProvider is an optional interface plugins can implement to provide
-// their metadata. Used by the LifecycleManager.List() and Admin/CLI UI.
-type MetadataProvider interface {
-	PluginMetadata() PluginMeta
-}
+// MetadataProvider exposes plugin metadata.
+type MetadataProvider interface{ PluginMetadata() PluginMeta }
 
-// SchemaProvider is an optional interface plugins can implement to declare
-// their config schema. Used by the registry for config validation.
-type SchemaProvider interface {
-	ConfigSchema() Schema
-}
+// SchemaProvider declares a plugin's config schema.
+type SchemaProvider interface{ ConfigSchema() Schema }
 
 // Schema describes the full config shape a plugin expects.
-type Schema struct {
-	Fields []FieldSchema
-}
+type Schema struct{ Fields []FieldSchema }
 
 // FieldSchema describes a single config field.
 type FieldSchema struct {
-	Key         string // 字段名，对应 yaml key
-	Type        string // "string" | "int" | "bool" | "string_slice" | "map"
-	Required    bool   // true = 必填，启动时校验
-	Default     any    // 默认值（Required=false 时生效）
-	Description string // 人类可读的说明
-	Sensitive   bool   // true = 在 CLI info 中 mask 为 ***
-	EnvVarHint  string // 建议的环境变量名，仅用于文档提示
+	Key, Type, Description, EnvVarHint string
+	Required, Sensitive                bool
+	Default                            any
+}
+
+// PostBuildHook is invoked after build output files are written.
+type PostBuildHook interface {
+	Plugin
+	OnOutputWritten(ctx context.Context, outputDir string) error
+}
+
+// OutputDelta tells an IncrementalPostBuildHook what changed since the previous build.
+type OutputDelta struct {
+	Full             bool
+	Changed, Removed []string
+}
+
+// OutputReport is returned by IncrementalPostBuildHook.ProcessOutput.
+type OutputReport struct{ Unsettled []string }
+
+// IncrementalPostBuildHook processes only changed and removed output paths.
+type IncrementalPostBuildHook interface {
+	PostBuildHook
+	ProcessOutput(ctx context.Context, outputDir string, delta OutputDelta) (OutputReport, error)
+}
+
+// Exporter exports site content into offline document formats.
+type Exporter interface {
+	Plugin
+	Export(ctx context.Context, req ExportRequest) (ExportResult, error)
+}
+
+// ExportRequest carries invocation-time parameters for Exporter.Export.
+type ExportRequest struct {
+	SourceDir, Type, Format, Level, Slug string
+	Volume, Jobs                         int
+	Force                                bool
+}
+
+// ExportItem describes one generated export artifact.
+type ExportItem struct{ Path, Lang, Format, Slug string }
+
+// ExportFailure pairs a failed export item with its error message.
+type ExportFailure struct {
+	Item ExportItem
+	Err  string
+}
+
+// ExportResult reports the outcome of an export batch.
+type ExportResult struct {
+	Succeeded, Skipped []ExportItem
+	Failed             []ExportFailure
+	Warnings           []string
+}
+
+// ThemePlugin provides templates, template functions, and static assets.
+type ThemePlugin interface {
+	Plugin
+	Info() map[string]any
+	Templates() []map[string]string
+	FuncMap() template.FuncMap
+	Assets() fs.FS
+}
+
+// ThemeInfo carries theme metadata.
+type ThemeInfo struct {
+	Name        string   `json:"name"`
+	Version     string   `json:"version"`
+	Author      string   `json:"author"`
+	Description string   `json:"description"`
+	Screenshot  string   `json:"screenshot,omitempty"`
+	Tags        []string `json:"tags,omitempty"`
+	MinHuanVer  string   `json:"minHuanVer,omitempty"`
+}
+
+// TemplateEntry describes a single template file.
+type TemplateEntry struct{ Path, Content string }
+
+// ThemeHooks injects optional lifecycle hooks into the render pipeline.
+type ThemeHooks interface {
+	BeforeRender(ctx context.Context) error
+	AfterRender(ctx context.Context) error
+}
+
+// ShortcodeHandler renders a shortcode invocation.
+type ShortcodeHandler func(ctx ShortcodeContext) (string, error)
+
+// ShortcodeContext carries parameters and inner content for a shortcode.
+type ShortcodeContext struct {
+	Params map[string]string
+	Inner  string
+}
+
+// ShortcodeProvider registers custom theme shortcodes.
+type ShortcodeProvider interface {
+	Shortcodes() map[string]ShortcodeHandler
 }

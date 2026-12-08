@@ -68,11 +68,11 @@ func TestLangPrefixFunc(t *testing.T) {
 	// This is because in a multi-language build, every page in that build
 	// shares the same language context.
 	tests := []struct {
-		name        string
-		langCfg     map[string]config.LanguageConfig
-		buildLang   string // cfg.LanguageCode (per-build language)
-		pageLang    string // p.Language (from filename suffix)
-		want        string
+		name      string
+		langCfg   map[string]config.LanguageConfig
+		buildLang string // cfg.LanguageCode (per-build language)
+		pageLang  string // p.Language (from filename suffix)
+		want      string
 	}{
 		{
 			name:      "zh-cn build default prefix",

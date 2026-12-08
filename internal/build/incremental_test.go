@@ -88,8 +88,8 @@ func TestIncrementalRender_ReusesCacheFromFullBuild(t *testing.T) {
 
 	cache := NewPipelineCache()
 	opts := Options{
-		SourceDir:    srcDir,
-		OutputDir:    outDir,
+		SourceDir:     srcDir,
+		OutputDir:     outDir,
 		PipelineCache: cache,
 	}
 	if _, err := BuildSite(opts); err != nil {

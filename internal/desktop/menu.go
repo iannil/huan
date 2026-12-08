@@ -6,24 +6,21 @@ import (
 	"github.com/egoist/mygo"
 )
 
-// Controller abstracts the app-level actions the menus trigger. It keeps
-// menu wiring testable and decoupled from the MyGo app lifecycle (Task 8
-// implements it on top of ServeRuntime).
+// Controller abstracts the app-level actions triggered by desktop menus.
 type Controller interface {
-	ToggleServe()       // start/stop the in-process server
-	Rebuild()           // one-click production build
-	CopyAdminToken()    // copy the current admin API token to the clipboard
-	OpenSiteFolder()    // reveal site root in Finder
-	OpenSiteInBrowser() // open siteURL in default browser
+	ToggleServe()
+	Rebuild()
+	CopyAdminToken()
+	OpenSiteFolder()
+	OpenSiteInBrowser()
 	SwitchSite(path string)
-	ChooseSite() // open directory picker and switch
-	OpenLogs()   // reveal log directory in Finder
-	ShowWindow() // create/focus the admin window
+	ChooseSite()
+	OpenLogs()
+	ShowWindow()
 	Quit()
-	ShowDiagnostics() // open the startup-diagnostics dialog
+	ShowDiagnostics()
 }
 
-// Menu item IDs used for dynamic updates.
 const (
 	itemToggleServe = "toggle-serve"
 	itemRebuild     = "rebuild"
@@ -31,84 +28,64 @@ const (
 	itemDiag        = "startup-diag"
 )
 
-// BuildTrayMenu assembles the tray menu; recents are the recent site paths.
-// adminAuthRequired=false (admin.requireToken: false) omits the copy-token
-// item — there is no token to copy.
-func BuildTrayMenu(c Controller, recents []string, adminAuthRequired bool) *mygo.Menu {
+func menuBtn(label, id string, fn func()) *mygo.MenuItem {
+	return &mygo.MenuItem{Label: label, ID: id, Click: func(*mygo.MenuItem, *mygo.Window) { fn() }}
+}
+
+func commonSiteItems(c Controller, adminAuthRequired bool) []*mygo.MenuItem {
 	items := []*mygo.MenuItem{
-		{Label: "打开预览窗口", ID: "show-window", Click: func(*mygo.MenuItem, *mygo.Window) { c.ShowWindow() }},
-		{Label: "启动/停止预览服务", ID: itemToggleServe, Click: func(*mygo.MenuItem, *mygo.Window) { c.ToggleServe() }},
-		{Label: "一键构建站点", ID: itemRebuild, Click: func(*mygo.MenuItem, *mygo.Window) { c.Rebuild() }},
+		menuBtn("打开预览窗口", "show-window", c.ShowWindow),
+		menuBtn("启动/停止预览服务", itemToggleServe, c.ToggleServe),
+		menuBtn("一键构建站点", itemRebuild, c.Rebuild),
 	}
 	if adminAuthRequired {
-		items = append(items, &mygo.MenuItem{Label: "复制管理 Token", ID: itemCopyToken, Click: func(*mygo.MenuItem, *mygo.Window) { c.CopyAdminToken() }})
+		items = append(items, menuBtn("复制管理 Token", itemCopyToken, c.CopyAdminToken))
 	}
-	items = append(items,
-		&mygo.MenuItem{Label: diagMenuLabel(0), ID: itemDiag, Click: func(*mygo.MenuItem, *mygo.Window) { c.ShowDiagnostics() }},
-		mygo.Separator(),
-		&mygo.MenuItem{Label: "打开站点目录", ID: "open-folder", Click: func(*mygo.MenuItem, *mygo.Window) { c.OpenSiteFolder() }},
-		&mygo.MenuItem{Label: "在浏览器打开站点", ID: "open-browser", Click: func(*mygo.MenuItem, *mygo.Window) { c.OpenSiteInBrowser() }},
-		&mygo.MenuItem{Label: "打开日志目录", ID: "open-logs", Click: func(*mygo.MenuItem, *mygo.Window) { c.OpenLogs() }},
-		mygo.Separator(),
+	return append(items,
+		menuBtn(diagMenuLabel(0), itemDiag, c.ShowDiagnostics), mygo.Separator(),
+		menuBtn("打开站点目录", "open-folder", c.OpenSiteFolder),
+		menuBtn("在浏览器打开站点", "open-browser", c.OpenSiteInBrowser),
 	)
+}
+
+// BuildTrayMenu assembles the tray menu with recent site paths.
+func BuildTrayMenu(c Controller, recents []string, adminAuthRequired bool) *mygo.Menu {
+	items := append(commonSiteItems(c, adminAuthRequired), menuBtn("打开日志目录", "open-logs", c.OpenLogs), mygo.Separator())
 	if len(recents) > 0 {
 		subs := make([]*mygo.MenuItem, 0, len(recents)+1)
 		for _, p := range recents {
 			p := p
-			subs = append(subs, &mygo.MenuItem{Label: p, Click: func(*mygo.MenuItem, *mygo.Window) { c.SwitchSite(p) }})
+			subs = append(subs, menuBtn(p, "", func() { c.SwitchSite(p) }))
 		}
-		subs = append(subs, &mygo.MenuItem{Label: "选择其他目录…", ID: "choose-site", Click: func(*mygo.MenuItem, *mygo.Window) { c.ChooseSite() }})
+		subs = append(subs, menuBtn("选择其他目录…", "choose-site", c.ChooseSite))
 		items = append(items, &mygo.MenuItem{Label: "切换站点", Type: mygo.MenuItemSubmenu, Submenu: subs})
 	} else {
-		items = append(items, &mygo.MenuItem{Label: "选择站点目录…", ID: "choose-site", Click: func(*mygo.MenuItem, *mygo.Window) { c.ChooseSite() }})
+		items = append(items, menuBtn("选择站点目录…", "choose-site", c.ChooseSite))
 	}
-	items = append(items, mygo.Separator(), &mygo.MenuItem{Label: "退出 huan", ID: "quit", Click: func(*mygo.MenuItem, *mygo.Window) { c.Quit() }})
-	return mygo.NewMenu(items)
+	return mygo.NewMenu(append(items, mygo.Separator(), menuBtn("退出 huan", "quit", c.Quit)))
 }
 
 // BuildAppMenu assembles the macOS application menu.
-// adminAuthRequired=false (admin.requireToken: false) omits the copy-token
-// item — there is no token to copy (same rule as BuildTrayMenu).
 func BuildAppMenu(c Controller, adminAuthRequired bool) *mygo.Menu {
-	siteItems := []*mygo.MenuItem{
-		{Label: "打开预览窗口", Click: func(*mygo.MenuItem, *mygo.Window) { c.ShowWindow() }},
-		{Label: "启动/停止预览服务", Click: func(*mygo.MenuItem, *mygo.Window) { c.ToggleServe() }},
-		{Label: "一键构建站点", Click: func(*mygo.MenuItem, *mygo.Window) { c.Rebuild() }},
-	}
-	if adminAuthRequired {
-		siteItems = append(siteItems, &mygo.MenuItem{Label: "复制管理 Token", ID: itemCopyToken, Click: func(*mygo.MenuItem, *mygo.Window) { c.CopyAdminToken() }})
-	}
-	siteItems = append(siteItems,
-		&mygo.MenuItem{Label: diagMenuLabel(0), ID: itemDiag, Click: func(*mygo.MenuItem, *mygo.Window) { c.ShowDiagnostics() }},
-		mygo.Separator(),
-		&mygo.MenuItem{Label: "打开站点目录", Click: func(*mygo.MenuItem, *mygo.Window) { c.OpenSiteFolder() }},
-		&mygo.MenuItem{Label: "在浏览器打开站点", Click: func(*mygo.MenuItem, *mygo.Window) { c.OpenSiteInBrowser() }},
-	)
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{Role: mygo.RoleAppMenu},
-		{Label: "站点", Submenu: siteItems},
+		{Label: "站点", Submenu: commonSiteItems(c, adminAuthRequired)},
 		{Role: mygo.RoleClose},
 		{Role: mygo.RoleQuit},
 	})
 }
 
-// MenuSet holds the live tray/app menus. Items the app updates dynamically
-// are looked up by ID on TrayMenu (see SetServing/SetBuilding).
+// MenuSet holds the live tray and application menus.
 type MenuSet struct {
 	Tray     *mygo.Tray
 	AppMenu  *mygo.Menu
 	TrayMenu *mygo.Menu
 }
 
-// BuildTray creates the tray icon with its menu.
+// BuildTray creates the tray icon and installs the tray and app menus.
 func BuildTray(c Controller, recents []string, adminAuthRequired bool) (*MenuSet, error) {
 	trayMenu := BuildTrayMenu(c, recents, adminAuthRequired)
-	tray, err := mygo.NewTray(mygo.TrayOptions{
-		Icon:           trayPNG,
-		IconIsTemplate: true,
-		ToolTip:        "huan",
-		Menu:           trayMenu,
-	})
+	tray, err := mygo.NewTray(mygo.TrayOptions{Icon: trayPNG, IconIsTemplate: true, ToolTip: "huan", Menu: trayMenu})
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +95,7 @@ func BuildTray(c Controller, recents []string, adminAuthRequired bool) (*MenuSet
 	return &MenuSet{Tray: tray, AppMenu: appMenu, TrayMenu: trayMenu}, nil
 }
 
-// SetServing updates the serve toggle label; native menu items update in place.
+// SetServing updates the serve toggle label in place.
 func (m *MenuSet) SetServing(serving bool) {
 	label := "启动预览服务"
 	if serving {
@@ -136,7 +113,6 @@ func (m *MenuSet) SetBuilding(building bool) {
 	}
 }
 
-// diagMenuLabel renders the startup-diagnostics menu title for n items.
 func diagMenuLabel(n int) string {
 	if n <= 0 {
 		return "启动诊断…"
@@ -147,28 +123,18 @@ func diagMenuLabel(n int) string {
 // SetDiagCount updates the startup-diagnostics item label in both menus.
 func (m *MenuSet) SetDiagCount(n int) {
 	label := diagMenuLabel(n)
-	if item := m.TrayMenu.ItemByID(itemDiag); item != nil {
-		item.SetLabel(label)
-	}
-	if item := m.AppMenu.ItemByID(itemDiag); item != nil {
-		item.SetLabel(label)
+	for _, menu := range []*mygo.Menu{m.TrayMenu, m.AppMenu} {
+		if item := menu.ItemByID(itemDiag); item != nil {
+			item.SetLabel(label)
+		}
 	}
 }
 
-// RefreshRecents rebuilds both live menus (recent list changed). The
-// adminAuthRequired flag re-applies the copy-token visibility rule on every
-// rebuild (admin.requireToken can only change with a serve restart, and the
-// app menu is built once in onReady before the first Start — when the flag
-// is still the true default — so it must be rebuilt here to actually lose
-// or regain the copy-token item).
+// RefreshRecents rebuilds both live menus when recents or auth requirements change.
 func (m *MenuSet) RefreshRecents(c Controller, recents []string, adminAuthRequired bool) error {
-	menu := BuildTrayMenu(c, recents, adminAuthRequired)
-	m.TrayMenu = menu
-	m.Tray.SetMenu(menu)
-	appMenu := BuildAppMenu(c, adminAuthRequired)
-	m.AppMenu = appMenu
-	// New menus carry itemDiag/itemCopyToken IDs, so SetDiagCount lookups
-	// keep working after the swap.
-	mygo.App.SetMenu(appMenu)
+	m.TrayMenu = BuildTrayMenu(c, recents, adminAuthRequired)
+	m.Tray.SetMenu(m.TrayMenu)
+	m.AppMenu = BuildAppMenu(c, adminAuthRequired)
+	mygo.App.SetMenu(m.AppMenu)
 	return nil
 }

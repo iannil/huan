@@ -18,17 +18,10 @@ type InjectOptions struct {
 	PageTitle            string // page title (already known)
 }
 
-// setDefaults fills zero-valued fields with defaults.
+// setDefaults fills zero-valued length with default without overriding explicit false booleans.
 func (o *InjectOptions) setDefaults() {
 	if o.DescriptionMaxLength <= 0 {
 		o.DescriptionMaxLength = 160
-	}
-	// InjectOG and InjectTwitter default to true
-	if !o.InjectOG {
-		o.InjectOG = true
-	}
-	if !o.InjectTwitter {
-		o.InjectTwitter = true
 	}
 }
 
@@ -240,22 +233,21 @@ func ExtractPlainText(htmlSrc string) string {
 	return analyzeHTML(htmlSrc).plainText()
 }
 
-// TruncateToWordBoundary truncates text to maxLen characters at the last word boundary.
+// TruncateToWordBoundary truncates text to at most maxLen runes (never splitting
+// a multi-byte UTF-8 rune) at the last space boundary when available.
 func TruncateToWordBoundary(text string, maxLen int) string {
-	if len(text) <= maxLen {
+	if maxLen <= 0 {
+		return ""
+	}
+	runes := []rune(text)
+	if len(runes) <= maxLen {
 		return text
 	}
-	// Find last space before maxLen
-	trimmed := text[:maxLen]
+	trimmed := string(runes[:maxLen])
 	if idx := strings.LastIndex(trimmed, " "); idx > 0 {
-		return text[:idx]
+		return trimmed[:idx]
 	}
-	// No word boundary found — only truncate if the trimmed portion is all one word.
-	// Check if the rest after maxLen has a space too; if not, return original.
-	if strings.Contains(text[maxLen:], " ") {
-		return trimmed
-	}
-	return text
+	return trimmed
 }
 
 func getAttr(n *html.Node, key string) string {
