@@ -14,8 +14,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/iannil/huan/internal/build"
 	"github.com/iannil/huan/internal/build/snapshot"
 	"github.com/iannil/huan/internal/config"
 	"github.com/iannil/huan/internal/observability"
@@ -128,12 +128,8 @@ func TestBuildCreatesSnapshotUnderProjectRoot(t *testing.T) {
 	if want := filepath.Join(site, ".huan", "snapshots", "docs"); dir != want {
 		t.Fatalf("snapshot dir %q, want %q", dir, want)
 	}
-	snap, err := snapshot.Load(dir)
-	if err != nil {
-		t.Fatalf("load snapshot: %v", err)
-	}
-	if len(snap.Entries) == 0 {
-		t.Fatal("snapshot has no entries")
+	if _, err := build.ReadPersistentHeader(dir); err != nil {
+		t.Fatalf("load persistent snapshot header: %v", err)
 	}
 	if snapshot.InProgress(dir) {
 		t.Fatal("in-progress marker left after a successful build")
@@ -321,8 +317,8 @@ func TestSnapshotBlockerReasons(t *testing.T) {
 			if bs == nil {
 				t.Fatalf("no snapshot state; stderr:\n%s", errOut.String())
 			}
-			if tc.disabled && bs.Session() != nil {
-				t.Fatal("a disabled snapshot must not hand a session to the build")
+			if tc.disabled && !bs.Disabled() {
+				t.Fatal("a disabled snapshot must report Disabled()")
 			}
 			bs.Finish(nil)
 			if !strings.Contains(out.String(), tc.want) || strings.Count(out.String(), "Snapshot:") != 1 {
@@ -337,62 +333,6 @@ func TestSnapshotBlockerReasons(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// dev hashes the plugin .so files once and reuses the identities while the
-// registered plugins and the stat of their files stay the same.
-func TestDevPluginIDsReusedUntilSoChanges(t *testing.T) {
-	snapshotTestEnv(t)
-	site := writeSnapshotSite(t, "")
-	cfg, err := config.Load(site)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pluginsDir := t.TempDir()
-	so := filepath.Join(pluginsDir, "my-plugin.so")
-	old := time.Now().Add(-time.Hour)
-	writeSo := func(data string) {
-		t.Helper()
-		if err := os.WriteFile(so, []byte(data), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(so, old, old); err != nil {
-			t.Fatal(err)
-		}
-	}
-	writeSo("version one")
-	reg := plugin.NewRegistry()
-	if err := reg.Register(&stubPlainPlugin{name: "my_plugin"}); err != nil {
-		t.Fatal(err)
-	}
-	r := &devRebuilder{cmd: newDevCmd(), sourceDir: site, reg: reg}
-
-	h1, err := r.headerFor(cfg, pluginsDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sum1 := sha256.Sum256([]byte("version one"))
-	if len(h1.Plugins) != 1 || h1.Plugins[0].Hash != hex.EncodeToString(sum1[:]) {
-		t.Fatalf("plugins %+v", h1.Plugins)
-	}
-	r.pluginIDs[0].Hash = "cached" // visible only if the next header reuses it
-	h2, err := r.headerFor(cfg, pluginsDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if h2.Plugins[0].Hash != "cached" {
-		t.Fatalf("unchanged .so was hashed again: %+v", h2.Plugins)
-	}
-
-	writeSo("version two, longer")
-	h3, err := r.headerFor(cfg, pluginsDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sum3 := sha256.Sum256([]byte("version two, longer"))
-	if h3.Plugins[0].Hash != hex.EncodeToString(sum3[:]) {
-		t.Fatalf("a changed .so was not hashed again: %+v", h3.Plugins)
 	}
 }
 
@@ -488,15 +428,14 @@ func TestSnapshotPluginIDsFailClosed(t *testing.T) {
 
 func TestPanicDuringBuildKeepsMarker(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "snapshot")
-	session := snapshot.Open(snapshot.SessionOptions{Dir: dir, PublishDir: t.TempDir()})
-	if session.Disabled() || !snapshot.InProgress(dir) {
-		t.Fatalf("session not recording (reason %q)", session.Reason())
+	if err := snapshot.MarkInProgress(dir); err != nil {
+		t.Fatal(err)
 	}
 	cmd := newBuildCmd()
 	var out bytes.Buffer
 	cmd.SetOut(&out)
 	cmd.SetErr(io.Discard)
-	bs := &buildSnapshot{cmd: cmd, session: session, logger: observability.NewLoggerWithWriter("", io.Discard)}
+	bs := &buildSnapshot{cmd: cmd, dir: dir, logger: observability.NewLoggerWithWriter("", io.Discard)}
 
 	var buildErr error
 	recovered := func() (r any) {
@@ -510,7 +449,7 @@ func TestPanicDuringBuildKeepsMarker(t *testing.T) {
 	if !snapshot.InProgress(dir) {
 		t.Fatal("in-progress marker cleared by a panicking build")
 	}
-	if _, err := snapshot.Load(dir); !errors.Is(err, os.ErrNotExist) {
+	if _, err := build.ReadPersistentHeader(dir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("snapshot saved by a panicking build (load err=%v)", err)
 	}
 	if strings.Contains(out.String(), "Snapshot:") {

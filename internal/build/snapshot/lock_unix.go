@@ -20,6 +20,5 @@ func lockFile(path string) (func(), bool, error) {
 		}
 		return nil, false, err
 	}
-	// Never unlink the lock file: replacing its inode would allow two holders.
 	return func() { _ = f.Close() }, true, nil
 }

@@ -10,7 +10,9 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -21,7 +23,6 @@ import (
 	"github.com/iannil/huan/internal/config"
 	"github.com/iannil/huan/internal/daemon/cache"
 	"github.com/iannil/huan/internal/daemon/contentindex"
-	"github.com/iannil/huan/internal/daemon/dag"
 	"github.com/iannil/huan/internal/daemon/eventbus"
 	"github.com/iannil/huan/internal/daemon/sse"
 	"github.com/iannil/huan/internal/deploy"
@@ -34,34 +35,102 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-var daemonVersion = "0.6.0"
+var (
+	daemonVersion     = "0.6.0"
+	daemonSkippedDirs = map[string]bool{"docs": true, "node_modules": true, ".git": true, "public": true, "resources": true, "assets": true}
+)
 
-// Options configures the daemon server.
-type Options struct {
-	SourceDir, ConfigPath, Port, Bind, TLSCert, TLSKey, PluginDir string
-	Systemd, BuildDrafts, DisableWatch, DisablePlugin             bool
-	BuildInterval                                                 time.Duration
-	PluginRegistry                                                *plugin.Registry
-	ThemeManager                                                  *theme.Manager
+type (
+	Options struct {
+		SourceDir, ConfigPath, Port, Bind, TLSCert, TLSKey, PluginDir string
+		Systemd, BuildDrafts, DisableWatch, DisablePlugin             bool
+		BuildInterval                                                 time.Duration
+		PluginRegistry                                                *plugin.Registry
+		ThemeManager                                                  *theme.Manager
+	}
+	Daemon struct {
+		opts          Options
+		cfg           *config.Config
+		bus           eventbus.EventBus
+		builder       *Builder
+		serving       *Serving
+		jitCache      *cache.JITCache
+		health        *HealthChecker
+		metrics       *MetricsCollector
+		pluginManager *plugin.LifecycleManager
+		themeManager  *theme.Manager
+		tmpDir        string
+	}
+	BuilderOptions struct {
+		SourceDir, OutputDir string
+		Bus                  eventbus.EventBus
+		JITCache             *cache.JITCache
+		Metrics              *MetricsCollector
+		BuildDrafts          bool
+		Logf                 func(format string, args ...any)
+		OnAfterBuild         func(*build.Result) error
+		ContentIndex         *contentindex.ContentIndex
+		ThemeManager         *theme.Manager
+		PluginRegistry       *plugin.Registry
+	}
+	Builder struct {
+		opts         BuilderOptions
+		queueMu      sync.Mutex
+		busy         bool
+		pendingFn    func() error
+		themeManager *theme.Manager
+		engine       *build.IncrementalEngine
+	}
+	ServingOptions struct {
+		OutputDir, Bind, Port, TLSCert, TLSKey string
+		AdminHandler, ContentAPI               http.Handler
+		JITCache                               *cache.JITCache
+		Builder                                *Builder
+		Bus                                    eventbus.EventBus
+		Logf                                   func(format string, args ...any)
+		Health                                 *HealthChecker
+		Metrics                                *MetricsCollector
+		SSEHub                                 *sse.SSEHub
+	}
+	Serving struct {
+		opts    ServingOptions
+		httpSrv *http.Server
+	}
+	WatcherOptions struct {
+		SourceDir string
+		Debounce  time.Duration
+		OnChange  func(changedFiles []string)
+		Logf      func(format string, args ...any)
+	}
+	Watcher struct {
+		inner *dev.Watcher
+		fsw   *fsnotify.Watcher
+	}
+	HealthChecker struct {
+		startTime time.Time
+		ready     atomic.Bool
+	}
+	SystemdNotifier struct {
+		enabled bool
+		socket  string
+	}
+	MetricsCollector struct {
+		buildCount, buildFailures, cacheHits, cacheMisses prometheus.Counter
+		buildDuration                                     prometheus.Histogram
+		requestCount                                      *prometheus.CounterVec
+		requestDuration                                   *prometheus.HistogramVec
+		reg                                               *prometheus.Registry
+	}
+)
+
+func goLog(label string, ignore error, fn func() error) {
+	go func() {
+		if err := fn(); err != nil && err != ignore {
+			log.Printf("daemon: %s error: %v", label, err)
+		}
+	}()
 }
 
-// Daemon holds the long-running server state.
-type Daemon struct {
-	opts          Options
-	cfg           *config.Config
-	bus           eventbus.EventBus
-	builder       *Builder
-	serving       *Serving
-	dag           *dag.DependencyGraph
-	jitCache      *cache.JITCache
-	health        *HealthChecker
-	metrics       *MetricsCollector
-	pluginManager *plugin.LifecycleManager
-	themeManager  *theme.Manager
-	tmpDir        string
-}
-
-// Run starts the daemon and blocks until a shutdown signal arrives.
 func Run(opts Options) error {
 	cfg, err := config.Load(opts.SourceDir)
 	if err != nil {
@@ -72,12 +141,7 @@ func Run(opts Options) error {
 		return fmt.Errorf("daemon: mkdtemp: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
-
-	d := &Daemon{
-		opts: opts, cfg: cfg, bus: eventbus.NewChannelBus(),
-		jitCache: cache.NewJITCache(1000, 5*time.Minute),
-		health:   NewHealthChecker(), metrics: NewMetricsCollector(), dag: dag.NewDependencyGraph(), tmpDir: tmpDir,
-	}
+	d := &Daemon{opts: opts, cfg: cfg, bus: eventbus.NewChannelBus(), jitCache: cache.NewJITCache(1000, 5*time.Minute), health: NewHealthChecker(), metrics: NewMetricsCollector(), tmpDir: tmpDir}
 	var contentAPI http.Handler
 	var contentIdx *contentindex.ContentIndex
 	if cfg.AI.ContentAPI {
@@ -91,8 +155,7 @@ func Run(opts Options) error {
 	if plugRegistry == nil {
 		plugRegistry = plugin.NewRegistry()
 	}
-	d.themeManager = opts.ThemeManager
-	if d.themeManager == nil {
+	if d.themeManager = opts.ThemeManager; d.themeManager == nil {
 		d.themeManager = theme.NewManager(plugRegistry)
 	}
 	if cfg.Theme != "" {
@@ -100,49 +163,37 @@ func Run(opts Options) error {
 			log.Printf("daemon: theme activate %q: %v", cfg.Theme, err)
 		}
 	}
-	pluginDir := opts.PluginDir
-	if pluginDir == "" {
-		pluginDir = filepath.Join(opts.SourceDir, "plugins")
-	}
 	if !opts.DisablePlugin {
+		pluginDir := opts.PluginDir
+		if pluginDir == "" {
+			pluginDir = filepath.Join(opts.SourceDir, "plugins")
+		}
 		d.pluginManager = plugin.NewLifecycleManager(plugRegistry, plugin.NewLoader(pluginDir), d.bus)
 		d.pluginManager.OnWarnings = func(ws []plugin.LoadWarning) { plugin.PrintWarnings(os.Stderr, ws) }
 		d.pluginManager.SetCapabilityDetector(detectPluginCapabilities)
-	}
-	d.builder = NewBuilder(BuilderOptions{
-		SourceDir: opts.SourceDir, OutputDir: tmpDir, Bus: d.bus, DAG: d.dag,
-		JITCache: d.jitCache, Metrics: d.metrics, BuildDrafts: opts.BuildDrafts, Logf: log.Printf,
-		PipelineCache: build.NewPipelineCache(), ContentIndex: contentIdx, ThemeManager: d.themeManager, PluginRegistry: opts.PluginRegistry,
-	})
-	if d.pluginManager != nil {
 		if err := d.pluginManager.Start(context.Background()); err != nil {
 			log.Printf("daemon: plugin manager start warning: %v", err)
 		}
 	}
+	d.builder = NewBuilder(BuilderOptions{opts.SourceDir, tmpDir, d.bus, d.jitCache, d.metrics, opts.BuildDrafts, log.Printf, nil, contentIdx, d.themeManager, plugRegistry})
 	adminToken, _, err := resolveAdminToken(opts.Bind, cfg.Admin.RequireTokenEnabled())
 	if err != nil {
 		return err
 	}
 	adminHandler := admin.NewHandler(admin.HandlerOptions{
 		Cfg: cfg, SourceDir: opts.SourceDir, Rebuild: d.builder.TriggerRebuild,
-		ServeURL: fmt.Sprintf("http://%s:%s/", opts.Bind, opts.Port), BindAddr: opts.Bind,
-		Token: adminToken, RequireToken: cfg.Admin.RequireTokenEnabled(),
-		MemoryDir: filepath.Join(opts.SourceDir, "memory", "daily"), PluginManager: d.pluginManager, ThemeManager: d.themeManager,
+		ServeURL: fmt.Sprintf("http://%s:%s/", opts.Bind, opts.Port), BindAddr: opts.Bind, Token: adminToken,
+		RequireToken: cfg.Admin.RequireTokenEnabled(), MemoryDir: filepath.Join(opts.SourceDir, "memory", "daily"),
+		PluginManager: d.pluginManager, ThemeManager: d.themeManager,
 	})
 	sseHub := sse.NewSSEHub(log.Printf)
 	sseHub.SubscribeBus(d.bus)
 	runCtx, runCancel := context.WithCancel(context.Background())
 	defer runCancel()
 	sseHub.Start(runCtx)
-
-	d.serving = NewServing(ServingOptions{
-		OutputDir: tmpDir, Bind: opts.Bind, Port: opts.Port, TLSCert: opts.TLSCert, TLSKey: opts.TLSKey,
-		AdminHandler: adminHandler, JITCache: d.jitCache, Builder: d.builder, Bus: d.bus,
-		Health: d.health, Metrics: d.metrics, ContentAPI: contentAPI, SSEHub: sseHub, Logf: log.Printf,
-	})
+	d.serving = NewServing(ServingOptions{tmpDir, opts.Bind, opts.Port, opts.TLSCert, opts.TLSKey, adminHandler, contentAPI, d.jitCache, d.builder, d.bus, log.Printf, d.health, d.metrics, sseHub})
 	d.bus.Subscribe(eventbus.EventContentChanged, d.builder.HandleContentChanged)
 	d.bus.Subscribe(eventbus.EventCacheUpdated, d.serving.HandleCacheUpdated)
-
 	if err := d.builder.FullBuild(context.Background()); err != nil {
 		return fmt.Errorf("daemon: initial build failed: %w", err)
 	}
@@ -150,9 +201,14 @@ func Run(opts Options) error {
 		go func() {
 			ticker := time.NewTicker(opts.BuildInterval)
 			defer ticker.Stop()
-			for range ticker.C {
-				if err := d.builder.FullBuild(context.Background()); err != nil {
-					log.Printf("daemon: periodic rebuild failed: %v", err)
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case <-ticker.C:
+					if err := d.builder.FullBuild(runCtx); err != nil {
+						log.Printf("daemon: periodic rebuild failed: %v", err)
+					}
 				}
 			}
 		}()
@@ -160,42 +216,28 @@ func Run(opts Options) error {
 	d.health.SetReady(true)
 	notifier := NewSystemdNotifier(opts.Systemd)
 	notifier.Ready()
-
 	if !opts.DisableWatch {
-		if watcher, err := NewWatcher(WatcherOptions{
-			SourceDir: opts.SourceDir, Logf: log.Printf,
-			OnChange: func(changedFiles []string) {
-				_ = d.bus.Publish(context.Background(), eventbus.Event{
-					Type: eventbus.EventContentChanged, Timestamp: time.Now(), Payload: map[string]any{"changed_files": changedFiles},
-				})
-			},
-		}); err != nil {
+		if watcher, err := NewWatcher(WatcherOptions{SourceDir: opts.SourceDir, Logf: log.Printf, OnChange: func(files []string) {
+			_ = d.bus.Publish(context.Background(), eventbus.Event{Type: eventbus.EventContentChanged, Timestamp: time.Now(), Payload: map[string]any{"changed_files": files}})
+		}}); err != nil {
 			log.Printf("daemon: watcher unavailable: %v", err)
 		} else {
-			go func() {
-				if err := watcher.Run(runCtx); err != nil && err != context.Canceled {
-					log.Printf("daemon: watcher error: %v", err)
-				}
-			}()
+			goLog("watcher", context.Canceled, func() error { return watcher.Run(runCtx) })
 		}
 	}
-	go func() {
-		if err := d.serving.Start(runCtx); err != nil && err != http.ErrServerClosed {
-			log.Printf("daemon: serving error: %v", err)
-		}
-	}()
+	goLog("serving", http.ErrServerClosed, func() error { return d.serving.Start(runCtx) })
 	<-WaitForShutdown()
 	notifier.Stopping()
+	runCancel()
+	sseHub.Close()
 	if d.pluginManager != nil {
 		d.pluginManager.Stop()
 	}
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer shutdownCancel()
 	_ = d.serving.Shutdown(shutdownCtx)
-	_ = d.bus.Close()
-	return nil
+	return d.bus.Close()
 }
-
 func detectPluginCapabilities(p plugin.Plugin) string {
 	var caps []string
 	if _, ok := p.(deploy.Deployer); ok {
@@ -209,47 +251,129 @@ func detectPluginCapabilities(p plugin.Plugin) string {
 	}
 	return strings.Join(caps, ",")
 }
-
 func resolveAdminToken(bind string, requireToken bool) (string, bool, error) {
-	token, fromEnv := admin.ResolveToken()
-	if err := admin.CheckBindSafety(bind, token, requireToken); err != nil {
-		return "", false, err
+	return admin.ResolveOrGenerateToken(bind, requireToken, true)
+}
+
+func NewBuilder(opts BuilderOptions) *Builder {
+	if opts.Logf == nil {
+		opts.Logf = func(string, ...any) {}
 	}
-	if !requireToken {
-		admin.PrintAuthDisabledNotice()
-		return token, fromEnv, nil
+	return &Builder{opts: opts, themeManager: opts.ThemeManager, engine: build.NewIncrementalEngine(build.Options{SourceDir: opts.SourceDir, OutputDir: opts.OutputDir, IncludeDrafts: opts.BuildDrafts})}
+}
+func (b *Builder) publish(ctx context.Context, et eventbus.EventType, payload any) {
+	if b.opts.Bus != nil {
+		_ = b.opts.Bus.Publish(ctx, eventbus.Event{Type: et, Timestamp: time.Now(), Payload: payload})
 	}
-	if !fromEnv {
-		var err error
-		if token, err = admin.GenerateToken(); err != nil {
-			return "", false, fmt.Errorf("generate admin token: %w", err)
+}
+func (b *Builder) reloadContentIndex() {
+	if b.opts.ContentIndex != nil {
+		if err := b.opts.ContentIndex.LoadFromDir(b.opts.OutputDir); err != nil {
+			b.opts.Logf("builder: content index reload: %v", err)
 		}
-		admin.MustPrintAutoGeneratedToken(token, true)
 	}
-	return token, fromEnv, nil
 }
-
-// --- Serving ---
-
-type ServingOptions struct {
-	OutputDir, Bind, Port, TLSCert, TLSKey string
-	AdminHandler, ContentAPI               http.Handler
-	JITCache                               *cache.JITCache
-	Builder                                *Builder
-	Bus                                    eventbus.EventBus
-	Logf                                   func(format string, args ...any)
-	Health                                 *HealthChecker
-	Metrics                                *MetricsCollector
-	SSEHub                                 *sse.SSEHub
+func (b *Builder) recordFail(ctx context.Context, payload any) {
+	b.engine.Reset()
+	b.opts.Metrics.RecordBuildFailure()
+	b.publish(ctx, eventbus.EventBuildFailed, payload)
 }
-
-type Serving struct {
-	opts    ServingOptions
-	httpSrv *http.Server
+func (b *Builder) FullBuild(ctx context.Context) error {
+	return b.QueueBuild(ctx, func() error { return b.executeFullBuild(ctx) })
+}
+func (b *Builder) executeFullBuild(ctx context.Context) error {
+	b.publish(ctx, eventbus.EventBuildStarted, nil)
+	_ = os.MkdirAll(b.opts.OutputDir, 0o755)
+	opts := build.Options{
+		SourceDir: b.opts.SourceDir, OutputDir: b.opts.OutputDir, IncludeDrafts: b.opts.BuildDrafts,
+		Logf: b.opts.Logf, ThemeManager: b.themeManager, PluginRegistry: b.opts.PluginRegistry, Engine: b.engine,
+	}
+	if b.opts.OnAfterBuild != nil {
+		opts.AfterBuild = func(r *build.Result, _ build.RenderPageFunc) error { return b.opts.OnAfterBuild(r) }
+	}
+	start := time.Now()
+	result, err := build.BuildSite(opts)
+	if err != nil {
+		b.recordFail(ctx, err.Error())
+		return fmt.Errorf("full build: %w", err)
+	}
+	b.opts.Metrics.RecordBuild(time.Since(start))
+	b.opts.Logf("builder: full build complete: %d pages, %d files, %d bytes", result.PagesRendered, result.FilesWritten, result.BytesWritten)
+	if b.opts.JITCache != nil {
+		b.opts.JITCache.Clear()
+	}
+	b.reloadContentIndex()
+	b.publish(ctx, eventbus.EventBuildCompleted, result)
+	return nil
+}
+func (b *Builder) QueueBuild(ctx context.Context, buildFn func() error) error {
+	b.queueMu.Lock()
+	if b.busy {
+		b.pendingFn = buildFn
+		b.queueMu.Unlock()
+		return nil
+	}
+	b.busy = true
+	b.queueMu.Unlock()
+	cur := buildFn
+	var lastErr error
+	defer func() { b.queueMu.Lock(); b.busy, b.pendingFn = false, nil; b.queueMu.Unlock() }()
+	for {
+		if err := cur(); err != nil {
+			lastErr = err
+		}
+		b.queueMu.Lock()
+		next := b.pendingFn
+		if next == nil {
+			b.busy = false
+			b.queueMu.Unlock()
+			return lastErr
+		}
+		b.pendingFn = nil
+		b.queueMu.Unlock()
+		cur = next
+	}
+}
+func (b *Builder) HandleContentChanged(ctx context.Context, event eventbus.Event) error {
+	if payload, ok := event.Payload.(map[string]any); ok {
+		if files, _ := payload["changed_files"].([]string); len(files) > 0 {
+			return b.QueueBuild(ctx, func() error { return b.IncrementalBuild(ctx, files) })
+		}
+	}
+	return b.FullBuild(ctx)
+}
+func (b *Builder) IncrementalBuild(ctx context.Context, changedFiles []string) error {
+	if build.HasTemplateChanges(changedFiles, b.opts.SourceDir) || b.engine == nil || len(changedFiles) == 0 {
+		return b.executeFullBuild(ctx)
+	}
+	handled, res, err := b.engine.TryIncremental(changedFiles)
+	if !handled {
+		return b.executeFullBuild(ctx)
+	}
+	if err != nil {
+		b.recordFail(ctx, map[string]any{"error": err.Error()})
+		return fmt.Errorf("incremental build: %w", err)
+	}
+	b.opts.Metrics.RecordBuild(res.Duration)
+	if b.opts.JITCache != nil {
+		for _, u := range res.AffectedURLs {
+			b.opts.JITCache.Remove(u)
+		}
+	}
+	if slices.ContainsFunc(res.WrittenFiles, func(f string) bool { return strings.HasPrefix(f, "api/") }) {
+		b.reloadContentIndex()
+	}
+	b.publish(ctx, eventbus.EventBuildCompleted, map[string]any{"incremental": true, "pages": len(res.AffectedURLs)})
+	return nil
+}
+func (b *Builder) TriggerRebuild() {
+	b.publish(context.Background(), eventbus.EventContentChanged, map[string]any{"trigger": "admin"})
+}
+func (b *Builder) RenderPageJIT(_ context.Context, pageURL string) (string, error) {
+	return b.engine.RenderPageJIT(pageURL)
 }
 
 func NewServing(opts ServingOptions) *Serving { return &Serving{opts: opts} }
-
 func (s *Serving) Start(ctx context.Context) error {
 	mux := http.NewServeMux()
 	if s.opts.Health != nil {
@@ -260,14 +384,16 @@ func (s *Serving) Start(ctx context.Context) error {
 			_, _ = w.Write([]byte(`{"status":"ok","uptime":"0s"}`))
 		})
 	}
-	if s.opts.Metrics != nil {
-		mux.Handle("/metrics", s.opts.Metrics.Handler())
-	}
-	if s.opts.AdminHandler != nil {
-		mux.Handle("/admin/", s.opts.AdminHandler)
-	}
-	if s.opts.ContentAPI != nil {
-		mux.Handle("/api/v1/", s.opts.ContentAPI)
+	for _, r := range []struct {
+		p string
+		h http.Handler
+	}{{"/metrics", nil}, {"/admin/", s.opts.AdminHandler}, {"/api/v1/", s.opts.ContentAPI}} {
+		if r.p == "/metrics" && s.opts.Metrics != nil {
+			r.h = s.opts.Metrics.Handler()
+		}
+		if r.h != nil {
+			mux.Handle(r.p, r.h)
+		}
 	}
 	if s.opts.SSEHub != nil {
 		mux.HandleFunc("/api/v1/events", s.opts.SSEHub.HandleSubscribe)
@@ -276,9 +402,9 @@ func (s *Serving) Start(ctx context.Context) error {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if dev.PathResolvesToFile(s.opts.OutputDir, r.URL.Path) {
 			fileServer.ServeHTTP(w, r)
-			return
+		} else {
+			s.jitFallback(w, r)
 		}
-		s.jitFallback(w, r)
 	})
 	s.httpSrv = &http.Server{Addr: fmt.Sprintf("%s:%s", s.opts.Bind, s.opts.Port), Handler: mux}
 	s.opts.Logf("serving: listening on %s", s.httpSrv.Addr)
@@ -287,88 +413,55 @@ func (s *Serving) Start(ctx context.Context) error {
 	}
 	return s.httpSrv.ListenAndServe()
 }
-
 func (s *Serving) Shutdown(ctx context.Context) error {
 	if s.httpSrv != nil {
 		return s.httpSrv.Shutdown(ctx)
 	}
 	return nil
 }
-
 func (s *Serving) HandleCacheUpdated(ctx context.Context, event eventbus.Event) error {
 	s.opts.Logf("serving: cache updated")
 	return nil
 }
-
 func (s *Serving) jitFallback(w http.ResponseWriter, r *http.Request) {
-	p := r.URL.Path
-	if entry := s.opts.JITCache.Get(p); entry != nil {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("X-Huan-Cache", "jit")
-		_, _ = w.Write(entry.HTML)
+	p, cacheKey := r.URL.Path, strings.TrimSuffix(r.URL.Path, "/")+"/"
+	if entry := s.opts.JITCache.Get(cacheKey); entry != nil {
+		writeJITHTML(w, "jit", entry.HTML)
 		return
 	}
 	if s.opts.Builder != nil {
-		html, err := s.opts.Builder.RenderPageJIT(r.Context(), p)
-		if err != nil {
-			s.opts.Logf("serving: JIT render failed for %s: %v", p, err)
-			http.NotFound(w, r)
+		if html, err := s.opts.Builder.RenderPageJIT(r.Context(), p); err == nil {
+			b := []byte(html)
+			s.opts.JITCache.Set(cacheKey, &cache.JITEntry{Path: cacheKey, HTML: b, RenderedAt: time.Now(), TTL: 5 * time.Minute})
+			writeJITHTML(w, "jit-hit", b)
 			return
+		} else {
+			s.opts.Logf("serving: JIT render failed for %s: %v", p, err)
 		}
-		s.opts.JITCache.Set(p, &cache.JITEntry{Path: p, HTML: []byte(html), RenderedAt: time.Now(), TTL: 5 * time.Minute})
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("X-Huan-Cache", "jit-hit")
-		_, _ = w.Write([]byte(html))
-		return
 	}
 	http.NotFound(w, r)
 }
-
-// --- Watcher (delegates to internal/dev.Watcher) ---
-
-type WatcherOptions struct {
-	SourceDir string
-	Debounce  time.Duration
-	OnChange  func(changedFiles []string)
-	Logf      func(format string, args ...any)
-}
-
-type Watcher struct {
-	inner *dev.Watcher
-	fsw   *fsnotify.Watcher
-}
-
-var daemonSkippedDirs = map[string]bool{
-	"layouts": true, "static": true, "themes": true, "docs": true,
-	"node_modules": true, ".git": true, "public": true, "resources": true, "assets": true,
+func writeJITHTML(w http.ResponseWriter, status string, body []byte) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Huan-Cache", status)
+	_, _ = w.Write(body)
 }
 
 func NewWatcher(opts WatcherOptions) (*Watcher, error) {
 	w, err := dev.NewWatcher(dev.WatcherOptions{
-		SourceDir:  opts.SourceDir,
-		Debounce:   opts.Debounce,
-		OnChanges:  opts.OnChange,
-		Logf:       opts.Logf,
-		IgnoreDirs: []string{"layouts", "static", "themes", "docs", "node_modules", ".git", "public", "resources", "assets"},
+		SourceDir: opts.SourceDir, Debounce: opts.Debounce, OnChanges: opts.OnChange, Logf: opts.Logf,
+		IgnoreDirs: []string{"docs", "node_modules", ".git", "public", "resources", "assets"},
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &Watcher{inner: w, fsw: w.FSW()}, nil
+	return &Watcher{w, w.FSW()}, nil
 }
-
 func (w *Watcher) Run(ctx context.Context) error { return w.inner.Run(ctx) }
 func (w *Watcher) isIgnored(p string) bool       { return w.inner.IsIgnored(p) }
 func (w *Watcher) isSkippedDir(p string) bool {
 	base := filepath.Base(p)
 	return strings.HasPrefix(base, ".") || daemonSkippedDirs[base]
-}
-
-// --- Health, Lifecycle, Metrics ---
-
-type HealthChecker struct {
-	startTime time.Time
-	ready     atomic.Bool
 }
 
 func NewHealthChecker() *HealthChecker       { return &HealthChecker{startTime: time.Now()} }
@@ -385,69 +478,68 @@ func (h *HealthChecker) Handler() http.HandlerFunc {
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "uptime": time.Since(h.startTime).String(), "version": daemonVersion})
 	}
 }
-
-type SystemdNotifier struct {
-	enabled bool
-	socket  string
-}
-
 func NewSystemdNotifier(enabled bool) *SystemdNotifier {
 	socket := os.Getenv("NOTIFY_SOCKET")
-	return &SystemdNotifier{enabled: enabled && socket != "", socket: socket}
+	return &SystemdNotifier{enabled && socket != "", socket}
 }
 func (n *SystemdNotifier) Ready()            { n.send("READY=1") }
 func (n *SystemdNotifier) Stopping()         { n.send("STOPPING=1") }
 func (n *SystemdNotifier) Status(msg string) { n.send("STATUS=" + msg) }
 func (n *SystemdNotifier) send(msg string) {
-	if !n.enabled || n.socket == "" {
-		return
-	}
-	if conn, err := net.DialUnix("unixgram", nil, &net.UnixAddr{Name: n.socket, Net: "unixgram"}); err == nil {
-		_, _ = conn.Write([]byte(msg))
-		_ = conn.Close()
+	if n.enabled && n.socket != "" {
+		if conn, err := net.DialUnix("unixgram", nil, &net.UnixAddr{Name: n.socket, Net: "unixgram"}); err == nil {
+			_, _ = conn.Write([]byte(msg))
+			_ = conn.Close()
+		}
 	}
 }
-
 func WaitForShutdown() <-chan os.Signal {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
 	return ch
 }
-
-type MetricsCollector struct {
-	buildCount, buildFailures, cacheHits, cacheMisses prometheus.Counter
-	buildDuration                                     prometheus.Histogram
-	requestCount                                      *prometheus.CounterVec
-	requestDuration                                   *prometheus.HistogramVec
-	reg                                               *prometheus.Registry
-}
-
 func NewMetricsCollector() *MetricsCollector {
 	reg := prometheus.NewRegistry()
 	f := promauto.With(reg)
+	cnt := func(n, h string) prometheus.Counter { return f.NewCounter(prometheus.CounterOpts{Name: n, Help: h}) }
 	return &MetricsCollector{
-		buildCount:      f.NewCounter(prometheus.CounterOpts{Name: "huan_build_total", Help: "Total number of builds."}),
+		buildCount:      cnt("huan_build_total", "Total number of builds."),
 		buildDuration:   f.NewHistogram(prometheus.HistogramOpts{Name: "huan_build_duration_seconds", Help: "Build duration in seconds.", Buckets: prometheus.DefBuckets}),
-		buildFailures:   f.NewCounter(prometheus.CounterOpts{Name: "huan_build_failures_total", Help: "Total number of failed builds."}),
+		buildFailures:   cnt("huan_build_failures_total", "Total number of failed builds."),
 		requestCount:    f.NewCounterVec(prometheus.CounterOpts{Name: "huan_http_requests_total", Help: "Total number of HTTP requests."}, []string{"method", "path"}),
 		requestDuration: f.NewHistogramVec(prometheus.HistogramOpts{Name: "huan_http_request_duration_seconds", Help: "HTTP request duration in seconds.", Buckets: prometheus.DefBuckets}, []string{"method"}),
-		cacheHits:       f.NewCounter(prometheus.CounterOpts{Name: "huan_cache_hits_total", Help: "Total number of JIT cache hits."}),
-		cacheMisses:     f.NewCounter(prometheus.CounterOpts{Name: "huan_cache_misses_total", Help: "Total number of JIT cache misses."}),
+		cacheHits:       cnt("huan_cache_hits_total", "Total number of JIT cache hits."),
+		cacheMisses:     cnt("huan_cache_misses_total", "Total number of JIT cache misses."),
 		reg:             reg,
 	}
 }
-
 func (m *MetricsCollector) RecordBuild(d time.Duration) {
-	m.buildCount.Inc()
-	m.buildDuration.Observe(d.Seconds())
+	if m != nil {
+		m.buildCount.Inc()
+		m.buildDuration.Observe(d.Seconds())
+	}
 }
-func (m *MetricsCollector) RecordBuildFailure() { m.buildFailures.Inc() }
+func (m *MetricsCollector) RecordBuildFailure() {
+	if m != nil {
+		m.buildFailures.Inc()
+	}
+}
+func (m *MetricsCollector) RecordCacheHit() {
+	if m != nil {
+		m.cacheHits.Inc()
+	}
+}
+func (m *MetricsCollector) RecordCacheMiss() {
+	if m != nil {
+		m.cacheMisses.Inc()
+	}
+}
 func (m *MetricsCollector) RecordRequest(method, p string, d time.Duration) {
-	m.requestCount.WithLabelValues(method, p).Inc()
-	m.requestDuration.WithLabelValues(method).Observe(d.Seconds())
+	if m != nil {
+		m.requestCount.WithLabelValues(method, p).Inc()
+		m.requestDuration.WithLabelValues(method).Observe(d.Seconds())
+	}
 }
-func (m *MetricsCollector) RecordCacheHit()  { m.cacheHits.Inc() }
-func (m *MetricsCollector) RecordCacheMiss() { m.cacheMisses.Inc() }
 func (m *MetricsCollector) Handler() http.Handler {
 	return promhttp.HandlerFor(m.reg, promhttp.HandlerOpts{})
 }

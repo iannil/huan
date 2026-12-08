@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +28,7 @@ import (
 	"github.com/iannil/huan/internal/image"
 	"github.com/iannil/huan/internal/observability"
 	"github.com/iannil/huan/internal/plugin"
+	"github.com/iannil/huan/internal/release"
 	"github.com/iannil/huan/internal/theme"
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
@@ -38,7 +38,6 @@ const (
 	markdownDiskCacheBytes = 512 << 20
 	devMarkdownCacheBytes  = 128 << 20
 	devGateMaxWait         = 30 * time.Second
-	devPluginStampRacy     = 2 * time.Second
 	verifyListLimit        = 50
 )
 
@@ -46,64 +45,81 @@ var (
 	errVerifyDiffers = errors.New("verify: incremental output differs from a clean full build")
 	devCmd           = newDevCmd()
 	devStartHook     func(gate *dev.Gate, liveDir string)
+	executableHash   = sync.OnceValues(func() (string, error) {
+		p, err := os.Executable()
+		if err != nil {
+			return "", err
+		}
+		return release.SHA256File(p)
+	})
 )
 
-type siteBuildEnv struct {
-	cfg                                                             *config.Config
-	sourceDir, outputDir, baseURLOverride, pluginsDir               string
-	includeDrafts, includeFuture, includeExpired, parallelLanguages bool
-	minifyOverride                                                  *bool
-	reg                                                             *plugin.Registry
-	themeMgr                                                        *theme.Manager
-}
-
-type buildSnapshot struct {
-	cmd      *cobra.Command
-	timings  *build.Timings
-	session  *snapshot.Session
-	logger   *observability.Logger
-	disabled snapshot.Reason
-}
-
-type buildSnapshotInput struct {
-	cfg                              *config.Config
-	reg                              *plugin.Registry
-	themeMgr                         *theme.Manager
-	pluginsDir, sourceDir, outputDir string
-	params                           snapshot.Params
-	parallel                         bool
-}
+type (
+	siteBuildEnv struct {
+		cfg                                                             *config.Config
+		sourceDir, outputDir, baseURLOverride, pluginsDir               string
+		includeDrafts, includeFuture, includeExpired, parallelLanguages bool
+		minifyOverride                                                  *bool
+		reg                                                             *plugin.Registry
+		themeMgr                                                        *theme.Manager
+	}
+	buildSnapshot struct {
+		cmd              *cobra.Command
+		timings          *build.Timings
+		dir              string
+		hdr              snapshot.Header
+		reason, disabled snapshot.Reason
+		unlock           func()
+		logger           *observability.Logger
+		finished         bool
+	}
+	buildSnapshotInput struct {
+		cfg                              *config.Config
+		reg                              *plugin.Registry
+		themeMgr                         *theme.Manager
+		pluginsDir, sourceDir, outputDir string
+		params                           snapshot.Params
+		parallel                         bool
+	}
+	devRebuilder struct {
+		cmd              *cobra.Command
+		liveDir, nextDir string
+		swapper          *build.BuildDirSwapper
+		runBuild         func(build.Options) error
+		engine           *build.IncrementalEngine
+	}
+)
 
 func newBuildCmd() *cobra.Command {
 	cmd := newCmd("build", "Build the site", nil, runBuild)
 	addCommonBuildFlags(cmd)
-	f := cmd.Flags()
-	f.Bool("verify", false, "after building, compare the output with a clean full build in a temporary directory")
-	f.StringArray("known-instability", nil, "JSON file whose baseline_unstable paths are checked for presence only (requires --verify; repeatable)")
-	f.BoolP("buildFuture", "F", false, "include content with publishDate in the future")
-	f.BoolP("buildExpired", "E", false, "include expired content")
-	f.StringP("destination", "d", "", "filesystem path to write files to (overrides publishDir)")
-	f.StringP("baseURL", "b", "", "hostname to the root (overrides baseURL)")
-	f.Bool("minify", false, "minify output (overrides config)")
+	addFlags(cmd,
+		flagSpec{"verify", "", "after building, compare the output with a clean full build in a temporary directory", false},
+		flagSpec{"buildFuture", "F", "include content with publishDate in the future", false},
+		flagSpec{"buildExpired", "E", "include expired content", false}, flagSpec{"minify", "", "minify output (overrides config)", false},
+		flagSpec{"destination", "d", "filesystem path to write files to (overrides publishDir)", ""}, flagSpec{"baseURL", "b", "hostname to the root (overrides baseURL)", ""},
+	)
+	cmd.Flags().StringArray("known-instability", nil, "JSON file whose baseline_unstable paths are checked for presence only (requires --verify; repeatable)")
 	return cmd
 }
-
 func addCommonBuildFlags(cmd *cobra.Command) {
 	addBuildCacheFlags(cmd)
-	f := cmd.Flags()
-	f.BoolP("buildDrafts", "D", false, "include draft content")
-	f.Bool("timings", false, "report build stage durations")
-	f.String("plugins", "", "path to plugins directory (overrides sourceDir/plugins/)")
+	addFlags(cmd, flagSpec{"buildDrafts", "D", "include draft content", false}, flagSpec{"timings", "", "report build stage durations", false},
+		flagSpec{"plugins", "", "path to plugins directory (overrides sourceDir/plugins/)", ""})
 }
-
 func addBuildCacheFlags(cmd *cobra.Command) {
-	f := cmd.Flags()
-	f.Bool("noCache", false, "disable reusable build caches")
-	f.String("cacheDir", "", "build cache root (default: $HUAN_HOME/cache)")
-	f.Bool("full", false, "force a full build, ignoring the previous build snapshot")
-	f.Bool("noSnapshot", false, "disable the build snapshot (incremental builds) without disabling other caches")
+	addFlags(cmd, flagSpec{"noCache", "", "disable reusable build caches", false}, flagSpec{"full", "", "force a full build, ignoring the previous build snapshot", false},
+		flagSpec{"noSnapshot", "", "disable the build snapshot (incremental builds) without disabling other caches", false},
+		flagSpec{"cacheDir", "", "build cache root (default: $HUAN_HOME/cache)", ""})
 }
-
+func (e *siteBuildEnv) buildOpts(outputDir string, timings *build.Timings, mc *build.MarkdownCache, logf func(string, ...any), pSnapDir string, pHeader *snapshot.Header) build.Options {
+	return build.Options{
+		Timings: timings, MarkdownCache: mc, Logf: logf, SourceDir: e.sourceDir, OutputDir: outputDir,
+		IncludeDrafts: e.includeDrafts, IncludeFuture: e.includeFuture, IncludeExpired: e.includeExpired,
+		BaseURLOverride: e.baseURLOverride, MinifyOverride: e.minifyOverride, PluginRegistry: e.reg, ThemeManager: e.themeMgr,
+		ParallelLanguages: e.cfg.IsMultiLanguage() && e.parallelLanguages, PersistentSnapDir: pSnapDir, PersistentHeader: pHeader,
+	}
+}
 func runBuild(cmd *cobra.Command, _ []string) (buildErr error) {
 	defer startCPUProfile()()
 	if os.Getenv("GOGC") == "" {
@@ -117,45 +133,58 @@ func runBuild(cmd *cobra.Command, _ []string) (buildErr error) {
 		return errors.New("--known-instability requires --verify")
 	}
 	var presenceOnly map[string]bool
-	if verifyOn {
-		var err error
-		if presenceOnly, err = loadKnownInstability(files); err != nil {
-			return err
+	var env *siteBuildEnv
+	step(&buildErr, "", func() (e error) {
+		if verifyOn {
+			presenceOnly, e = loadKnownInstability(files)
 		}
+		return
+	})
+	step(&buildErr, "", func() (e error) { env, e = prepareSiteBuild(cmd, timings, sourceDir); return })
+	if buildErr != nil {
+		return buildErr
 	}
-	env, err := prepareSiteBuild(cmd, timings, sourceDir)
-	if err != nil {
-		return err
+	doVerify := func(snapDir string) error {
+		if !verifyOn {
+			return nil
+		}
+		return timings.Measure("cli", "verify", func() error {
+			return verifyAgainstFull(env.outputDir, cleanBuildFunc(env), presenceOnly, snapDir, cmd.OutOrStdout())
+		})
 	}
-	if err := func() (err error) {
+	return func() (err error) {
+		params := buildSnapshotParams(env.includeDrafts, env.includeFuture, env.includeExpired, env.baseURLOverride, env.minifyOverride)
+		if env.reg != nil && env.cfg.ShouldCleanPublishDir() && !snapshotFlagsDisable(cmd) && !flagBool(cmd, "full") {
+			if h, herr := snapshotHeader(env.cfg, env.reg, fallback(env.pluginsDir, plugin.DirFromSource(env.sourceDir)), params); herr == nil {
+				sd := snapshot.Dir(absOrClean(env.sourceDir), absOrClean(env.outputDir))
+				opts := env.buildOpts(env.outputDir, nil, nil, nil, "", nil)
+				opts.CfgOverride = env.cfg
+				if handled, res, incErr := build.TryPersistentIncremental(opts, sd, h); handled {
+					if incErr != nil {
+						return incErr
+					}
+					fmt.Fprintf(cmd.OutOrStdout(), "Snapshot: mode=incremental reason=- written=%d skipped=0 removed=0 (%s, %s)\n", len(res.WrittenFiles), res.Mode, res.Duration.Round(time.Microsecond))
+					return doVerify(sd)
+				}
+			}
+		}
 		var snap *buildSnapshot
 		if env.reg != nil {
-			snap = startBuildSnapshot(cmd, timings, buildSnapshotInput{
-				cfg: env.cfg, reg: env.reg, themeMgr: env.themeMgr, pluginsDir: env.pluginsDir,
-				sourceDir: env.sourceDir, outputDir: env.outputDir,
-				params:   buildSnapshotParams(env.includeDrafts, env.includeFuture, env.includeExpired, env.baseURLOverride, env.minifyOverride),
-				parallel: env.cfg.IsMultiLanguage() && env.parallelLanguages,
-			})
+			snap = startBuildSnapshot(cmd, timings, buildSnapshotInput{cfg: env.cfg, reg: env.reg, themeMgr: env.themeMgr, pluginsDir: env.pluginsDir, sourceDir: env.sourceDir, outputDir: env.outputDir, params: params})
 		}
 		defer finishSnapshot(snap, &err)
 		mc := commandMarkdownCache(cmd, timings)
 		defer func() { pruneCommandCache(cmd, mc, timings); mc.Close() }()
-		return runSiteBuild(env, env.outputDir, timings, mc, func(format string, args ...any) { fmt.Fprintf(cmd.OutOrStdout(), format, args...) }, os.Stdout, snap.Session())
-	}(); err != nil {
-		return err
-	}
-	if !verifyOn {
-		return nil
-	}
-	snapDir := ""
-	if !snapshotFlagsDisable(cmd) {
-		snapDir = snapshot.Dir(absOrClean(env.sourceDir), absOrClean(env.outputDir))
-	}
-	return timings.Measure("cli", "verify", func() error {
-		return verifyAgainstFull(env.outputDir, cleanBuildFunc(env), presenceOnly, snapDir, cmd.OutOrStdout())
-	})
+		pSnapDir, pHeader := "", (*snapshot.Header)(nil)
+		if snap != nil && snap.disabled == "" {
+			pSnapDir, pHeader = snap.dir, &snap.hdr
+		}
+		if err = runSiteBuild(env, env.outputDir, timings, mc, func(format string, args ...any) { fmt.Fprintf(cmd.OutOrStdout(), format, args...) }, os.Stdout, pSnapDir, pHeader); err != nil {
+			return err
+		}
+		return doVerify(pSnapDir)
+	}()
 }
-
 func prepareSiteBuild(cmd *cobra.Command, timings *build.Timings, source string) (*siteBuildEnv, error) {
 	var cfg *config.Config
 	if err := timings.Measure("cli", "config preparation", func() (err error) { cfg, err = config.Load(source); return }); err != nil {
@@ -163,54 +192,26 @@ func prepareSiteBuild(cmd *cobra.Command, timings *build.Timings, source string)
 	}
 	env := &siteBuildEnv{
 		cfg: cfg, sourceDir: source, outputDir: fallback(flagStr(cmd, "destination"), filepath.Join(source, cfg.PublishDir)),
-		includeDrafts: flagBool(cmd, "buildDrafts"), includeFuture: flagBool(cmd, "buildFuture"),
-		includeExpired: flagBool(cmd, "buildExpired"), baseURLOverride: flagStr(cmd, "baseURL"),
-		pluginsDir: flagStr(cmd, "plugins"), parallelLanguages: os.Getenv("HUAN_PARALLEL_LANGS") == "1",
+		includeDrafts: flagBool(cmd, "buildDrafts"), includeFuture: flagBool(cmd, "buildFuture"), includeExpired: flagBool(cmd, "buildExpired"),
+		baseURLOverride: flagStr(cmd, "baseURL"), pluginsDir: flagStr(cmd, "plugins"), parallelLanguages: os.Getenv("HUAN_PARALLEL_LANGS") != "0",
 	}
 	if cmd.Flags().Changed("minify") {
 		m := flagBool(cmd, "minify")
 		env.minifyOverride = &m
 	}
 	_ = timings.Measure("cli", "registry + theme preparation", func() error {
-		env.reg, _ = newPluginRegistry(cfg, source, env.pluginsDir)
-		env.themeMgr = initThemeManager(cfg, env.reg, os.Stderr)
+		reg, regErr := newPluginRegistry(cfg, source, env.pluginsDir)
+		if regErr != nil {
+			fmt.Fprintf(cmd.ErrOrStderr(), "huan: warning: plugin registry: %v\n", regErr)
+		}
+		env.reg, env.themeMgr = reg, initThemeManager(cfg, reg, os.Stderr)
 		return nil
 	})
 	return env, nil
 }
-
-func runSiteBuild(env *siteBuildEnv, outputDir string, timings *build.Timings, mc *build.MarkdownCache, logf func(string, ...any), summary io.Writer, session *snapshot.Session) error {
-	opts := build.Options{
-		Timings: timings, MarkdownCache: mc, Logf: logf, SourceDir: env.sourceDir, OutputDir: outputDir,
-		IncludeDrafts: env.includeDrafts, IncludeFuture: env.includeFuture, IncludeExpired: env.includeExpired,
-		BaseURLOverride: env.baseURLOverride, MinifyOverride: env.minifyOverride,
-		PluginRegistry: env.reg, ThemeManager: env.themeMgr, Snapshot: session,
-		ParallelLanguages: env.cfg.IsMultiLanguage() && env.parallelLanguages,
-	}
-	return executeSiteBuild(env.cfg, opts, summary, func() *plugin.Registry { return env.reg }, map[bool]string{true: "after build"}[env.cfg.IsMultiLanguage()])
+func runSiteBuild(env *siteBuildEnv, outputDir string, timings *build.Timings, mc *build.MarkdownCache, logf func(string, ...any), summary io.Writer, pSnapDir string, pHeader *snapshot.Header) error {
+	return executeSiteBuild(env.cfg, env.buildOpts(outputDir, timings, mc, logf, pSnapDir, pHeader), summary, func() *plugin.Registry { return env.reg }, map[bool]string{true: "after build"}[env.cfg.IsMultiLanguage()])
 }
-
-var executableHash = sync.OnceValues(func() (string, error) {
-	p, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	return fileSHA256(p)
-})
-
-func fileSHA256(p string) (string, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err = io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
 func commandMarkdownCache(cmd *cobra.Command, timings *build.Timings) *build.MarkdownCache {
 	if flagBool(cmd, "noCache") {
 		return nil
@@ -231,7 +232,6 @@ func commandMarkdownCache(cmd *cobra.Command, timings *build.Timings) *build.Mar
 	})
 	return cache
 }
-
 func pruneCommandCache(cmd *cobra.Command, cache *build.MarkdownCache, timings *build.Timings) {
 	_ = timings.Measure("cli", "markdown cache maintenance", func() error {
 		if err := cache.PruneDisk(); err != nil {
@@ -240,15 +240,14 @@ func pruneCommandCache(cmd *cobra.Command, cache *build.MarkdownCache, timings *
 		return nil
 	})
 }
-
 func commandCacheDir(cmd *cobra.Command) string {
 	dir := flagStr(cmd, "cacheDir")
 	if dir == "" {
-		home := plugin.HuanHome()
-		if home == "" {
+		if home := plugin.HuanHome(); home != "" {
+			dir = filepath.Join(home, "cache")
+		} else {
 			return ""
 		}
-		dir = filepath.Join(home, "cache")
 	}
 	return absOrClean(filepath.Join(dir, "markdown"))
 }
@@ -262,7 +261,6 @@ func snapshotHeader(cfg *config.Config, reg *plugin.Registry, pluginsDir string,
 	}
 	return snapshotHeaderWithPlugins(cfg, plugins, p)
 }
-
 func snapshotHeaderWithPlugins(cfg *config.Config, plugins []snapshot.PluginID, p snapshot.Params) (hdr snapshot.Header, err error) {
 	exe, err := executableHash()
 	if err != nil {
@@ -279,7 +277,6 @@ func snapshotHeaderWithPlugins(cfg *config.Config, plugins []snapshot.PluginID, 
 	}
 	return snapshot.Header{Format: snapshot.FormatVersion, Executable: exe, Plugins: plugins, ConfigHash: sha256.Sum256(data), Params: p}, nil
 }
-
 func snapshotPluginIDs(reg *plugin.Registry, pluginsDir string) ([]snapshot.PluginID, error) {
 	if reg == nil {
 		return nil, nil
@@ -292,7 +289,7 @@ func snapshotPluginIDs(reg *plugin.Registry, pluginsDir string) ([]snapshot.Plug
 		if soPath == "" {
 			return nil, fmt.Errorf("plugin %q: cannot identify its .so (no %s in $HUAN_HOME/plugins or %s)", p.Name(), soFile, pluginsDir)
 		}
-		sum, err := fileSHA256(soPath)
+		sum, err := release.SHA256File(soPath)
 		if err != nil {
 			return nil, fmt.Errorf("hash plugin %q: %w", p.Name(), err)
 		}
@@ -301,18 +298,13 @@ func snapshotPluginIDs(reg *plugin.Registry, pluginsDir string) ([]snapshot.Plug
 	sort.Slice(ids, func(i, j int) bool { return ids[i].Name < ids[j].Name })
 	return ids, nil
 }
-
 func buildSnapshotParams(includeDrafts, includeFuture, includeExpired bool, baseURLOverride string, minifyOverride *bool) snapshot.Params {
-	p := snapshot.Params{
-		IncludeDrafts: includeDrafts, IncludeFuture: includeFuture, IncludeExpired: includeExpired,
-		BaseURLOverride: baseURLOverride, StrictI18N: os.Getenv("HUAN_STRICT_I18N"),
-	}
+	p := snapshot.Params{IncludeDrafts: includeDrafts, IncludeFuture: includeFuture, IncludeExpired: includeExpired, BaseURLOverride: baseURLOverride, StrictI18N: os.Getenv("HUAN_STRICT_I18N")}
 	if minifyOverride != nil {
 		p.MinifyOverride = strconv.FormatBool(*minifyOverride)
 	}
 	return p
 }
-
 func snapshotBlockers(cmd *cobra.Command, cfg *config.Config, reg *plugin.Registry, themeMgr *theme.Manager, sourceDir, outputDir string, parallel bool) snapshot.Blockers {
 	hasThemeHooks := false
 	if themeMgr != nil {
@@ -325,36 +317,20 @@ func snapshotBlockers(cmd *cobra.Command, cfg *config.Config, reg *plugin.Regist
 		return absOrClean(p)
 	}
 	return snapshot.Blockers{
-		ForceFull: flagBool(cmd, "full"), NoCache: flagBool(cmd, "noCache"),
-		ParallelLanguages: parallel, CleanDisabled: !cfg.ShouldCleanPublishDir(),
-		OutputIsSource: resolve(outputDir) == resolve(sourceDir), ThemeHooks: hasThemeHooks,
-		NonIncrementalPlugin: build.NonIncrementalOutputPlugin(reg),
-		ImageProcessor:       reg != nil && len(plugin.Find[image.ImageProcessor](reg)) > 0,
+		ForceFull: flagBool(cmd, "full"), NoCache: flagBool(cmd, "noCache"), ParallelLanguages: parallel,
+		CleanDisabled: !cfg.ShouldCleanPublishDir(), OutputIsSource: resolve(outputDir) == resolve(sourceDir), ThemeHooks: hasThemeHooks,
+		NonIncrementalPlugin: build.NonIncrementalOutputPlugin(reg), ImageProcessor: reg != nil && len(plugin.Find[image.ImageProcessor](reg)) > 0,
 	}
 }
-
 func absOrClean(p string) string {
 	if abs, err := filepath.Abs(p); err == nil {
 		return abs
 	}
 	return filepath.Clean(p)
 }
-
 func snapshotFlagsDisable(cmd *cobra.Command) bool {
 	return flagBool(cmd, "noCache") || flagBool(cmd, "noSnapshot")
 }
-
-func snapshotLogf(errOut io.Writer) func(string, ...any) {
-	return func(format string, args ...any) { fmt.Fprintf(errOut, "huan: %s\n", fmt.Sprintf(format, args...)) }
-}
-
-func snapshotModeReason(s *snapshot.Session) (string, string) {
-	if s.Incremental() {
-		return "incremental", "-"
-	}
-	return "full", fallback(string(s.Reason()), "-")
-}
-
 func startBuildSnapshot(cmd *cobra.Command, timings *build.Timings, in buildSnapshotInput) *buildSnapshot {
 	if snapshotFlagsDisable(cmd) {
 		return nil
@@ -362,33 +338,48 @@ func startBuildSnapshot(cmd *cobra.Command, timings *build.Timings, in buildSnap
 	if in.parallel {
 		return &buildSnapshot{cmd: cmd, timings: timings, disabled: snapshot.ReasonParallelLanguages}
 	}
-	var session *snapshot.Session
+	var bs *buildSnapshot
 	_ = timings.Measure("cli", "snapshot open", func() error {
 		h, err := snapshotHeader(in.cfg, in.reg, fallback(in.pluginsDir, plugin.DirFromSource(in.sourceDir)), in.params)
 		if err != nil {
 			fmt.Fprintf(cmd.ErrOrStderr(), "huan: build snapshot disabled: %v\n", err)
 			return nil
 		}
-		b := snapshotBlockers(cmd, in.cfg, in.reg, in.themeMgr, in.sourceDir, in.outputDir, in.parallel)
+		blockers := snapshotBlockers(cmd, in.cfg, in.reg, in.themeMgr, in.sourceDir, in.outputDir, in.parallel)
+		if r := snapshot.Decide(nil, nil, h, blockers, false, true); r.DisablesSnapshot() {
+			bs = &buildSnapshot{cmd: cmd, timings: timings, disabled: r}
+			return nil
+		}
 		root, pub := absOrClean(in.sourceDir), absOrClean(in.outputDir)
-		session = snapshot.Open(snapshot.SessionOptions{
-			Dir: snapshot.Dir(root, pub), PublishDir: pub, Header: h, Blockers: b, Logf: snapshotLogf(cmd.ErrOrStderr()),
-		})
+		dir := snapshot.Dir(root, pub)
+		unlock, ok, lerr := snapshot.Lock(dir)
+		if lerr != nil || !ok {
+			fmt.Fprintf(cmd.ErrOrStderr(), "huan: snapshot lock %s not acquired (err=%v); building full without a snapshot\n", dir, lerr)
+			bs = &buildSnapshot{cmd: cmd, timings: timings, disabled: snapshot.ReasonLocked}
+			return nil
+		}
+		prevHdr, loadErr := build.ReadPersistentHeader(dir)
+		var prevSnap *snapshot.Snapshot
+		if prevHdr != nil {
+			prevSnap = &snapshot.Snapshot{Header: *prevHdr}
+		}
+		outInfo, statErr := os.Stat(pub)
+		reason := snapshot.Decide(prevSnap, loadErr, h, blockers, snapshot.InProgress(dir), statErr == nil && outInfo.IsDir())
+		if reason == "" {
+			reason = snapshot.ReasonNoSnapshot
+		}
+		if err := snapshot.MarkInProgress(dir); err != nil {
+			unlock()
+			bs = &buildSnapshot{cmd: cmd, timings: timings, disabled: snapshot.ReasonUnreadable}
+			return nil
+		}
+		logger := observability.NewLoggerWithWriter("", cmd.ErrOrStderr())
+		logger.Log("snapshot_mode", observability.EventPoint, map[string]any{"mode": "full", "reason": string(reason)})
+		bs = &buildSnapshot{cmd: cmd, timings: timings, dir: dir, hdr: h, reason: reason, unlock: unlock, logger: logger}
 		return nil
 	})
-	if session == nil {
-		return nil
-	}
-	bs := &buildSnapshot{cmd: cmd, timings: timings, session: session, logger: observability.NewLoggerWithWriter("", cmd.ErrOrStderr())}
-	if session.Disabled() {
-		bs.disabled = snapshot.Reason(fallback(string(session.Reason()), string(snapshot.ReasonUnreadable)))
-		return bs
-	}
-	mode, reason := snapshotModeReason(session)
-	bs.logger.Log("snapshot_mode", observability.EventPoint, map[string]any{"mode": mode, "reason": reason, "untrusted": session.Stats().Untrusted})
 	return bs
 }
-
 func finishSnapshot(snap *buildSnapshot, buildErr *error) {
 	if r := recover(); r != nil {
 		snap.Finish(fmt.Errorf("build panicked: %v", r))
@@ -396,47 +387,32 @@ func finishSnapshot(snap *buildSnapshot, buildErr *error) {
 	}
 	snap.Finish(*buildErr)
 }
-
-func (bs *buildSnapshot) Session() *snapshot.Session {
-	if bs == nil || bs.disabled != "" {
-		return nil
-	}
-	return bs.session
-}
-
+func (bs *buildSnapshot) Disabled() bool { return bs == nil || bs.disabled != "" }
 func (bs *buildSnapshot) Finish(buildErr error) {
-	if bs == nil {
+	if bs == nil || bs.finished {
 		return
 	}
+	bs.finished = true
+	if bs.unlock != nil {
+		defer bs.unlock()
+		bs.unlock = nil
+	}
 	if bs.disabled != "" {
-		if bs.session != nil {
-			_ = bs.session.Finish(buildErr)
-		}
 		if buildErr == nil {
 			fmt.Fprintf(bs.cmd.OutOrStdout(), "Snapshot: disabled reason=%s\n", fallback(string(bs.disabled), "-"))
 		}
 		return
 	}
-	_ = bs.timings.Measure("cli", "snapshot finish", func() error {
-		if err := bs.session.Finish(buildErr); err != nil {
+	if buildErr != nil {
+		return
+	}
+	if bs.dir != "" {
+		if err := snapshot.ClearInProgress(bs.dir); err != nil {
 			fmt.Fprintf(bs.cmd.ErrOrStderr(), "huan: build snapshot not saved: %v\n", err)
 		}
-		return nil
-	})
-	for _, removed := range bs.session.RemovedPaths() {
-		bs.logger.Log("snapshot_removed", observability.EventPoint, map[string]any{"path": removed})
 	}
-	if buildErr == nil {
-		if bs.session.Disabled() {
-			fmt.Fprintf(bs.cmd.OutOrStdout(), "Snapshot: disabled reason=%s\n", fallback(string(bs.session.Reason()), "-"))
-		} else {
-			st := bs.session.Stats()
-			mode, reason := snapshotModeReason(bs.session)
-			fmt.Fprintf(bs.cmd.OutOrStdout(), "Snapshot: mode=%s reason=%s written=%d skipped=%d removed=%d\n", mode, reason, st.Written, st.Skipped, st.Removed)
-		}
-	}
+	fmt.Fprintf(bs.cmd.OutOrStdout(), "Snapshot: mode=full reason=%s written=0 skipped=0 removed=0\n", fallback(string(bs.reason), "-"))
 }
-
 func loadKnownInstability(files []string) (map[string]bool, error) {
 	known := map[string]bool{}
 	for _, file := range files {
@@ -471,25 +447,26 @@ func loadKnownInstability(files []string) (map[string]bool, error) {
 	}
 	return known, nil
 }
-
 func cleanBuildFunc(env *siteBuildEnv) func(dir string) error {
 	return func(dir string) error {
-		return runSiteBuild(env, dir, nil, nil, func(string, ...any) {}, io.Discard, nil)
+		cleanEnv := *env
+		if reg, err := newPluginRegistry(env.cfg, env.sourceDir, env.pluginsDir); err == nil {
+			cleanEnv.reg, cleanEnv.themeMgr = reg, initThemeManager(env.cfg, reg, io.Discard)
+		}
+		return runSiteBuild(&cleanEnv, dir, nil, nil, func(string, ...any) {}, io.Discard, "", nil)
 	}
 }
-
 func verifyAgainstFull(publishDir string, runFull func(dir string) error, presenceOnly map[string]bool, snapshotDir string, out io.Writer) error {
 	tmp, err := os.MkdirTemp("", "huan-verify-*")
 	if err != nil {
 		return fmt.Errorf("verify: create temp dir: %w", err)
 	}
 	defer os.RemoveAll(tmp)
-	if err := runFull(tmp); err != nil {
-		return fmt.Errorf("verify: clean full build: %w", err)
-	}
-	diff, err := snapshot.CompareTrees(publishDir, tmp, presenceOnly)
+	var diff snapshot.TreeDiff
+	step(&err, "verify: clean full build", func() error { return runFull(tmp) })
+	step(&err, "verify", func() (e error) { diff, e = snapshot.CompareTrees(publishDir, tmp, presenceOnly); return })
 	if err != nil {
-		return fmt.Errorf("verify: %w", err)
+		return err
 	}
 	if err = reportVerify(out, diff); errors.Is(err, errVerifyDiffers) && snapshotDir != "" {
 		if info, statErr := os.Stat(snapshotDir); statErr == nil && info.IsDir() {
@@ -502,7 +479,6 @@ func verifyAgainstFull(publishDir string, runFull func(dir string) error, presen
 	}
 	return err
 }
-
 func reportVerify(out io.Writer, diff snapshot.TreeDiff) error {
 	if diff.Empty() {
 		fmt.Fprintf(out, "Verify: OK (%d files, %d exempt)\n", diff.Compared+len(diff.Exempt), len(diff.Exempt))
@@ -533,16 +509,14 @@ func newDevCmd() *cobra.Command {
 	cmd := newCmd("dev", "Start the development server", nil, runDev)
 	cmd.Long = "Start the development server with LiveReload, file watching, and admin panel."
 	addCommonBuildFlags(cmd)
-	f := cmd.Flags()
-	f.String("port", "1313", "port to serve on")
-	f.String("bind", "127.0.0.1", "interface to bind")
-	f.Bool("disableLiveReload", false, "disable browser auto-refresh")
-	f.Duration("debounce", 400*time.Millisecond, "file change debounce delay")
-	f.Bool("disableWatch", false, "do not watch files for changes")
-	f.String("adminDev", "", "admin UI Vite dev server URL (e.g. http://localhost:5173) for hot reload")
+	addFlags(cmd,
+		flagSpec{"port", "", "port to serve on", "1313"}, flagSpec{"bind", "", "interface to bind", "127.0.0.1"},
+		flagSpec{"adminDev", "", "admin UI Vite dev server URL (e.g. http://localhost:5173) for hot reload", ""},
+		flagSpec{"disableLiveReload", "", "disable browser auto-refresh", false}, flagSpec{"disableWatch", "", "do not watch files for changes", false},
+		flagSpec{"debounce", "", "file change debounce delay", 400 * time.Millisecond},
+	)
 	return cmd
 }
-
 func runDev(cmd *cobra.Command, _ []string) (devErr error) {
 	port, bind, pluginsDir := flagStr(cmd, "port"), flagStr(cmd, "bind"), flagStr(cmd, "plugins")
 	disableLR, includeDrafts := flagBool(cmd, "disableLiveReload"), flagBool(cmd, "buildDrafts")
@@ -552,46 +526,45 @@ func runDev(cmd *cobra.Command, _ []string) (devErr error) {
 			reportTimings(cmd, startupTimings, "build total", startupStart, devErr)
 		}
 	}()
-	var cfg *config.Config
-	if err := startupTimings.Measure("cli", "config preparation", func() (err error) { cfg, err = config.Load(sourceDir); return }); err != nil {
-		return fmt.Errorf("load config: %w", err)
-	}
-	requireToken := cfg.Admin.RequireTokenEnabled()
-	token, tokenFromEnv := admin.ResolveToken()
-	if err := admin.CheckBindSafety(bind, token, requireToken); err != nil {
+	var (
+		cfg          *config.Config
+		token, tmp   string
+		fromEnv, req bool
+		err          error
+	)
+	step(&err, "load config", func() error {
+		return startupTimings.Measure("cli", "config preparation", func() (e error) { cfg, e = config.Load(sourceDir); return })
+	})
+	step(&err, "", func() error {
+		req = cfg.Admin.RequireTokenEnabled()
+		token, fromEnv = admin.ResolveToken()
+		return admin.CheckBindSafety(bind, token, req)
+	})
+	step(&err, "generate admin token", func() (e error) {
+		if !req {
+			admin.PrintAuthDisabledNotice()
+		} else if !fromEnv {
+			if token, e = admin.GenerateToken(); e == nil {
+				admin.MustPrintAutoGeneratedToken(token, true)
+			}
+		}
+		return e
+	})
+	step(&err, "mkdtemp", func() (e error) { tmp, e = os.MkdirTemp("", "huan-dev-*"); return })
+	if err != nil {
 		return err
 	}
-	if !requireToken {
-		admin.PrintAuthDisabledNotice()
-	} else if !tokenFromEnv {
-		var err error
-		if token, err = admin.GenerateToken(); err != nil {
-			return fmt.Errorf("generate admin token: %w", err)
-		}
-		admin.MustPrintAutoGeneratedToken(token, true)
-	}
-	browserHost := bind
-	if bind == "0.0.0.0" || bind == "::" {
-		browserHost = "localhost"
-	}
-	devBaseURL := "http://" + browserHost + ":" + port + "/"
-	var lrURL string
+	defer func() { _ = os.RemoveAll(tmp); _ = os.RemoveAll(tmp + ".next") }()
+	browserHost := map[bool]string{false: bind, true: "localhost"}[bind == "0.0.0.0" || bind == "::"]
+	devBaseURL, lrURL := "http://"+browserHost+":"+port+"/", ""
 	var hub *dev.LiveReloadHub
 	if !disableLR {
 		lrURL, hub = "ws://"+browserHost+":"+port+"/livereload", dev.NewHub()
 	}
-	tmpDir, err := os.MkdirTemp("", "huan-dev-*")
-	if err != nil {
-		return fmt.Errorf("mkdtemp: %w", err)
-	}
-	defer os.RemoveAll(tmpDir)
-	defer os.RemoveAll(tmpDir + ".next")
-
 	logf := func(format string, a ...any) { fmt.Printf(format, a...) }
 	buildOpts := build.Options{
-		Timings: startupTimings, MarkdownCache: commandMarkdownCache(cmd, startupTimings),
-		SourceDir: sourceDir, OutputDir: tmpDir, IncludeDrafts: includeDrafts,
-		InjectLiveReload: !disableLR, LiveReloadURL: lrURL, BaseURLOverride: devBaseURL, Logf: logf,
+		Timings: startupTimings, MarkdownCache: commandMarkdownCache(cmd, startupTimings), SourceDir: sourceDir, OutputDir: tmp,
+		IncludeDrafts: includeDrafts, InjectLiveReload: !disableLR, LiveReloadURL: lrURL, BaseURLOverride: devBaseURL, Logf: logf,
 	}
 	defer buildOpts.MarkdownCache.Close()
 	if !flagBool(cmd, "noCache") {
@@ -607,9 +580,7 @@ func runDev(cmd *cobra.Command, _ []string) (devErr error) {
 	})
 	var swapper build.BuildDirSwapper
 	rebuilder := &devRebuilder{
-		cmd: cmd, sourceDir: sourceDir, liveDir: tmpDir, nextDir: tmpDir + ".next",
-		pluginsDir: pluginsDir, reg: reg, themeMgr: themeMgr, includeDrafts: includeDrafts,
-		injectLR: !disableLR, lrURL: lrURL, baseURL: devBaseURL, swapper: &swapper,
+		cmd: cmd, liveDir: tmp, nextDir: tmp + ".next", swapper: &swapper,
 		runBuild: func(opts build.Options) error {
 			defer pruneCommandCache(cmd, opts.MarkdownCache, opts.Timings)
 			return executeSiteBuild(cfg, opts, os.Stdout, func() *plugin.Registry {
@@ -625,26 +596,25 @@ func runDev(cmd *cobra.Command, _ []string) (devErr error) {
 	if startupErr != nil {
 		return startupErr
 	}
-
 	ctx, cancel := context.WithCancel(cmdCtx(cmd))
 	defer cancel()
 	gate := dev.NewGate(devGateMaxWait)
 	gate.SetLiveReloadURL(lrURL)
 	if devStartHook != nil {
-		devStartHook(gate, tmpDir)
+		devStartHook(gate, tmp)
 	}
 	var watcherWG sync.WaitGroup
 	queue := dev.NewRebuildQueue(func(paths []string) {
 		gen := gate.Dirty()
-		if !devMarkdownOnlyChanges(sourceDir, paths) {
+		if !dev.MarkdownOnlyChanges(sourceDir, paths) {
 			buildOpts.MarkdownCache.Clear()
 		}
 		fmt.Println("[watch] change detected, rebuilding...")
 		start, opts := time.Now(), buildOpts
 		opts.Timings = commandTimings(cmd)
 		before := opts.MarkdownCache.Stats()
-		rebuildErr := func() (err error) {
-			defer func() { reportTimings(cmd, opts.Timings, "rebuild total", start, err) }()
+		rebuildErr := func() (e error) {
+			defer func() { reportTimings(cmd, opts.Timings, "rebuild total", start, e) }()
 			return rebuilder.safeRebuildPaths(opts, paths)
 		}()
 		if rebuildErr != nil {
@@ -656,20 +626,15 @@ func runDev(cmd *cobra.Command, _ []string) (devErr error) {
 			return
 		}
 		after := opts.MarkdownCache.Stats()
-		fmt.Printf("[watch] markdown cache: %d hits, %d misses, %.1f MiB\n[watch] rebuild complete in %v\n",
-			after.Hits-before.Hits, after.Misses-before.Misses, float64(after.Bytes)/(1<<20), time.Since(start))
+		fmt.Printf("[watch] markdown cache: %d hits, %d misses, %.1f MiB\n[watch] rebuild complete in %v\n", after.Hits-before.Hits, after.Misses-before.Misses, float64(after.Bytes)/(1<<20), time.Since(start))
 		if gate.Open(gen) && hub != nil {
 			hub.BroadcastReload()
 		}
 	})
 	defer func() { cancel(); queue.Close(); watcherWG.Wait(); queue.Wait(); swapper.Wait() }()
-
 	if !flagBool(cmd, "disableWatch") {
 		debounce, _ := cmd.Flags().GetDuration("debounce")
-		wOpts := dev.WatcherOptions{
-			SourceDir: sourceDir, Debounce: debounce, OnChanges: queue.Submit,
-			OnDirty: func() { gate.Dirty() }, Logf: logf, IgnoreDirs: []string{".huan"},
-		}
+		wOpts := dev.WatcherOptions{SourceDir: sourceDir, Debounce: debounce, OnChanges: queue.Submit, OnDirty: func() { gate.Dirty() }, Logf: logf, IgnoreDirs: []string{".huan"}}
 		if dir := filepath.Clean(cfg.PublishDir); dir != "" && dir != "." && !filepath.IsAbs(dir) {
 			wOpts.IgnoreDirs = append(wOpts.IgnoreDirs, dir)
 		}
@@ -687,189 +652,64 @@ func runDev(cmd *cobra.Command, _ []string) (devErr error) {
 	adminPluginMgr := plugin.NewLifecycleManager(reg, plugin.NewLoader(fallback(pluginsDir, plugin.DirFromSource(sourceDir))), eventbus.NewChannelBus())
 	adminPluginMgr.OnWarnings = func(ws []plugin.LoadWarning) { plugin.PrintWarnings(os.Stderr, ws) }
 	adminHandler := admin.NewHandler(admin.HandlerOptions{
-		Cfg: cfg, SourceDir: sourceDir, Rebuild: func() { gate.Dirty(); queue.Submit(nil) },
-		ServeURL: devBaseURL, BindAddr: bind, Token: token, RequireToken: requireToken,
-		MemoryDir: filepath.Join(sourceDir, "memory", "daily"), PluginManager: adminPluginMgr, ThemeManager: themeMgr,
+		Cfg: cfg, SourceDir: sourceDir, Rebuild: func() { gate.Dirty(); queue.Submit(nil) }, ServeURL: devBaseURL, BindAddr: bind,
+		Token: token, RequireToken: req, MemoryDir: filepath.Join(sourceDir, "memory", "daily"), PluginManager: adminPluginMgr, ThemeManager: themeMgr,
 	})
 	if adminDevURL := flagStr(cmd, "adminDev"); adminDevURL != "" {
 		fmt.Printf("Admin UI dev mode: proxying to %s\n", adminDevURL)
 		adminHandler = dev.NewAdminDevProxy(adminDevURL, adminHandler)
 	}
-	return dev.New(dev.ServerOptions{
-		OutputDir: tmpDir, Bind: bind, Port: port, Hub: hub, AdminHandler: adminHandler, Gate: gate, Logf: logf,
-	}).Run(ctx)
+	return dev.New(dev.ServerOptions{OutputDir: tmp, Bind: bind, Port: port, Hub: hub, AdminHandler: adminHandler, Gate: gate, Logf: logf}).Run(ctx)
 }
 
-func devMarkdownOnlyChanges(source string, paths []string) bool {
-	return dev.MarkdownOnlyChanges(source, paths)
+func (r *devRebuilder) useEngine() bool {
+	return !snapshotFlagsDisable(r.cmd) && !flagBool(r.cmd, "full")
 }
-
-type devRebuilder struct {
-	cmd                                                     *cobra.Command
-	sourceDir, liveDir, nextDir, pluginsDir, lrURL, baseURL string
-	lastWarn, pluginStamp                                   string
-	includeDrafts, injectLR                                 bool
-	reg                                                     *plugin.Registry
-	themeMgr                                                *theme.Manager
-	swapper                                                 *build.BuildDirSwapper
-	runBuild                                                func(build.Options) error
-	prev                                                    *snapshot.Snapshot
-	engine                                                  *build.IncrementalEngine
-	pluginIDs                                               []snapshot.PluginID
-}
-
-type devSessionInputs struct {
-	header   snapshot.Header
-	blockers snapshot.Blockers
-	ok       bool
-}
-
 func (r *devRebuilder) startup(opts build.Options) error {
-	in := r.sessionInputs(opts.Timings)
-	r.prev = nil
-	if !snapshotFlagsDisable(r.cmd) {
+	if r.useEngine() {
 		r.engine = build.NewIncrementalEngine(opts)
 		opts.Engine = r.engine
 	}
-	return r.buildInto(opts, r.liveDir, r.openSession(in, r.liveDir, nil))
+	return r.buildInto(opts, r.liveDir)
 }
-
 func (r *devRebuilder) safeRebuild(opts build.Options) error { return r.safeRebuildPaths(opts, nil) }
-
 func (r *devRebuilder) safeRebuildPaths(opts build.Options, paths []string) (err error) {
 	defer r.recoverPanic(&err)
-	if !snapshotFlagsDisable(r.cmd) && r.engine != nil && len(paths) > 0 {
+	if r.useEngine() && r.engine != nil && len(paths) > 0 {
 		if handled, _, err := r.engine.TryIncremental(paths); handled {
-			r.prev = nil
 			if err != nil {
 				r.engine.Reset()
 			}
 			return err
 		}
 	}
-	in := r.sessionInputs(opts.Timings)
-	if in.ok && r.prev != nil && !in.blockers.ForceFull {
-		session := r.openSession(in, r.liveDir, r.prev)
-		if session.Incremental() {
-			opts.Engine = r.engine
-			return r.buildInto(opts, r.liveDir, session)
-		}
-		_ = session.Finish(errors.New("not incremental"))
-	}
-	r.prev = nil
 	_ = os.RemoveAll(r.nextDir)
-	if !snapshotFlagsDisable(r.cmd) {
+	if r.useEngine() {
 		if r.engine == nil {
 			r.engine = build.NewIncrementalEngine(opts)
 		}
 		opts.Engine = r.engine
 	}
-	if err = r.buildInto(opts, r.nextDir, r.openSession(in, r.nextDir, nil)); err == nil {
+	if err = r.buildInto(opts, r.nextDir); err == nil {
 		err = opts.Timings.Measure("cli", "directory swap", func() error { return r.swapper.Swap(r.liveDir, r.nextDir) })
 	}
 	if err == nil {
 		r.engine.RebindOutputDir(r.liveDir)
 	} else {
 		_ = os.RemoveAll(r.nextDir)
-		r.prev = nil
 		r.engine.Reset()
 	}
 	return err
 }
-
 func (r *devRebuilder) recoverPanic(err *error) {
 	if v := recover(); v != nil {
-		r.prev = nil
 		r.engine.Reset()
 		fmt.Fprintf(r.cmd.ErrOrStderr(), "huan: rebuild panic: %v\n%s", v, debug.Stack())
 		*err = fmt.Errorf("rebuild panicked: %v", v)
 	}
 }
-
-func (r *devRebuilder) buildInto(opts build.Options, dir string, session *snapshot.Session) error {
-	opts.OutputDir, opts.Snapshot = dir, session
-	err := func() (e error) { defer r.recoverPanic(&e); return r.runBuild(opts) }()
-	r.prev = nil
-	if session == nil {
-		return err
-	}
-	_ = opts.Timings.Measure("cli", "snapshot finish", func() error {
-		if ferr := session.Finish(err); ferr != nil {
-			fmt.Fprintf(r.cmd.ErrOrStderr(), "huan: dev snapshot not saved: %v\n", ferr)
-		}
-		return nil
-	})
-	if err == nil {
-		r.prev = session.Result()
-	}
-	return err
-}
-
-func (r *devRebuilder) openSession(in devSessionInputs, dir string, prev *snapshot.Snapshot) *snapshot.Session {
-	if !in.ok {
-		return nil
-	}
-	return snapshot.Open(snapshot.SessionOptions{
-		PublishDir: dir, Header: in.header, Blockers: in.blockers, Prev: prev, Logf: snapshotLogf(r.cmd.ErrOrStderr()),
-	})
-}
-
-func (r *devRebuilder) sessionInputs(timings *build.Timings) devSessionInputs {
-	if snapshotFlagsDisable(r.cmd) || r.reg == nil {
-		return devSessionInputs{}
-	}
-	var in devSessionInputs
-	_ = timings.Measure("cli", "snapshot open", func() error {
-		cfg, err := config.Load(r.sourceDir)
-		if err != nil {
-			return nil
-		}
-		h, err := r.headerFor(cfg, fallback(r.pluginsDir, plugin.DirFromSource(r.sourceDir)))
-		if err != nil {
-			if msg := fmt.Sprintf("huan: dev snapshot disabled: %v", err); msg != r.lastWarn {
-				r.lastWarn = msg
-				fmt.Fprintln(r.cmd.ErrOrStderr(), msg)
-			}
-			return nil
-		}
-		r.lastWarn = ""
-		in = devSessionInputs{header: h, blockers: snapshotBlockers(r.cmd, cfg, r.reg, r.themeMgr, r.sourceDir, r.liveDir, false), ok: true}
-		return nil
-	})
-	return in
-}
-
-func (r *devRebuilder) headerFor(cfg *config.Config, pluginsDir string) (snapshot.Header, error) {
-	if stamp := devPluginStamp(r.reg, pluginsDir); stamp == "" || stamp != r.pluginStamp {
-		ids, err := snapshotPluginIDs(r.reg, pluginsDir)
-		if err != nil {
-			r.pluginIDs, r.pluginStamp = nil, ""
-			return snapshot.Header{}, err
-		}
-		r.pluginIDs, r.pluginStamp = ids, stamp
-	}
-	p := buildSnapshotParams(r.includeDrafts, false, false, r.baseURL, nil)
-	p.InjectLiveReload, p.LiveReloadURL = r.injectLR, r.lrURL
-	return snapshotHeaderWithPlugins(cfg, r.pluginIDs, p)
-}
-
-func devPluginStamp(reg *plugin.Registry, pluginsDir string) string {
-	if reg == nil {
-		return "-"
-	}
-	loader, all := plugin.NewLoader(pluginsDir), reg.All()
-	lines, recent := make([]string, 0, len(all)), time.Now().Add(-devPluginStampRacy)
-	for _, p := range all {
-		soPath := loader.Resolve(plugin.SoFileName(p.Name()))
-		if soPath == "" {
-			return ""
-		}
-		info, err := os.Stat(soPath)
-		if err != nil || !info.ModTime().Before(recent) {
-			return ""
-		}
-		lines = append(lines, p.Name()+"\x00"+soPath+"\x00"+strconv.FormatInt(info.Size(), 10)+"\x00"+strconv.FormatInt(info.ModTime().UnixNano(), 10))
-	}
-	sort.Strings(lines)
-	return "plugins\n" + strings.Join(lines, "\n")
+func (r *devRebuilder) buildInto(opts build.Options, dir string) (err error) {
+	opts.OutputDir = dir
+	defer r.recoverPanic(&err)
+	return r.runBuild(opts)
 }

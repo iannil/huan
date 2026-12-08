@@ -11,21 +11,15 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Bundle holds translations for a single language.
 type Bundle struct{ strings map[string]string }
 
-// New creates an empty Bundle.
 func New() *Bundle { return &Bundle{strings: map[string]string{}} }
-
-// Keys returns the number of loaded translation keys.
 func (b *Bundle) Keys() int {
 	if b == nil {
 		return 0
 	}
 	return len(b.strings)
 }
-
-// LoadFile loads a Hugo-format YAML translation file (key: {other: "value"}).
 func (b *Bundle) LoadFile(path string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -42,8 +36,6 @@ func (b *Bundle) LoadFile(path string) error {
 	}
 	return nil
 }
-
-// LoadDir loads all .yaml/.yml translation files under dir.
 func (b *Bundle) LoadDir(dir string) error {
 	return filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() {
@@ -55,16 +47,12 @@ func (b *Bundle) LoadDir(dir string) error {
 		return nil
 	})
 }
-
-// Translate returns the translation for key, or key itself if missing.
 func (b *Bundle) Translate(key string, _ ...interface{}) string {
 	if v, ok := b.strings[key]; ok {
 		return v
 	}
 	return key
 }
-
-// BuildCollator returns a locale-aware Collator, falling back to English.
 func BuildCollator(langCode string) *collate.Collator {
 	tag, err := language.Parse(langCode)
 	if err != nil || tag == language.Und {

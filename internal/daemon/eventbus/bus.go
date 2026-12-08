@@ -10,8 +10,32 @@ import (
 
 const handlerTimeout = 30 * time.Second
 
-// EventType identifies the kind of daemon event.
-type EventType int
+type (
+	EventType int
+	Event     struct {
+		Type      EventType
+		Timestamp time.Time
+		Payload   any
+	}
+	Handler  func(ctx context.Context, event Event) error
+	EventBus interface {
+		Publish(ctx context.Context, event Event) error
+		Subscribe(eventType EventType, handler Handler) string
+		Unsubscribe(eventType EventType, handlerID string)
+		Close() error
+	}
+	handlerEntry struct {
+		id      string
+		handler Handler
+	}
+	ChannelBus struct {
+		mu       sync.RWMutex
+		handlers map[EventType][]handlerEntry
+		closed   bool
+		seq      uint64
+		logf     func(format string, args ...any)
+	}
+)
 
 const (
 	EventContentChanged EventType = iota
@@ -28,12 +52,10 @@ const (
 )
 
 var eventTypeNames = map[EventType]string{
-	EventContentChanged: "content_changed", EventCacheUpdated: "cache_updated",
-	EventBuildStarted: "build_started", EventBuildCompleted: "build_completed",
-	EventBuildFailed: "build_failed", EventServerStart: "server_start",
-	EventServerShutdown: "server_shutdown", EventPluginLoaded: "plugin_loaded",
-	EventPluginUnloaded: "plugin_unloaded", EventPluginReloaded: "plugin_reloaded",
-	EventPluginError: "plugin_error",
+	EventContentChanged: "content_changed", EventCacheUpdated: "cache_updated", EventBuildStarted: "build_started",
+	EventBuildCompleted: "build_completed", EventBuildFailed: "build_failed", EventServerStart: "server_start",
+	EventServerShutdown: "server_shutdown", EventPluginLoaded: "plugin_loaded", EventPluginUnloaded: "plugin_unloaded",
+	EventPluginReloaded: "plugin_reloaded", EventPluginError: "plugin_error",
 }
 
 func (et EventType) String() string {
@@ -42,43 +64,9 @@ func (et EventType) String() string {
 	}
 	return "unknown"
 }
-
-type Event struct {
-	Type      EventType
-	Timestamp time.Time
-	Payload   any
-}
-
-type Handler func(ctx context.Context, event Event) error
-
-// EventBus defines publish/subscribe event dispatch.
-type EventBus interface {
-	Publish(ctx context.Context, event Event) error
-	Subscribe(eventType EventType, handler Handler) string
-	Unsubscribe(eventType EventType, handlerID string)
-	Close() error
-}
-
-type handlerEntry struct {
-	id      string
-	handler Handler
-}
-
-// ChannelBus fans out published events to subscribers asynchronously.
-type ChannelBus struct {
-	mu       sync.RWMutex
-	handlers map[EventType][]handlerEntry
-	closed   bool
-	seq      uint64
-	logf     func(format string, args ...any)
-}
-
-// NewChannelBus creates a new ChannelBus.
 func NewChannelBus() *ChannelBus {
 	return &ChannelBus{handlers: make(map[EventType][]handlerEntry), logf: log.Printf}
 }
-
-// Publish dispatches event to all subscribers of its type.
 func (b *ChannelBus) Publish(ctx context.Context, event Event) error {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -102,8 +90,6 @@ func (b *ChannelBus) Publish(ctx context.Context, event Event) error {
 	}
 	return nil
 }
-
-// Subscribe registers a handler for eventType and returns its handler ID.
 func (b *ChannelBus) Subscribe(eventType EventType, handler Handler) string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -112,11 +98,9 @@ func (b *ChannelBus) Subscribe(eventType EventType, handler Handler) string {
 	}
 	b.seq++
 	id := fmt.Sprintf("h%d", b.seq)
-	b.handlers[eventType] = append(b.handlers[eventType], handlerEntry{id: id, handler: handler})
+	b.handlers[eventType] = append(b.handlers[eventType], handlerEntry{id, handler})
 	return id
 }
-
-// Unsubscribe removes a handler by ID.
 func (b *ChannelBus) Unsubscribe(eventType EventType, handlerID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -128,11 +112,9 @@ func (b *ChannelBus) Unsubscribe(eventType EventType, handlerID string) {
 		}
 	}
 }
-
-// Close marks the bus closed and clears registered handlers.
 func (b *ChannelBus) Close() error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.closed, b.handlers = true, nil
+	b.mu.Unlock()
 	return nil
 }

@@ -8,75 +8,64 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/iannil/huan/internal/i18n/langdetect"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
-
-	"github.com/iannil/huan/internal/i18n/langdetect"
 )
 
-// Page holds audit-relevant fields extracted from rendered HTML.
-type Page struct {
-	Lang  string
-	Title string
-	Prose string
-}
+const (
+	KindEnglishHasChinese   = "EnglishHasChinese"
+	KindChineseLooksEnglish = "ChineseLooksEnglish"
+	KindMissingEN           = "MissingEN"
+	KindOrphanEN            = "OrphanEN"
+	minProseRunes           = 24
+)
 
-// Parse extracts document lang, .post_title, and .post_content prose (excluding code/script/style).
-func Parse(r io.Reader) (Page, error) {
+type (
+	Page        struct{ Lang, Title, Prose string }
+	Finding     struct{ Ref, Kind, Evidence string }
+	SourceEntry struct {
+		RelPath        string
+		HasBody, HasEN bool
+	}
+)
+
+func Parse(r io.Reader) (p Page, err error) {
 	root, err := html.Parse(r)
 	if err != nil {
-		return Page{}, err
+		return p, err
 	}
-	var p Page
-	if n := findNode(root, func(n *html.Node) bool { return n.DataAtom == atom.Html }); n != nil {
-		for _, a := range n.Attr {
-			if a.Key == "lang" {
-				p.Lang = strings.ToLower(strings.TrimSpace(a.Val))
-				break
+	var gotLang, gotTitle, gotProse bool
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode {
+			for _, a := range n.Attr {
+				if n.DataAtom == atom.Html && !gotLang && a.Key == "lang" {
+					gotLang, p.Lang = true, strings.ToLower(strings.TrimSpace(a.Val))
+				} else if a.Key == "class" {
+					cls := strings.Fields(a.Val)
+					if !gotTitle && slices.Contains(cls, "post_title") {
+						gotTitle, p.Title = true, strings.TrimSpace(collectProse(n))
+					}
+					if !gotProse && slices.Contains(cls, "post_content") {
+						gotProse, p.Prose = true, strings.TrimSpace(collectProse(n))
+					}
+				}
 			}
 		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
 	}
-	if n := findByClass(root, "post_title"); n != nil {
-		p.Title = strings.TrimSpace(collectProse(n))
-	}
-	if n := findByClass(root, "post_content"); n != nil {
-		p.Prose = strings.TrimSpace(collectProse(n))
-	}
+	walk(root)
 	return p, nil
 }
-
-func findNode(n *html.Node, match func(*html.Node) bool) *html.Node {
-	if n.Type == html.ElementNode && match(n) {
-		return n
-	}
-	for c := n.FirstChild; c != nil; c = c.NextSibling {
-		if found := findNode(c, match); found != nil {
-			return found
-		}
-	}
-	return nil
-}
-
-func findByClass(n *html.Node, token string) *html.Node {
-	return findNode(n, func(el *html.Node) bool {
-		for _, a := range el.Attr {
-			if a.Key == "class" && slices.Contains(strings.Fields(a.Val), token) {
-				return true
-			}
-		}
-		return false
-	})
-}
-
 func collectProse(n *html.Node) string {
 	var b strings.Builder
 	var walk func(*html.Node)
 	walk = func(node *html.Node) {
-		if node.Type == html.ElementNode {
-			switch node.DataAtom {
-			case atom.Script, atom.Style, atom.Pre, atom.Code:
-				return
-			}
+		if node.Type == html.ElementNode && (node.DataAtom == atom.Script || node.DataAtom == atom.Style || node.DataAtom == atom.Pre || node.DataAtom == atom.Code) {
+			return
 		}
 		if node.Type == html.TextNode {
 			b.WriteString(node.Data)
@@ -88,85 +77,46 @@ func collectProse(n *html.Node) string {
 	walk(n)
 	return b.String()
 }
-
-// Finding kinds.
-const (
-	KindEnglishHasChinese   = "EnglishHasChinese"
-	KindChineseLooksEnglish = "ChineseLooksEnglish"
-	KindMissingEN           = "MissingEN"
-	KindOrphanEN            = "OrphanEN"
-)
-
-// Finding is a single audit issue.
-type Finding struct {
-	Ref      string
-	Kind     string
-	Evidence string
-}
-
-const minProseRunes = 24
-
-// CheckEnglish flags English prose whose CJK fraction exceeds cjkThreshold.
 func CheckEnglish(ref, prose string, cjkThreshold float64) *Finding {
-	if len([]rune(prose)) < minProseRunes || langdetect.CJKFraction(prose) <= cjkThreshold {
+	runes := []rune(prose)
+	if len(runes) < minProseRunes || langdetect.CJKFraction(prose) <= cjkThreshold {
 		return nil
 	}
-	return &Finding{Ref: ref, Kind: KindEnglishHasChinese, Evidence: firstCJKSnippet(prose)}
+	ev := snippet(prose, 80)
+	if i := slices.IndexFunc(runes, func(r rune) bool { return unicode.In(r, unicode.Han) }); i >= 0 {
+		ev = strings.Join(strings.Fields(string(runes[max(i-20, 0):min(i+40, len(runes))])), " ")
+	}
+	return &Finding{Ref: ref, Kind: KindEnglishHasChinese, Evidence: ev}
 }
-
-// CheckChinese flags Chinese prose that looks predominantly English.
 func CheckChinese(ref, prose string) *Finding {
 	if len([]rune(prose)) < minProseRunes || langdetect.CJKFraction(prose) >= 0.05 || langdetect.CountLatinWords(prose) < 20 {
 		return nil
 	}
 	return &Finding{Ref: ref, Kind: KindChineseLooksEnglish, Evidence: snippet(prose, 80)}
 }
-
-func firstCJKSnippet(s string) string {
-	runes := []rune(s)
-	for i, r := range runes {
-		if unicode.In(r, unicode.Han) {
-			return strings.TrimSpace(collapseSpace(string(runes[max(i-20, 0):min(i+40, len(runes))])))
-		}
-	}
-	return snippet(s, 80)
-}
-
 func snippet(s string, n int) string {
-	runes := []rune(collapseSpace(strings.TrimSpace(s)))
-	if len(runes) > n {
+	if runes := []rune(strings.Join(strings.Fields(s), " ")); len(runes) > n {
 		return string(runes[:n]) + "…"
+	} else {
+		return string(runes)
 	}
-	return string(runes)
 }
-
-func collapseSpace(s string) string { return strings.Join(strings.Fields(s), " ") }
-
-// SourceEntry describes a default-language source file and its English sidecar state.
-type SourceEntry struct {
-	RelPath string
-	HasBody bool
-	HasEN   bool
+func sortFindings(out []Finding) []Finding {
+	sort.Slice(out, func(i, j int) bool { return out[i].Ref < out[j].Ref })
+	return out
 }
-
-// ComputeMissingEN returns sorted findings for source pages missing an .en.md sidecar.
-func ComputeMissingEN(sources []SourceEntry) []Finding {
-	var out []Finding
+func ComputeMissingEN(sources []SourceEntry) (out []Finding) {
 	for _, s := range sources {
 		if s.HasBody && !s.HasEN {
 			out = append(out, Finding{Ref: s.RelPath, Kind: KindMissingEN, Evidence: "source has body content but no .en.md sidecar"})
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Ref < out[j].Ref })
-	return out
+	return sortFindings(out)
 }
-
-// ComputeOrphanEN returns sorted findings for .en.md sidecars lacking a source .md.
 func ComputeOrphanEN(orphanRelPaths []string) []Finding {
-	out := make([]Finding, 0, len(orphanRelPaths))
-	for _, p := range orphanRelPaths {
-		out = append(out, Finding{Ref: p, Kind: KindOrphanEN, Evidence: ".en.md sidecar has no matching source .md"})
+	out := make([]Finding, len(orphanRelPaths))
+	for i, p := range orphanRelPaths {
+		out[i] = Finding{Ref: p, Kind: KindOrphanEN, Evidence: ".en.md sidecar has no matching source .md"}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Ref < out[j].Ref })
-	return out
+	return sortFindings(out)
 }

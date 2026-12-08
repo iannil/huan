@@ -1,0 +1,663 @@
+// Package output handles writing rendered HTML and assets to the publish directory.
+package output
+
+import (
+	"bytes"
+	"cmp"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/tdewolff/minify/v2"
+	"github.com/tdewolff/minify/v2/css"
+	"github.com/tdewolff/minify/v2/html"
+	"github.com/tdewolff/minify/v2/js"
+	mjson "github.com/tdewolff/minify/v2/json"
+	"github.com/tdewolff/minify/v2/svg"
+	"github.com/tdewolff/minify/v2/xml"
+
+	"github.com/iannil/huan/internal/config"
+	"github.com/iannil/huan/internal/content"
+)
+
+var (
+	canonifyBareRootRe        = regexp.MustCompile(`((?:href|src)=)/([\s>])`)
+	canonifyCodeRegionPattern = regexp.MustCompile(`(?s)<(?:code|pre)(?:\s[^>]*)?>.*?</(?:code|pre)>`)
+	jsonLDPattern             = regexp.MustCompile(`(?s)(<script[^>]*type=["']?application/ld\+json["']?[^>]*>)(.*?)(</script>)`)
+	extMediaType              = map[string]string{
+		".html": "text/html", ".htm": "text/html", ".css": "text/css",
+		".js": "application/javascript", ".mjs": "application/javascript",
+		".json": "application/json", ".svg": "image/svg+xml", ".xml": "application/xml",
+	}
+)
+
+type (
+	Writer struct {
+		mu                              sync.Mutex
+		pathLocks                       [256]sync.Mutex
+		publishDir, absPub, resolvedPub string
+		pubOnce                         sync.Once
+		minifier                        *Minifier
+		canonOpts                       *CanonifyOptions
+		dirs, verifiedDirs              sync.Map
+		written, failures               int
+		bytes                           int64
+	}
+	recordedPayload struct {
+		str   string
+		bytes []byte
+		isStr bool
+	}
+	CanonifyOptions struct {
+		BaseURL   string
+		IsHome    bool
+		OnRewrite func(urlPath string)
+	}
+	Minifier      struct{ m *minify.M }
+	WriteFileFunc func(relPath string, data []byte) error
+	ContentItem   struct {
+		Title       string   `json:"title"`
+		URL         string   `json:"url"`
+		Date        string   `json:"date"`
+		Description string   `json:"description,omitempty"`
+		Summary     string   `json:"summary,omitempty"`
+		Plain       string   `json:"plain,omitempty"`
+		Tags        []string `json:"tags,omitempty"`
+	}
+)
+
+func NewWriter(publishDir string) *Writer { return &Writer{publishDir: publishDir} }
+func NewWriterWithMinify(publishDir string) *Writer {
+	return &Writer{publishDir: publishDir, minifier: NewMinifier()}
+}
+func (w *Writer) SetCanonify(opts CanonifyOptions) { w.canonOpts = &opts }
+func CleanPublishDir(publishDir string) error      { return os.RemoveAll(publishDir) }
+func PathToFilePath(rel, publishDir string) string {
+	return filepath.Join(publishDir, strings.TrimPrefix(rel, "/"))
+}
+func (w *Writer) Stats() (int, int64) { w.mu.Lock(); defer w.mu.Unlock(); return w.written, w.bytes }
+func (w *Writer) Failures() int       { w.mu.Lock(); defer w.mu.Unlock(); return w.failures }
+func mediaTypeForExt(p string) string { return extMediaType[strings.ToLower(filepath.Ext(p))] }
+
+func URLToFilePath(url, publishDir string) string {
+	if clean := strings.Trim(url, "/"); clean != "" {
+		return filepath.Join(publishDir, clean, "index.html")
+	}
+	return filepath.Join(publishDir, "index.html")
+}
+
+func (w *Writer) confinedPath(relPath string) (string, error) {
+	w.pubOnce.Do(func() {
+		if abs, err := filepath.Abs(w.publishDir); err == nil {
+			w.absPub = abs
+		} else {
+			w.absPub = filepath.Clean(w.publishDir)
+		}
+		if r, err := filepath.EvalSymlinks(w.absPub); err == nil {
+			w.resolvedPub = r
+		}
+	})
+	fullPath := PathToFilePath(relPath, w.publishDir)
+	absFull := fullPath
+	if !filepath.IsAbs(absFull) {
+		absFull = filepath.Join(w.absPub, strings.TrimPrefix(relPath, "/"))
+	}
+	absFull, sep := filepath.Clean(absFull), string(filepath.Separator)
+	if rel, err := filepath.Rel(w.absPub, absFull); err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+sep) {
+		return "", fmt.Errorf("output path %q escapes publish directory", relPath)
+	}
+	absDir := filepath.Dir(absFull)
+	if w.resolvedPub != "" {
+		if info, err := os.Lstat(absFull); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("output path %q targets a symlink", relPath)
+		}
+		if _, verified := w.verifiedDirs.Load(absDir); !verified {
+			for check := absDir; check != w.absPub && strings.HasPrefix(check, w.absPub+sep); check = filepath.Dir(check) {
+				if _, ok := w.verifiedDirs.Load(check); ok {
+					break
+				}
+				if _, lerr := os.Lstat(check); lerr != nil {
+					continue
+				}
+				if rc, err := filepath.EvalSymlinks(check); err == nil {
+					if r2, rerr := filepath.Rel(w.resolvedPub, rc); rerr != nil || r2 == ".." || strings.HasPrefix(r2, ".."+sep) {
+						return "", fmt.Errorf("output path %q escapes publish directory via symlink", relPath)
+					}
+					w.verifiedDirs.Store(check, struct{}{})
+					break
+				}
+			}
+		}
+	}
+	return fullPath, nil
+}
+
+func (w *Writer) Write(relPath, content string) error {
+	if w.minifier != nil {
+		content = w.minifier.Minify(relPath, content)
+	}
+	if w.canonOpts != nil && mediaTypeForExt(relPath) == "text/html" {
+		opts := *w.canonOpts
+		opts.IsHome = relPath == "index.html" || (strings.HasPrefix(relPath, "page/") && strings.HasSuffix(relPath, "/index.html"))
+		content = Canonify(content, opts)
+	}
+	return w.writePayload(relPath, recordedPayload{str: content, isStr: true})
+}
+
+func (w *Writer) WriteBytesPath(relPath string, data []byte) error {
+	return w.writePayload(relPath, recordedPayload{bytes: data})
+}
+
+func (w *Writer) WriteBytes(relPath string, data []byte) error {
+	if w.minifier != nil {
+		data = w.minifier.MinifyBytes(relPath, data)
+	}
+	return w.writePayload(relPath, recordedPayload{bytes: data})
+}
+
+func (w *Writer) writePayload(relPath string, p recordedPayload) error {
+	return w.withPathLock(relPath, func(fullPath string) error {
+		return w.emitFile(fullPath, p.size(), func(dst string) error {
+			return retryPermission(dst, func() error { return p.writeFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644) })
+		})
+	})
+}
+
+func (w *Writer) withPathLock(relPath string, fn func(string) error) error {
+	p := strings.ToLower(filepath.Clean(PathToFilePath(relPath, w.publishDir)))
+	var h uint32 = 2166136261
+	for i := range len(p) {
+		h = (h ^ uint32(p[i])) * 16777619
+	}
+	lock := &w.pathLocks[h%uint32(len(w.pathLocks))]
+	lock.Lock()
+	defer lock.Unlock()
+	fullPath, err := w.confinedPath(relPath)
+	if err != nil {
+		return w.recordFail(err)
+	}
+	return fn(fullPath)
+}
+
+func (w *Writer) emitFile(fullPath string, size int64, emit func(string) error) error {
+	if dir := filepath.Dir(fullPath); w.ensureDir(dir) != nil {
+		return w.recordFail(fmt.Errorf("mkdir %s: %w", dir, w.ensureDir(dir)))
+	}
+	if err := emit(fullPath); err != nil {
+		return w.recordFail(fmt.Errorf("write %s: %w", fullPath, err))
+	}
+	w.mu.Lock()
+	w.written++
+	w.bytes += size
+	w.mu.Unlock()
+	return nil
+}
+
+func (w *Writer) CopyStatic(srcDir string, excludes []string) error {
+	if info, err := os.Stat(srcDir); os.IsNotExist(err) || (err == nil && !info.IsDir()) {
+		return nil
+	} else if err != nil {
+		return w.recordFail(err)
+	}
+	sem := make(chan struct{}, max(runtime.GOMAXPROCS(0), 1))
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	var failed atomic.Bool
+	walkErr := filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if ti, serr := os.Stat(p); serr != nil || ti.IsDir() {
+				return nil
+			}
+		}
+		rel, err := filepath.Rel(srcDir, p)
+		if err != nil {
+			return err
+		}
+		if rel = filepath.ToSlash(rel); slices.ContainsFunc(excludes, func(ex string) bool { return ex != "" && strings.HasPrefix(rel, ex) }) {
+			return nil
+		}
+		if failed.Load() {
+			return filepath.SkipAll
+		}
+		sem <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			if cerr := w.copyFile(p, rel); cerr != nil {
+				mu.Lock()
+				firstErr = cmp.Or(firstErr, cerr)
+				mu.Unlock()
+				failed.Store(true)
+			}
+		})
+		return nil
+	})
+	wg.Wait()
+	return cmp.Or(w.recordFail(walkErr), firstErr)
+}
+
+func (w *Writer) copyFile(src, relPath string) error {
+	return w.withPathLock(relPath, func(dst string) error {
+		info, err := os.Stat(src)
+		if err != nil {
+			return w.recordFail(fmt.Errorf("stat %s: %w", src, err))
+		}
+		return w.emitFile(dst, info.Size(), func(t string) error {
+			return retryPermission(t, func() error { return copyTo(src, t, os.O_WRONLY|os.O_CREATE|os.O_TRUNC) })
+		})
+	})
+}
+
+func (w *Writer) ensureDir(dir string) error {
+	if _, ok := w.dirs.Load(dir); ok {
+		return nil
+	}
+	if os.Mkdir(dir, 0755) != nil {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+	}
+	w.dirs.Store(dir, struct{}{})
+	return nil
+}
+
+func (w *Writer) recordFail(err error) error {
+	if err != nil {
+		w.mu.Lock()
+		w.failures++
+		w.mu.Unlock()
+	}
+	return err
+}
+
+func (p recordedPayload) size() int64 {
+	if p.isStr {
+		return int64(len(p.str))
+	}
+	return int64(len(p.bytes))
+}
+
+func (p recordedPayload) writeFile(dst string, flags int, perm fs.FileMode) error {
+	f, err := os.OpenFile(dst, flags, perm)
+	if err != nil {
+		return err
+	}
+	if p.isStr {
+		_, err = f.WriteString(p.str)
+	} else {
+		_, err = f.Write(p.bytes)
+	}
+	return cmp.Or(err, f.Close())
+}
+
+func writeStringFile(dst, content string, perm fs.FileMode) error {
+	return recordedPayload{str: content, isStr: true}.writeFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+}
+
+func retryPermission(dst string, fn func() error) error {
+	err := fn()
+	if err != nil && errors.Is(err, fs.ErrPermission) {
+		if info, lerr := os.Lstat(dst); lerr == nil && info.Mode().IsRegular() && os.Remove(dst) == nil {
+			return fn()
+		}
+	}
+	return err
+}
+
+func copyTo(src, dst string, flags int) error {
+	if cloneFile(src, dst) == nil {
+		return nil
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", src, err)
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, flags, 0666)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", dst, err)
+	}
+	_, err = io.Copy(out, in)
+	if err = cmp.Or(err, out.Close()); err != nil {
+		return fmt.Errorf("copy to %s: %w", dst, err)
+	}
+	return nil
+}
+
+func Canonify(html string, opts CanonifyOptions) string {
+	if opts.BaseURL == "" {
+		return html
+	}
+	html = applyCanonifyOutsideCode(html, strings.TrimRight(opts.BaseURL, "/"), opts.OnRewrite)
+	if opts.IsHome {
+		if i := strings.Index(html, "<head>"); i >= 0 {
+			html = html[:i+6] + `<meta name=generator content="Hugo 0.160.1">` + html[i+6:]
+		}
+	}
+	return minifyJSONLD(html)
+}
+
+func applyCanonifyOutsideCode(html, base string, obs func(string)) string {
+	if !strings.Contains(html, "href") && !strings.Contains(html, "src") {
+		return html
+	}
+	var regions [][]int
+	if strings.Contains(html, "<code") || strings.Contains(html, "<pre") {
+		regions = canonifyCodeRegionPattern.FindAllStringIndex(html, -1)
+	}
+	if len(regions) == 0 {
+		return canonifySegment(html, base, obs)
+	}
+	var sb strings.Builder
+	lastEnd, copied, changed := 0, 0, false
+	rewrite := func(start, end int) {
+		if out := canonifySegment(html[start:end], base, obs); out != html[start:end] {
+			if !changed {
+				sb.Grow(len(html))
+				changed = true
+			}
+			sb.WriteString(html[copied:start])
+			sb.WriteString(out)
+			copied = end
+		}
+	}
+	for _, r := range regions {
+		rewrite(lastEnd, r[0])
+		lastEnd = r[1]
+	}
+	rewrite(lastEnd, len(html))
+	if !changed {
+		return html
+	}
+	sb.WriteString(html[copied:])
+	return sb.String()
+}
+
+func canonifySegment(html, base string, obs func(string)) string {
+	html = rewriteCanonifyAttributes(html, base, 0, obs)
+	html = rewriteCanonifyAttributes(html, base, 1, obs)
+	if strings.Contains(base, "$") {
+		return canonifyBareRootRe.ReplaceAllString(html, "${1}"+base+"/${2}")
+	}
+	return rewriteCanonifyAttributes(html, base, 2, obs)
+}
+
+func canonifySpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'
+}
+
+func rewriteCanonifyAttributes(html, base string, mode uint8, obs func(string)) string {
+	var sb strings.Builder
+	copied, changed := 0, false
+	for pos := 0; pos < len(html); {
+		off := strings.IndexAny(html[pos:], "hs")
+		if off < 0 {
+			break
+		}
+		start := pos + off
+		pos = start + 1
+		cur := start
+		if strings.HasPrefix(html[start:], "href") {
+			cur += 4
+		} else if strings.HasPrefix(html[start:], "src") {
+			cur += 3
+		} else {
+			continue
+		}
+		if mode == 0 {
+			for cur < len(html) && canonifySpace(html[cur]) {
+				cur++
+			}
+		}
+		if cur >= len(html) || html[cur] != '=' {
+			continue
+		}
+		cur++
+		if mode == 0 {
+			for cur < len(html) && canonifySpace(html[cur]) {
+				cur++
+			}
+			if cur >= len(html) || html[cur] != '"' {
+				continue
+			}
+			cur++
+		}
+		if cur >= len(html) || html[cur] != '/' {
+			continue
+		}
+		pathStart, valueEnd := cur, cur+1
+		cur++
+		switch mode {
+		case 0:
+			end := strings.IndexByte(html[cur:], '"')
+			if end < 0 {
+				pos = len(html)
+				continue
+			}
+			cur += end + 1
+			pos = cur
+			if html[pathStart+1] == '/' {
+				continue
+			}
+			valueEnd = cur - 1
+		case 1:
+			for cur < len(html) && !canonifySpace(html[cur]) && html[cur] != '"' && html[cur] != '/' && html[cur] != '>' {
+				cur++
+			}
+			if cur == pathStart+1 {
+				continue
+			}
+			pos, valueEnd = cur, cur
+			for valueEnd < len(html) && !canonifySpace(html[valueEnd]) && html[valueEnd] != '"' && html[valueEnd] != '>' {
+				valueEnd++
+			}
+		case 2:
+			if cur >= len(html) || (!canonifySpace(html[cur]) && html[cur] != '>') {
+				continue
+			}
+			cur++
+			pos, valueEnd = cur, cur-1
+		}
+		if obs != nil {
+			obs(html[pathStart:valueEnd])
+		}
+		if !changed {
+			sb.Grow(len(html) + len(base))
+			changed = true
+		}
+		sb.WriteString(html[copied:pathStart])
+		sb.WriteString(base)
+		sb.WriteString(html[pathStart:cur])
+		copied = cur
+	}
+	if !changed {
+		return html
+	}
+	sb.WriteString(html[copied:])
+	return sb.String()
+}
+
+func minifyJSONLD(html string) string {
+	if !strings.Contains(html, "application/ld+json") {
+		return html
+	}
+	var sb strings.Builder
+	copied, changed := 0, false
+	for _, m := range jsonLDPattern.FindAllStringSubmatchIndex(html, -1) {
+		orig, body := html[m[4]:m[5]], strings.TrimSpace(html[m[4]:m[5]])
+		if body == "" {
+			continue
+		}
+		compact := compactJSONPreservingOrder(body)
+		var v any
+		if compact == orig || json.Unmarshal([]byte(body), &v) != nil {
+			continue
+		}
+		if !changed {
+			sb.Grow(len(html))
+			changed = true
+		}
+		sb.WriteString(html[copied:m[4]])
+		sb.WriteString(compact)
+		copied = m[5]
+	}
+	if !changed {
+		return html
+	}
+	sb.WriteString(html[copied:])
+	return sb.String()
+}
+
+func compactJSONPreservingOrder(s string) string {
+	var out strings.Builder
+	changed, inStr := false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if c == '\\' && i+1 < len(s) {
+				if changed {
+					out.WriteString(s[i : i+2])
+				}
+				i++
+				continue
+			}
+			inStr = c != '"'
+		} else if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			if !changed {
+				out.Grow(len(s))
+				out.WriteString(s[:i])
+				changed = true
+			}
+			continue
+		} else if c == '"' {
+			inStr = true
+		}
+		if changed {
+			out.WriteByte(c)
+		}
+	}
+	if !changed {
+		return s
+	}
+	return out.String()
+}
+
+func NewMinifier() *Minifier {
+	m := minify.New()
+	m.Add("text/html", &html.Minifier{KeepDocumentTags: true, KeepEndTags: true, KeepSpecialComments: true, KeepDefaultAttrVals: true})
+	m.Add("text/css", &css.Minifier{})
+	m.Add("application/javascript", &js.Minifier{})
+	m.Add("text/javascript", &js.Minifier{})
+	m.Add("application/json", &mjson.Minifier{})
+	m.Add("image/svg+xml", &svg.Minifier{})
+	m.Add("application/xml", &xml.Minifier{})
+	m.Add("text/xml", &xml.Minifier{})
+	return &Minifier{m: m}
+}
+
+func (mi *Minifier) Minify(relPath, content string) string {
+	if mi != nil {
+		if mt := mediaTypeForExt(relPath); mt != "" {
+			if out, err := mi.m.String(mt, content); err == nil {
+				return out
+			}
+		}
+	}
+	return content
+}
+
+func (mi *Minifier) MinifyBytes(relPath string, data []byte) []byte {
+	if mi != nil {
+		if mt := mediaTypeForExt(relPath); mt != "" {
+			var buf bytes.Buffer
+			if mi.m.Minify(mt, &buf, bytes.NewReader(data)) == nil {
+				return buf.Bytes()
+			}
+		}
+	}
+	return data
+}
+
+func dirWriteFunc(outputDir string) WriteFileFunc {
+	return func(relPath string, data []byte) error {
+		return os.WriteFile(filepath.Join(outputDir, filepath.FromSlash(relPath)), data, 0o644)
+	}
+}
+
+func GenerateContentAPI(outputDir string, site *content.Site, cfg *config.Config, includeDrafts, includeFuture, includeExpired bool, now time.Time) error {
+	if err := os.MkdirAll(filepath.Join(outputDir, "api"), 0o755); err != nil {
+		return fmt.Errorf("mkdir api: %w", err)
+	}
+	return GenerateContentAPIWith(dirWriteFunc(outputDir), site, cfg, includeDrafts, includeFuture, includeExpired, now)
+}
+
+func GenerateContentAPIWith(write WriteFileFunc, site *content.Site, cfg *config.Config, includeDrafts, includeFuture, includeExpired bool, now time.Time) error {
+	sections := map[string][]ContentItem{}
+	for _, p := range site.Pages {
+		if p.Kind != "page" || p.Section == "" || (p.Draft && !includeDrafts) ||
+			p.Build.List == "never" || p.Build.Render == "never" ||
+			(!includeFuture && !p.PublishDateParsed.IsZero() && p.PublishDateParsed.After(now)) ||
+			(!includeExpired && !p.ExpiryDateParsed.IsZero() && p.ExpiryDateParsed.Before(now)) {
+			continue
+		}
+		sections[p.Section] = append(sections[p.Section], ContentItem{
+			Title: p.Title, URL: cfg.BaseURL + strings.TrimPrefix(p.URL, "/"), Date: p.Date,
+			Description: p.Description, Summary: string(p.Summary), Plain: p.Plain, Tags: p.Tags,
+		})
+	}
+	for section, items := range sections {
+		slices.SortStableFunc(items, func(a, b ContentItem) int { return cmp.Or(cmp.Compare(b.Date, a.Date), cmp.Compare(a.URL, b.URL)) })
+		data, err := json.MarshalIndent(items, "", "  ")
+		if err != nil {
+			return fmt.Errorf("marshal %s: %w", section, err)
+		}
+		if err := write("api/"+section+".json", data); err != nil {
+			return fmt.Errorf("write api/%s.json: %w", section, err)
+		}
+	}
+	return nil
+}
+
+func GenerateLlmsTxt(outputDir, sourceDir string, cfg *config.Config) error {
+	return GenerateLlmsTxtWith(dirWriteFunc(outputDir), sourceDir, cfg)
+}
+
+func GenerateLlmsTxtWith(write WriteFileFunc, sourceDir string, cfg *config.Config) error {
+	if data, err := os.ReadFile(filepath.Join(sourceDir, "layouts", "llms.txt")); err == nil {
+		return write("llms.txt", data)
+	}
+	var buf strings.Builder
+	fmt.Fprintf(&buf, "# %s\n\n", cfg.Title)
+	if cfg.Params.Description != "" {
+		fmt.Fprintf(&buf, "> %s\n\n", cfg.Params.Description)
+	}
+	if cfg.Params.SubTitle != "" {
+		fmt.Fprintf(&buf, "%s\n\n", cfg.Params.SubTitle)
+	}
+	if len(cfg.Params.MainSections) > 0 {
+		buf.WriteString("## Content\n\n")
+		for _, s := range cfg.Params.MainSections {
+			fmt.Fprintf(&buf, "- [%s](%s%s/)\n", s, cfg.BaseURL, s)
+		}
+		buf.WriteString("\n")
+	}
+	fmt.Fprintf(&buf, "## Links\n\n- [Home](%s)\n", cfg.BaseURL)
+	if cfg.Sitemap.Filename != "" {
+		fmt.Fprintf(&buf, "- [Sitemap](%s%s)\n", cfg.BaseURL, cfg.Sitemap.Filename)
+	}
+	return write("llms.txt", []byte(buf.String()))
+}

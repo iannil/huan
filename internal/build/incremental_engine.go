@@ -2,6 +2,7 @@ package build
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -24,7 +25,9 @@ import (
 	"github.com/iannil/huan/internal/output"
 	"github.com/iannil/huan/internal/plugin"
 	"github.com/iannil/huan/internal/shortcode"
+	"github.com/iannil/huan/internal/taxonomy"
 	tmpl "github.com/iannil/huan/internal/template"
+	"github.com/iannil/huan/internal/theme"
 	pkgplugin "github.com/iannil/huan/pkg/plugin"
 )
 
@@ -34,78 +37,61 @@ const (
 	depNone templateDepKind = iota
 	depSectionSiblings
 	depSitePages
+
+	maxSiteDepLeafIncremental = 64
 )
 
-const maxSiteDepLeafIncremental = 64
+type (
+	IncrementalRebuildResult struct {
+		Mode, Reason               string
+		WrittenFiles, AffectedURLs []string
+		Duration                   time.Duration
+	}
+	sectionAPICache struct {
+		idxByPage map[*content.Page]int
+		itemJSON  [][]byte
+	}
+	langSubEngine struct {
+		code, urlPrefix, staticRoot string
+		isDefault                   bool
+		engine                      *IncrementalEngine
+	}
+	parsedChange struct {
+		oldPg, newPg *content.Page
+		rawData      []byte
+	}
+	staticChange      struct{ abs, destRel string }
+	IncrementalEngine struct {
+		mu                                                                         sync.Mutex
+		opts                                                                       Options
+		ready, canInc, hasSearchTmpl, isMultiLang, hasNonLeafSiteDep, listUsesBody bool
+		disableReason, srcAbs, contentAbs, staticAbs                               string
+		cfg, masterCfg                                                             *config.Config
+		langEngines                                                                []*langSubEngine
+		available                                                                  map[string]map[string]bool
+		now                                                                        time.Time
+		tmpls                                                                      *template.Template
+		renderer                                                                   *tmpl.Renderer
+		i18nBundle                                                                 *i18n.Bundle
+		scRegistry                                                                 *shortcode.Registry
+		md                                                                         *markdown.Renderer
+		writer                                                                     *output.Writer
+		site                                                                       *content.Site
+		siteCtx                                                                    *tmpl.SiteContext
+		lookup                                                                     map[*content.Page]*tmpl.Context
+		tagPages                                                                   map[string]tmpl.PageSlice
+		pagesByAbs                                                                 map[string]*content.Page
+		homeCtx                                                                    *tmpl.Context
+		mainPageItems                                                              tmpl.PageSlice
+		apiCache                                                                   map[string]*sectionAPICache
+		tmplDeps                                                                   map[string]templateDepKind
+		staticDestSet                                                              map[string]bool
+		siteDepLeafPages                                                           []*content.Page
+	}
+)
 
-// IncrementalRebuildResult reports the outcome of one IncrementalEngine.Rebuild call.
-type IncrementalRebuildResult struct {
-	Mode, Reason               string
-	WrittenFiles, AffectedURLs []string
-	Duration                   time.Duration
-}
-
-type sectionAPICache struct {
-	idxByPage map[*content.Page]int
-	itemJSON  [][]byte
-}
-
-type langSubEngine struct {
-	code       string
-	isDefault  bool
-	urlPrefix  string
-	staticRoot string
-	engine     *IncrementalEngine
-}
-
-type parsedChange struct {
-	oldPg, newPg *content.Page
-	rawData      []byte
-}
-
-type staticChange struct {
-	abs, destRel string
-}
-
-// IncrementalEngine is a dependency-tracked resident build engine that re-renders
-// only affected outputs on leaf Markdown or static edits and fails closed to FullBuild otherwise.
-type IncrementalEngine struct {
-	mu                            sync.Mutex
-	opts                          Options
-	ready, canInc, hasSearchTmpl  bool
-	isMultiLang                   bool
-	disableReason                 string
-	srcAbs, contentAbs, staticAbs string
-	cfg                           *config.Config
-	masterCfg                     *config.Config
-	langEngines                   []*langSubEngine
-	available                     map[string]map[string]bool
-	now                           time.Time
-	tmpls                         *template.Template
-	renderer                      *tmpl.Renderer
-	i18nBundle                    *i18n.Bundle
-	scRegistry                    *shortcode.Registry
-	md                            *markdown.Renderer
-	writer                        *output.Writer
-	site                          *content.Site
-	siteCtx                       *tmpl.SiteContext
-	lookup                        map[*content.Page]*tmpl.Context
-	tagPages                      map[string]tmpl.PageSlice
-	pagesByAbs                    map[string]*content.Page
-	homeCtx                       *tmpl.Context
-	mainPageItems                 tmpl.PageSlice
-	homePageIdx                   map[*tmpl.Context]int
-	apiCache                      map[string]*sectionAPICache
-	tmplDeps                      map[string]templateDepKind
-	siteDepLeafPages              []*content.Page
-	siteRegIdx                    map[*tmpl.Context]int
-	parentRegIdx                  map[*content.Page]int
-}
-
-// NewIncrementalEngine creates a resident incremental build engine for opts.
 func NewIncrementalEngine(opts Options) *IncrementalEngine { return &IncrementalEngine{opts: opts} }
 
-// FullBuild executes a clean full build and captures resident state for incremental rebuilds.
 func (e *IncrementalEngine) FullBuild() (*Result, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -113,15 +99,14 @@ func (e *IncrementalEngine) FullBuild() (*Result, error) {
 }
 
 func (e *IncrementalEngine) fullBuildLocked() (*Result, error) {
-	e.ready, e.canInc, e.isMultiLang, e.disableReason = false, false, false, ""
-	e.langEngines = nil
+	e.ready, e.canInc, e.isMultiLang, e.disableReason, e.langEngines = false, false, false, "", nil
 	cfg, err := config.Load(e.opts.SourceDir)
 	if err != nil {
 		return nil, err
 	}
+	opts := e.opts
+	opts.Engine = nil
 	if cfg.IsMultiLanguage() {
-		opts := e.opts
-		opts.Engine = nil
 		ms, masterCfg, subs, avail, err := buildMultiSite(opts, true)
 		if err != nil {
 			return nil, err
@@ -138,8 +123,7 @@ func (e *IncrementalEngine) fullBuildLocked() (*Result, error) {
 		}
 		return res, nil
 	}
-	opts := e.opts
-	opts.CfgOverride, opts.Engine = cfg, nil
+	opts.CfgOverride = cfg
 	p, err := runBuildPipeline(opts, nil)
 	if err != nil {
 		if p != nil {
@@ -151,7 +135,6 @@ func (e *IncrementalEngine) fullBuildLocked() (*Result, error) {
 	return p.result, nil
 }
 
-// Reset invalidates resident state so the next rebuild falls back to a full build.
 func (e *IncrementalEngine) Reset() {
 	if e == nil {
 		return
@@ -170,17 +153,21 @@ func newConfiguredWriter(outDir string, cfg *config.Config, minifyOverride *bool
 	if minifyOverride != nil {
 		minify = *minifyOverride
 	}
-	var w *output.Writer
+	w := output.NewWriter(outDir)
 	if minify {
 		w = output.NewWriterWithMinify(outDir)
-	} else {
-		w = output.NewWriter(outDir)
 	}
 	w.SetCanonify(output.CanonifyOptions{BaseURL: cfg.BaseURL, OnRewrite: onRewrite})
 	return w
 }
 
-// RebindOutputDir updates the writer target after an atomic directory swap.
+func langOutputDir(baseDir string, isDefault bool, urlPrefix string) string {
+	if isDefault || urlPrefix == "" {
+		return baseDir
+	}
+	return filepath.Join(baseDir, filepath.FromSlash(urlPrefix))
+}
+
 func (e *IncrementalEngine) RebindOutputDir(outDir string) {
 	if e == nil || outDir == "" {
 		return
@@ -189,11 +176,7 @@ func (e *IncrementalEngine) RebindOutputDir(outDir string) {
 	e.opts.OutputDir = outDir
 	if e.isMultiLang {
 		for _, ls := range e.langEngines {
-			target := outDir
-			if !ls.isDefault {
-				target = filepath.Join(outDir, filepath.FromSlash(ls.urlPrefix))
-			}
-			ls.engine.RebindOutputDir(target)
+			ls.engine.RebindOutputDir(langOutputDir(outDir, ls.isDefault, ls.urlPrefix))
 		}
 	} else if e.cfg != nil {
 		e.writer = newConfiguredWriter(outDir, e.cfg, e.opts.MinifyOverride, nil)
@@ -201,54 +184,87 @@ func (e *IncrementalEngine) RebindOutputDir(outDir string) {
 	e.mu.Unlock()
 }
 
-func (e *IncrementalEngine) captureMultiLang(masterCfg *config.Config, opts Options, subs []*langSubEngine, available map[string]map[string]bool) {
-	if e == nil {
-		return
+func incrementalDisableReason(opts Options, th theme.ThemeHooks) string {
+	if th != nil {
+		return "theme_hooks"
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.captureMultiLangLocked(masterCfg, opts, subs, available)
+	if NonIncrementalOutputPlugin(opts.PluginRegistry) != "" {
+		return "non_incremental_hook"
+	}
+	if opts.PluginRegistry != nil {
+		for _, h := range opts.PluginRegistry.All() {
+			if _, ok := h.(Hook); ok {
+				return "build_hook_plugin"
+			}
+		}
+		if len(plugin.Find[image.ImageProcessor](opts.PluginRegistry)) > 0 {
+			return "image_processor"
+		}
+	}
+	return ""
+}
+
+func runIncrementalPostChecks(opts Options, written []string, refs *assetRefs) error {
+	if len(written) > 0 && opts.PluginRegistry != nil {
+		sort.Strings(written)
+		delta := pkgplugin.OutputDelta{Changed: written}
+		for _, h := range opts.PluginRegistry.All() {
+			if ih, ok := h.(pkgplugin.IncrementalPostBuildHook); ok {
+				if _, err := ih.ProcessOutput(context.Background(), opts.OutputDir, delta); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if refs != nil {
+		if missing := refs.findMissing(func(rel string) bool {
+			info, err := os.Stat(filepath.Join(opts.OutputDir, filepath.FromSlash(rel)))
+			return err == nil && !info.IsDir()
+		}); len(missing) > 0 {
+			return fmt.Errorf("asset check failed: %d referenced asset(s) missing from %s (first: %s)", len(missing), opts.OutputDir, missing[0])
+		}
+	}
+	return nil
+}
+
+func (e *IncrementalEngine) captureMultiLang(masterCfg *config.Config, opts Options, subs []*langSubEngine, available map[string]map[string]bool) {
+	if e != nil {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.captureMultiLangLocked(masterCfg, opts, subs, available)
+	}
 }
 
 func (e *IncrementalEngine) captureMultiLangLocked(masterCfg *config.Config, opts Options, subs []*langSubEngine, available map[string]map[string]bool) {
-	e.ready, e.canInc, e.isMultiLang, e.disableReason = false, false, true, ""
-	e.opts = opts
-	e.opts.Engine, e.opts.Snapshot = nil, nil
-	e.masterCfg = masterCfg
+	e.ready, e.canInc, e.isMultiLang, e.disableReason, e.langEngines = false, false, true, "", nil
+	e.opts, e.masterCfg, e.available = opts, masterCfg, available
+	e.opts.Engine = nil
 	e.srcAbs = canonicalAbs(opts.SourceDir)
 	e.contentAbs, e.staticAbs = filepath.Join(e.srcAbs, "content"), filepath.Join(e.srcAbs, "static")
-	e.available = available
-	e.langEngines = nil
 	if len(subs) == 0 {
 		e.disableReason = "no_languages"
 		return
 	}
 	for _, ls := range subs {
 		ls.engine.mu.Lock()
-		ok := ls.engine.ready && ls.engine.canInc
-		reason := ls.engine.disableReason
+		ok, reason := ls.engine.ready && ls.engine.canInc, ls.engine.disableReason
 		ls.engine.mu.Unlock()
 		if !ok {
-			if reason == "" {
-				reason = "sub_engine_not_ready"
-			}
-			e.disableReason = reason
+			e.disableReason = cmp.Or(reason, "sub_engine_not_ready")
 			return
 		}
 	}
-	e.langEngines = subs
-	e.ready, e.canInc = true, true
+	e.langEngines, e.ready, e.canInc = subs, true, true
 }
 
 func (e *IncrementalEngine) capturePipeline(p *pipeline) {
-	if e == nil || p == nil {
-		return
+	if e != nil && p != nil {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.opts = p.opts
+		e.opts.Engine = nil
+		e.capturePipelineLocked(p)
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.opts = p.opts
-	e.opts.Engine, e.opts.Snapshot = nil, nil
-	e.capturePipelineLocked(p)
 }
 
 func (e *IncrementalEngine) capturePipelineLocked(p *pipeline) {
@@ -257,16 +273,8 @@ func (e *IncrementalEngine) capturePipelineLocked(p *pipeline) {
 		e.disableReason = "build_errors"
 		return
 	}
-	if p.themeHooks() != nil {
-		e.disableReason = "theme_hooks"
-		return
-	}
-	if NonIncrementalOutputPlugin(p.opts.PluginRegistry) != "" {
-		e.disableReason = "non_incremental_hook"
-		return
-	}
-	if p.opts.PluginRegistry != nil && len(plugin.Find[image.ImageProcessor](p.opts.PluginRegistry)) > 0 {
-		e.disableReason = "image_processor"
+	if reason := incrementalDisableReason(p.opts, p.themeHooks()); reason != "" {
+		e.disableReason = reason
 		return
 	}
 	e.srcAbs = canonicalAbs(p.opts.SourceDir)
@@ -276,65 +284,83 @@ func (e *IncrementalEngine) capturePipelineLocked(p *pipeline) {
 	e.writer = newConfiguredWriter(p.opts.OutputDir, p.cfg, p.opts.MinifyOverride, nil)
 	e.site, e.siteCtx, e.lookup = p.site, p.siteCtx, p.lookup
 	e.hasSearchTmpl = p.tmpls.Lookup("_default/index.searchindex.json") != nil
-
 	e.tagPages = make(map[string]tmpl.PageSlice, len(p.site.Taxonomies["tags"]))
 	for term, pages := range p.site.Taxonomies["tags"] {
-		var ps tmpl.PageSlice
 		for _, pg := range pages {
 			if c := p.lookup[pg]; c != nil {
-				ps = append(ps, c)
+				e.tagPages[term] = append(e.tagPages[term], c)
 			}
 		}
-		e.tagPages[term] = ps
 	}
 	e.pagesByAbs = make(map[string]*content.Page, len(p.site.Pages))
-	for _, pg := range p.site.Pages {
+	e.tmplDeps, e.listUsesBody = analyzeTemplateDeps(e.tmpls)
+	e.hasNonLeafSiteDep = hasNonLeafSiteDep(e.tmplDeps)
+	e.siteDepLeafPages = nil
+	for _, pg := range e.site.Pages {
 		if pg.FilePath != "" {
 			e.pagesByAbs[canonicalAbs(pg.FilePath)] = pg
 		}
-	}
-	e.homeCtx = FindHomeContext(p.lookup, p.site)
-	e.mainPageItems, e.homePageIdx = nil, nil
-	if e.homeCtx != nil {
-		e.mainPageItems = FilterMainSections(e.siteCtx.RegularPages, e.cfg.Params.MainSections)
-		e.homePageIdx = make(map[*tmpl.Context]int, len(e.mainPageItems))
-		for idx, item := range e.mainPageItems {
-			if c, ok := item.(*tmpl.Context); ok {
-				e.homePageIdx[c] = idx
-			}
-		}
-	}
-	e.apiCache = nil
-	if e.cfg.AI.ContentAPI {
-		e.apiCache = buildSectionAPICaches(e.site, e.cfg, false, e.opts.IncludeFuture, e.opts.IncludeExpired, e.now)
-	}
-	e.tmplDeps = analyzeTemplateDeps(e.tmpls)
-	e.siteDepLeafPages = nil
-	for _, pg := range e.site.Pages {
-		if pg.Kind == "page" && pagePublishable(pg, e.opts.IncludeDrafts, e.opts.IncludeFuture, e.opts.IncludeExpired, e.now) && pg.Build.Render != "never" {
+		if pg.Kind == "page" && e.pageRenderable(pg, e.now) {
 			if tm := ResolveTemplateName(e.tmpls, pg); tm != "" && e.tmplDeps[tm] == depSitePages {
 				e.siteDepLeafPages = append(e.siteDepLeafPages, pg)
 			}
 		}
 	}
-	e.siteRegIdx = make(map[*tmpl.Context]int, len(e.siteCtx.RegularPages))
-	for idx, item := range e.siteCtx.RegularPages {
-		if c := tmpl.AsCtx(item); c != nil {
-			e.siteRegIdx[c] = idx
-		}
+	e.homeCtx, e.mainPageItems, e.apiCache = FindHomeContext(p.lookup, p.site), nil, nil
+	if e.homeCtx != nil {
+		e.mainPageItems = FilterMainSections(e.siteCtx.RegularPages, e.cfg.Params.MainSections)
 	}
-	e.parentRegIdx = make(map[*content.Page]int, len(e.site.Pages))
-	for _, pg := range e.site.Pages {
-		if pg.Kind == "section" || pg.Kind == "home" {
-			for idx, child := range pg.RegularPages {
-				e.parentRegIdx[child] = idx
-			}
+	if e.cfg.AI.ContentAPI {
+		e.apiCache = buildSectionAPICaches(e.site, e.cfg, false, e.opts.IncludeFuture, e.opts.IncludeExpired, e.now)
+	}
+	e.staticDestSet = map[string]bool{}
+	if files, err := expectedStaticFiles(e.srcAbs, e.opts.StaticRoot, e.opts.StaticExclude); err == nil {
+		for _, f := range files {
+			e.staticDestSet[strings.TrimPrefix(f, "/")] = true
 		}
 	}
 	e.ready, e.canInc = true, true
 }
 
-// TryIncremental attempts to apply changedPaths incrementally without running a full build on fallback.
+func (e *IncrementalEngine) pageRenderable(pg *content.Page, now time.Time) bool {
+	return pagePublishable(pg, e.opts.IncludeDrafts, e.opts.IncludeFuture, e.opts.IncludeExpired, now) && pg.Build.Render != "never"
+}
+
+func (e *IncrementalEngine) RenderPageJIT(pageURL string) (string, error) {
+	if e == nil {
+		return "", fmt.Errorf("JIT: engine not initialized")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.ready || e.site == nil || e.renderer == nil {
+		return "", fmt.Errorf("JIT: engine not ready")
+	}
+	want := "/"
+	if trimmed := strings.Trim(pageURL, "/"); trimmed != "" {
+		want = "/" + trimmed + "/"
+	}
+	for _, pg := range e.site.Pages {
+		if pg.URL != want && pg.URL != pageURL {
+			continue
+		}
+		if !e.pageRenderable(pg, time.Now()) {
+			return "", fmt.Errorf("JIT: page not publishable: %s", pageURL)
+		}
+		ctx, tmplName := e.lookup[pg], ResolveTemplateName(e.tmpls, pg)
+		if ctx == nil || tmplName == "" {
+			return "", fmt.Errorf("JIT: no template for %s", pageURL)
+		}
+		cp := *ctx
+		cp.Scratch = tmpl.NewScratch()
+		html, err := e.renderer.Render(tmplName, &cp)
+		if err != nil {
+			return "", fmt.Errorf("JIT render %s: %w", pageURL, err)
+		}
+		return maybeInjectLiveReload(html, e.opts), nil
+	}
+	return "", fmt.Errorf("JIT: page not found: %s", pageURL)
+}
+
 func (e *IncrementalEngine) TryIncremental(changedPaths []string) (bool, IncrementalRebuildResult, error) {
 	if e == nil {
 		return false, IncrementalRebuildResult{Reason: "nil_engine"}, nil
@@ -344,7 +370,6 @@ func (e *IncrementalEngine) TryIncremental(changedPaths []string) (bool, Increme
 	return e.tryIncrementalLocked(changedPaths)
 }
 
-// Rebuild updates affected outputs incrementally, falling back to FullBuild when needed.
 func (e *IncrementalEngine) Rebuild(changedPaths []string) (IncrementalRebuildResult, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -357,29 +382,19 @@ func (e *IncrementalEngine) Rebuild(changedPaths []string) (IncrementalRebuildRe
 	}
 }
 
-func (e *IncrementalEngine) resolveChangedPath(raw string) string {
+func (e *IncrementalEngine) resolveChangedPath(raw string, targets []*langSubEngine) string {
 	if filepath.IsAbs(raw) {
 		return canonicalAbs(raw)
-	}
-	hasPage := func(cand string) bool {
-		if e.isMultiLang {
-			for _, ls := range e.langEngines {
-				if _, ok := ls.engine.pagesByAbs[cand]; ok {
-					return true
-				}
-			}
-			return false
-		}
-		_, ok := e.pagesByAbs[cand]
-		return ok
 	}
 	for _, base := range []string{e.srcAbs, e.contentAbs} {
 		if base == "" {
 			continue
 		}
 		cand := canonicalAbs(filepath.Join(base, raw))
-		if hasPage(cand) {
-			return cand
+		for _, ls := range targets {
+			if _, ok := ls.engine.pagesByAbs[cand]; ok {
+				return cand
+			}
 		}
 		if base == e.srcAbs {
 			if _, ok := relUnderDir(e.staticAbs, cand); ok {
@@ -391,9 +406,6 @@ func (e *IncrementalEngine) resolveChangedPath(raw string) string {
 }
 
 func (e *IncrementalEngine) tryIncrementalLocked(changedPaths []string) (bool, IncrementalRebuildResult, error) {
-	if e.isMultiLang {
-		return e.tryIncrementalMultiLangLocked(changedPaths)
-	}
 	start := time.Now()
 	fallback := func(reason string) (bool, IncrementalRebuildResult, error) {
 		return false, IncrementalRebuildResult{Reason: reason, Duration: time.Since(start)}, nil
@@ -402,162 +414,104 @@ func (e *IncrementalEngine) tryIncrementalLocked(changedPaths []string) (bool, I
 		return true, IncrementalRebuildResult{Mode: "incremental", WrittenFiles: written, AffectedURLs: urls, Duration: time.Since(start)}, err
 	}
 	if !e.ready || !e.canInc {
-		if e.disableReason != "" {
-			return fallback(e.disableReason)
-		}
-		return fallback("not_initialized")
+		return fallback(cmp.Or(e.disableReason, "not_initialized"))
 	}
 	if len(changedPaths) == 0 || len(changedPaths) > 32 {
 		return fallback("batch_size")
 	}
-
-	seen := make(map[string]bool, len(changedPaths))
-	var contentFiles []*content.Page
-	var staticFiles []staticChange
+	targets := e.langEngines
+	if !e.isMultiLang {
+		targets = []*langSubEngine{{isDefault: true, engine: e}}
+	}
+	n := len(targets)
+	langContent, langStatic, seen := make([][]*content.Page, n), make([][]staticChange, n), map[string]bool{}
 	for _, raw := range changedPaths {
-		abs := e.resolveChangedPath(raw)
+		abs := e.resolveChangedPath(raw, targets)
 		if seen[abs] {
 			continue
 		}
 		seen[abs] = true
-		if pg, ok := e.pagesByAbs[abs]; ok {
-			if pg.Kind != "page" {
-				return fallback("non_leaf_page")
-			}
-			contentFiles = append(contentFiles, pg)
-			continue
-		}
-		if rel, ok := relUnderDir(e.staticAbs, abs); ok {
-			if info, err := os.Stat(abs); err == nil && info.Mode().IsRegular() {
-				if destRel, ok := e.staticDestRel(filepath.ToSlash(rel)); ok {
-					staticFiles = append(staticFiles, staticChange{abs: abs, destRel: destRel})
-					continue
-				}
-			}
-		}
-		return fallback("non_incremental_path")
-	}
-
-	parsed, reason, err := e.validateContentChangesLocked(contentFiles)
-	if err != nil {
-		return incErr(err, nil, nil)
-	}
-	if reason != "" {
-		return fallback(reason)
-	}
-	return e.applyIncrementalLocked(start, parsed, staticFiles)
-}
-
-func (e *IncrementalEngine) tryIncrementalMultiLangLocked(changedPaths []string) (bool, IncrementalRebuildResult, error) {
-	start := time.Now()
-	fallback := func(reason string) (bool, IncrementalRebuildResult, error) {
-		return false, IncrementalRebuildResult{Reason: reason, Duration: time.Since(start)}, nil
-	}
-	incErr := func(err error, written, urls []string) (bool, IncrementalRebuildResult, error) {
-		return true, IncrementalRebuildResult{Mode: "incremental", WrittenFiles: written, AffectedURLs: urls, Duration: time.Since(start)}, err
-	}
-	if !e.ready || !e.canInc {
-		if e.disableReason != "" {
-			return fallback(e.disableReason)
-		}
-		return fallback("not_initialized")
-	}
-	if len(changedPaths) == 0 || len(changedPaths) > 32 {
-		return fallback("batch_size")
-	}
-
-	n := len(e.langEngines)
-	langContent := make([][]*content.Page, n)
-	langStatic := make([][]staticChange, n)
-	seen := make(map[string]bool, len(changedPaths))
-	for _, raw := range changedPaths {
-		abs := e.resolveChangedPath(raw)
-		if seen[abs] {
-			continue
-		}
-		seen[abs] = true
-
-		claimedContent := false
-		for i, ls := range e.langEngines {
+		claimed := false
+		for i, ls := range targets {
 			if pg, ok := ls.engine.pagesByAbs[abs]; ok {
-				if strictI18nEnabled() {
-					return fallback("strict_i18n")
+				if (e.isMultiLang && strictI18nEnabled()) || pg.Kind != "page" {
+					return fallback("non_incremental_page")
 				}
-				if pg.Kind != "page" {
-					return fallback("non_leaf_page")
-				}
-				langContent[i] = append(langContent[i], pg)
-				claimedContent = true
+				langContent[i], claimed = append(langContent[i], pg), true
 			}
 		}
-		if claimedContent {
-			continue
-		}
-
-		if rel, ok := relUnderDir(e.staticAbs, abs); ok {
-			if info, err := os.Stat(abs); err == nil && info.Mode().IsRegular() {
-				relSlash := filepath.ToSlash(rel)
-				claimedStatic := false
-				for i, ls := range e.langEngines {
-					if destRel, ok := ls.engine.staticDestRel(relSlash); ok {
-						langStatic[i] = append(langStatic[i], staticChange{abs: abs, destRel: destRel})
-						claimedStatic = true
+		if !claimed {
+			if rel, ok := relUnderDir(e.staticAbs, abs); ok {
+				if info, err := os.Stat(abs); err == nil && info.Mode().IsRegular() {
+					for i, ls := range targets {
+						if destRel, ok := ls.engine.staticDestRel(filepath.ToSlash(rel)); ok {
+							langStatic[i], claimed = append(langStatic[i], staticChange{abs, destRel}), true
+						}
 					}
 				}
-				if claimedStatic {
-					continue
-				}
 			}
 		}
-		return fallback("non_incremental_path")
+		if !claimed {
+			return fallback("non_incremental_path")
+		}
 	}
-
-	// Phase 1: pre-validate every affected language before mutating any sub-engine.
+	withSub := func(eng *IncrementalEngine, fn func()) {
+		if e.isMultiLang {
+			eng.mu.Lock()
+			defer eng.mu.Unlock()
+		}
+		fn()
+	}
 	langParsed := make([][]parsedChange, n)
-	for i, ls := range e.langEngines {
+	for i, ls := range targets {
 		if len(langContent[i]) == 0 {
 			continue
 		}
-		ls.engine.mu.Lock()
-		parsed, reason, err := ls.engine.validateContentChangesLocked(langContent[i])
-		ls.engine.mu.Unlock()
+		var reason string
+		var err error
+		withSub(ls.engine, func() { langParsed[i], reason, err = ls.engine.validateContentChangesLocked(langContent[i]) })
 		if err != nil {
 			return incErr(err, nil, nil)
 		}
 		if reason != "" {
 			return fallback(reason)
 		}
-		langParsed[i] = parsed
 	}
-
-	// Phase 2: apply incremental updates only to affected languages.
 	var written, affectedURLs []string
-	for i, ls := range e.langEngines {
+	for i, ls := range targets {
 		if len(langParsed[i]) == 0 && len(langStatic[i]) == 0 {
 			continue
 		}
-		ls.engine.mu.Lock()
-		handled, subRes, err := ls.engine.applyIncrementalLocked(start, langParsed[i], langStatic[i])
-		ls.engine.mu.Unlock()
+		var handled bool
+		var subRes IncrementalRebuildResult
+		var err error
+		withSub(ls.engine, func() { handled, subRes, err = ls.engine.applyIncrementalLocked(start, langParsed[i], langStatic[i]) })
 		if !handled {
-			e.ready = false
+			if e.isMultiLang {
+				e.ready = false
+			}
 			return fallback(subRes.Reason)
 		}
+		prefix := ""
+		if !ls.isDefault && ls.urlPrefix != "" {
+			prefix = ls.urlPrefix
+		}
 		for _, f := range subRes.WrittenFiles {
-			if ls.isDefault || ls.urlPrefix == "" {
-				written = append(written, f)
-			} else {
-				written = append(written, ls.urlPrefix+"/"+f)
+			if prefix != "" {
+				f = prefix + "/" + f
 			}
+			written = append(written, f)
 		}
 		for _, u := range subRes.AffectedURLs {
-			if ls.isDefault || ls.urlPrefix == "" {
-				affectedURLs = append(affectedURLs, u)
-			} else {
-				affectedURLs = append(affectedURLs, "/"+ls.urlPrefix+u)
+			if prefix != "" {
+				u = "/" + prefix + u
 			}
+			affectedURLs = append(affectedURLs, u)
 		}
 		if err != nil {
+			if e.isMultiLang {
+				e.ready = false
+			}
 			return incErr(err, written, affectedURLs)
 		}
 	}
@@ -565,7 +519,7 @@ func (e *IncrementalEngine) tryIncrementalMultiLangLocked(changedPaths []string)
 }
 
 func (e *IncrementalEngine) validateContentChangesLocked(contentFiles []*content.Page) ([]parsedChange, string, error) {
-	parsed := make([]parsedChange, 0, len(contentFiles))
+	parsed, titleChanges := make([]parsedChange, 0, len(contentFiles)), 0
 	for _, oldPg := range contentFiles {
 		data, err := os.ReadFile(oldPg.FilePath)
 		if err != nil {
@@ -578,41 +532,62 @@ func (e *IncrementalEngine) validateContentChangesLocked(contentFiles []*content
 		if !metadataTopologyEqual(oldPg, newPg) {
 			return nil, "metadata_changed", nil
 		}
-		if !e.sortOrderStableOnTitleChange(oldPg, newPg.Title) {
-			return nil, "sort_order_changed", nil
+		if newPg.Title != oldPg.Title {
+			titleChanges++
+			if titleChanges > 1 || !e.sortOrderStableOnTitleChange(oldPg, newPg.Title) {
+				return nil, "title_or_order_changed", nil
+			}
 		}
-		if (newPg.Title != oldPg.Title || newPg.Description != oldPg.Description) && len(e.siteDepLeafPages) > maxSiteDepLeafIncremental {
+		if (newPg.Title != oldPg.Title || newPg.Description != oldPg.Description) && (e.hasNonLeafSiteDep || len(e.siteDepLeafPages) > maxSiteDepLeafIncremental) {
 			return nil, "site_pages_template_dep", nil
+		}
+		if e.staticDestSet[strings.TrimPrefix(output.URLToFilePath(oldPg.URL, ""), "/")] {
+			return nil, "static_shadow", nil
 		}
 		parsed = append(parsed, parsedChange{oldPg, newPg, data})
 	}
 	return parsed, "", nil
 }
 
+func dedupStrings(in []string) []string {
+	seen, out := make(map[string]bool, len(in)), in[:0]
+	for _, s := range in {
+		if s != "" && !seen[s] {
+			seen[s], out = true, append(out, s)
+		}
+	}
+	return out
+}
+
 func (e *IncrementalEngine) applyIncrementalLocked(start time.Time, parsed []parsedChange, staticFiles []staticChange) (bool, IncrementalRebuildResult, error) {
+	defer func() {
+		if r := recover(); r != nil {
+			e.ready = false
+			panic(r)
+		}
+	}()
 	fallback := func(reason string) (bool, IncrementalRebuildResult, error) {
 		return false, IncrementalRebuildResult{Reason: reason, Duration: time.Since(start)}, nil
 	}
 	incErr := func(err error, written, urls []string) (bool, IncrementalRebuildResult, error) {
+		e.ready = false
 		return true, IncrementalRebuildResult{Mode: "incremental", WrittenFiles: written, AffectedURLs: urls, Duration: time.Since(start)}, err
 	}
 
+	var refs *assetRefs
+	if e.cfg != nil && !assetCheckDisabled() {
+		refs = newAssetRefs()
+		e.writer.SetCanonify(output.CanonifyOptions{BaseURL: e.cfg.BaseURL, OnRewrite: refs.record})
+	}
 	var writeMu sync.Mutex
 	var written, affectedURLs []string
-	writtenSet, urlSet := map[string]bool{}, map[string]bool{}
-	addUnique := func(dst *[]string, set map[string]bool, v string) {
-		if v == "" {
-			return
-		}
+	recWritten := func(rels ...string) {
 		writeMu.Lock()
-		if !set[v] {
-			set[v] = true
-			*dst = append(*dst, v)
+		for _, rel := range rels {
+			written = append(written, strings.TrimPrefix(filepath.ToSlash(rel), "/"))
 		}
 		writeMu.Unlock()
 	}
-	recordWritten := func(rel string) { addUnique(&written, writtenSet, strings.TrimPrefix(filepath.ToSlash(rel), "/")) }
-	recordURL := func(u string) { addUnique(&affectedURLs, urlSet, u) }
 	renderWrite := func(tmplName string, ctx *tmpl.Context, rel string, injectLR bool) error {
 		html, err := e.renderer.Render(tmplName, ctx)
 		if err != nil {
@@ -624,7 +599,7 @@ func (e *IncrementalEngine) applyIncrementalLocked(start time.Time, parsed []par
 		if err := e.writer.Write(rel, html); err != nil {
 			return err
 		}
-		recordWritten(rel)
+		recWritten(rel)
 		return nil
 	}
 
@@ -636,7 +611,7 @@ func (e *IncrementalEngine) applyIncrementalLocked(start time.Time, parsed []par
 		if err := e.writer.WriteBytesPath(sf.destRel, data); err != nil {
 			return incErr(err, nil, nil)
 		}
-		recordWritten(sf.destRel)
+		recWritten(sf.destRel)
 	}
 
 	needHomeRSS, needSearch := false, false
@@ -654,6 +629,7 @@ func (e *IncrementalEngine) applyIncrementalLocked(start time.Time, parsed []par
 	for _, ch := range parsed {
 		pg, ctx := ch.oldPg, e.lookup[ch.oldPg]
 		if ctx == nil {
+			e.ready = false
 			return fallback("missing_context")
 		}
 		oldTitle, oldDesc, oldSummary, oldPlain := pg.Title, pg.Description, pg.Summary, pg.Plain
@@ -664,37 +640,38 @@ func (e *IncrementalEngine) applyIncrementalLocked(start time.Time, parsed []par
 		pg.Version++
 		ctx.Title, ctx.Description, ctx.Content, ctx.RawContent = pg.Title, pg.Description, pg.Content, pg.RawContent
 		ctx.Plain, ctx.WordCount, ctx.Summary = pg.Plain, pg.WordCount, pg.Summary
-		if ctx.Params != nil {
-			ctx.Params["title"], ctx.Params["description"] = pg.Title, pg.Description
-		}
-		if pg.Title != oldTitle {
-			e.updateSiteTaxonomyTitleLocked(pg)
-		}
 		ctx.ReadingTime = (pg.WordCount + 199) / 200
 		if ctx.ReadingTime < 1 && pg.WordCount > 0 {
 			ctx.ReadingTime = 1
 		}
-
-		if pagePublishable(pg, e.opts.IncludeDrafts, e.opts.IncludeFuture, e.opts.IncludeExpired, e.now) && pg.Build.Render != "never" {
-			recordURL(pg.URL)
-			if tmplName := ResolveTemplateName(e.tmpls, pg); tmplName != "" {
-				if err := renderWrite(tmplName, ctx, output.URLToFilePath(pg.URL, ""), true); err != nil {
-					return incErr(err, nil, nil)
+		if ctx.Params != nil {
+			ctx.Params["title"], ctx.Params["description"] = pg.Title, pg.Description
+		}
+		if pg.Title != oldTitle && e.siteCtx != nil {
+			for _, tax := range e.siteCtx.Taxonomies {
+				for _, pages := range tax {
+					for _, c := range pages {
+						if c != nil && c.RelPermalink == pg.URL {
+							c.Title = pg.Title
+						}
+					}
 				}
-			}
-			if e.cfg.AI.MarkdownMirror {
-				mdRel := strings.TrimPrefix(strings.TrimSuffix(pg.URL, "/")+"/index.md", "/")
-				if err := e.writer.Write(mdRel, string(ch.rawData)); err != nil {
-					return incErr(err, nil, nil)
-				}
-				recordWritten(mdRel)
 			}
 		}
-
-		metaDiff := pg.Title != oldTitle || pg.Description != oldDesc || pg.Summary != oldSummary
+		if e.pageRenderable(pg, e.now) {
+			affectedURLs = append(affectedURLs, pg.URL)
+			if tm := ResolveTemplateName(e.tmpls, pg); tm != "" {
+				w, err := renderLeafOutputs(e.renderer, e.writer, e.opts, e.cfg, tm, ctx, pg, ch.rawData)
+				if err != nil {
+					return incErr(err, nil, nil)
+				}
+				recWritten(w...)
+			}
+		}
 		plainDiff := pg.Plain != oldPlain
+		metaDiff := pg.Title != oldTitle || pg.Description != oldDesc || pg.Summary != oldSummary || (plainDiff && e.listUsesBody)
 		if metaDiff {
-			if len(e.siteDepLeafPages) > maxSiteDepLeafIncremental {
+			if e.hasNonLeafSiteDep || len(e.siteDepLeafPages) > maxSiteDepLeafIncremental {
 				e.ready = false
 				return fallback("site_pages_template_dep")
 			}
@@ -705,25 +682,26 @@ func (e *IncrementalEngine) applyIncrementalLocked(start time.Time, parsed []par
 			}
 			for anc := pg.Parent; anc != nil && anc.Kind == "section"; anc = anc.Parent {
 				dirtySections[anc] = true
-				for _, sib := range anc.RegularPages {
-					if updatedPages[sib] || dirtyLeafPages[sib] {
-						continue
-					}
-					if !pagePublishable(sib, e.opts.IncludeDrafts, e.opts.IncludeFuture, e.opts.IncludeExpired, e.now) || sib.Build.Render == "never" {
-						continue
-					}
-					if tm := ResolveTemplateName(e.tmpls, sib); tm != "" && e.tmplDeps[tm] >= depSectionSiblings {
-						dirtyLeafPages[sib] = true
+				sibs := anc.RegularPagesRecursive
+				if len(sibs) == 0 {
+					sibs = anc.RegularPages
+				}
+				for _, sib := range sibs {
+					if !updatedPages[sib] && !dirtyLeafPages[sib] && e.pageRenderable(sib, e.now) {
+						if tm := ResolveTemplateName(e.tmpls, sib); tm != "" && e.tmplDeps[tm] >= depSectionSiblings {
+							dirtyLeafPages[sib] = true
+						}
 					}
 				}
 			}
-			dirtyHomePages[1] = true
-			if idx, ok := e.homePageIdx[ctx]; ok {
+			dirtyHomePages[1], needHomeRSS = true, true
+			if idx := slices.Index(e.mainPageItems, any(ctx)); idx >= 0 {
 				dirtyHomePages[(idx/pageSize)+1] = true
 			}
-			needHomeRSS = true
 			for _, tag := range pg.Tags {
-				dirtyTags[strings.ToLower(strings.ReplaceAll(tag, " ", "-"))] = true
+				if key := taxonomy.HugoUrlize(tag); key != "" {
+					dirtyTags[key] = true
+				}
 			}
 		}
 		if e.cfg.AI.ContentAPI && (metaDiff || plainDiff) {
@@ -731,234 +709,118 @@ func (e *IncrementalEngine) applyIncrementalLocked(start time.Time, parsed []par
 				dirtyAPISections[pg.Section] = true
 			}
 		}
-		if e.hasSearchTmpl && (pg.Title != oldTitle || pg.Summary != oldSummary || plainDiff) {
-			needSearch = true
-		}
+		needSearch = needSearch || (e.hasSearchTmpl && (metaDiff || plainDiff))
 	}
 
-	var aggWG sync.WaitGroup
-	var firstErr error
-	sem := make(chan struct{}, max(runtime.GOMAXPROCS(0), 4))
-	cloneCtx := func(src *tmpl.Context) *tmpl.Context {
-		cp := *src
-		cp.Scratch, cp.Data = tmpl.NewScratch(), &tmpl.DataAccessor{Pages: src.RegularPages}
-		return &cp
-	}
-	cloneLeafCtx := func(src *tmpl.Context) *tmpl.Context {
+	cloneCtx := func(src *tmpl.Context, withData bool) *tmpl.Context {
 		cp := *src
 		cp.Scratch = tmpl.NewScratch()
+		if withData {
+			cp.Data = &tmpl.DataAccessor{Pages: src.RegularPages}
+		}
 		return &cp
 	}
-	goRender := func(tmplName string, ctx *tmpl.Context, rel string, injectLR bool) {
-		if e.tmpls.Lookup(tmplName) == nil {
-			return
+	var jobs []func() error
+	addRender := func(tmplName string, ctx *tmpl.Context, rel string, injectLR bool) {
+		if e.tmpls.Lookup(tmplName) != nil {
+			jobs = append(jobs, func() error { return renderWrite(tmplName, ctx, rel, injectLR) })
 		}
-		aggWG.Add(1)
-		go func() {
-			defer aggWG.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			if err := renderWrite(tmplName, ctx, rel, injectLR); err != nil {
-				writeMu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				writeMu.Unlock()
-			}
-		}()
 	}
-
 	for sib := range dirtyLeafPages {
-		if sibCtx := e.lookup[sib]; sibCtx != nil {
-			if tmplName := ResolveTemplateName(e.tmpls, sib); tmplName != "" {
-				recordURL(sib.URL)
-				goRender(tmplName, cloneLeafCtx(sibCtx), output.URLToFilePath(sib.URL, ""), true)
-			}
+		if sibCtx, tm := e.lookup[sib], ResolveTemplateName(e.tmpls, sib); sibCtx != nil && tm != "" {
+			affectedURLs = append(affectedURLs, sib.URL)
+			addRender(tm, cloneCtx(sibCtx, false), output.URLToFilePath(sib.URL, ""), true)
 		}
 	}
-
 	for sec := range dirtySections {
 		if secCtx := e.lookup[sec]; secCtx != nil {
-			recordURL(sec.URL)
-			if tmplName := ResolveTemplateName(e.tmpls, sec); tmplName != "" {
-				goRender(tmplName, cloneCtx(secCtx), output.URLToFilePath(sec.URL, ""), true)
+			affectedURLs = append(affectedURLs, sec.URL)
+			if tm := ResolveTemplateName(e.tmpls, sec); tm != "" {
+				addRender(tm, cloneCtx(secCtx, true), output.URLToFilePath(sec.URL, ""), true)
 			}
-			if rssName := ResolveRSSOutput(sec); rssName != "" {
-				goRender(rssName, cloneCtx(secCtx), strings.TrimPrefix(strings.TrimSuffix(sec.URL, "/")+"/index.xml", "/"), false)
-			}
+			addRender(ResolveRSSOutput(sec), cloneCtx(secCtx, true), strings.TrimPrefix(strings.TrimSuffix(sec.URL, "/")+"/index.xml", "/"), false)
 		}
 	}
 	if len(dirtyHomePages) > 0 && e.homeCtx != nil {
 		totalPages := (len(e.mainPageItems) + pageSize - 1) / pageSize
 		for pageNum := range dirtyHomePages {
 			if pageNum == 1 {
-				recordURL("/")
-				goRender("index.html", cloneCtx(e.homeCtx), "index.html", true)
+				affectedURLs = append(affectedURLs, "/")
+				addRender("index.html", cloneCtx(e.homeCtx, true), "index.html", true)
 			} else if pageNum <= totalPages {
-				recordURL(fmt.Sprintf("/page/%d/", pageNum))
-				goRender("index.html", CloneContextForPagination(e.homeCtx, e.mainPageItems, pageSize, pageNum, totalPages), fmt.Sprintf("page/%d/index.html", pageNum), false)
+				affectedURLs = append(affectedURLs, fmt.Sprintf("/page/%d/", pageNum))
+				addRender("index.html", CloneContextForPagination(e.homeCtx, e.mainPageItems, pageSize, pageNum, totalPages), fmt.Sprintf("page/%d/index.html", pageNum), false)
 			}
 		}
 	}
 	if needHomeRSS && e.homeCtx != nil {
-		goRender("_default/rss.xml", cloneCtx(e.homeCtx), "index.xml", false)
+		addRender("_default/rss.xml", cloneCtx(e.homeCtx, true), "index.xml", false)
 	}
-	if len(dirtyTags) > 0 && len(e.tagPages) > 0 {
-		hasListTmpl := e.tmpls.Lookup("_default/list.html") != nil
-		for termKey := range dirtyTags {
-			if pages, ok := e.tagPages[termKey]; ok {
-				enc := URLEscape(termKey)
-				recordURL("/tags/" + enc + "/")
-				termCtx := BuildTermContext(e.siteCtx, e.lookup, e.site, e.cfg, termKey, pages)
-				if hasListTmpl {
-					goRender("_default/list.html", cloneCtx(termCtx), "tags/"+enc+"/index.html", false)
-				}
-				goRender("_default/rss.xml", termCtx, "tags/"+enc+"/index.xml", false)
-			}
+	for termKey := range dirtyTags {
+		if pages, ok := e.tagPages[termKey]; ok {
+			enc, termCtx := URLEscape(termKey), BuildTermContext(e.siteCtx, e.lookup, e.site, e.cfg, termKey, pages)
+			affectedURLs = append(affectedURLs, "/tags/"+enc+"/")
+			addRender("_default/list.html", cloneCtx(termCtx, true), "tags/"+enc+"/index.html", false)
+			addRender("_default/rss.xml", termCtx, "tags/"+enc+"/index.xml", false)
 		}
 	}
 	for sec := range dirtyAPISections {
-		sc := e.apiCache[sec]
-		aggWG.Add(1)
-		go func(sec string, sc *sectionAPICache) {
-			defer aggWG.Done()
-			rel := "api/" + sec + ".json"
+		rel, sc := "api/"+sec+".json", e.apiCache[sec]
+		jobs = append(jobs, func() error {
 			if err := e.writer.WriteBytesPath(rel, sc.marshalArray()); err != nil {
-				writeMu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				writeMu.Unlock()
-				return
+				return err
 			}
-			recordWritten(rel)
-		}(sec, sc)
+			recWritten(rel)
+			return nil
+		})
 	}
 	if needSearch && e.homeCtx != nil {
-		goRender("_default/index.searchindex.json", cloneCtx(e.homeCtx), "search.json", false)
+		addRender("_default/index.searchindex.json", cloneCtx(e.homeCtx, true), "search.json", false)
 	}
-
-	aggWG.Wait()
-	if firstErr != nil {
-		return incErr(firstErr, nil, nil)
+	if err := runWorkersErr(len(jobs), max(runtime.GOMAXPROCS(0), 4), func(i int) error { return jobs[i]() }); err != nil {
+		return incErr(err, nil, nil)
 	}
-	if len(written) > 0 && e.opts.PluginRegistry != nil {
-		sort.Strings(written)
-		delta := pkgplugin.OutputDelta{Changed: written}
-		for _, h := range e.opts.PluginRegistry.All() {
-			if ih, ok := h.(pkgplugin.IncrementalPostBuildHook); ok {
-				if _, err := ih.ProcessOutput(context.Background(), e.opts.OutputDir, delta); err != nil {
-					return incErr(err, written, affectedURLs)
-				}
-			}
-		}
+	written, affectedURLs = dedupStrings(written), dedupStrings(affectedURLs)
+	if err := runIncrementalPostChecks(e.opts, written, refs); err != nil {
+		return incErr(err, written, affectedURLs)
 	}
 	return true, IncrementalRebuildResult{Mode: "incremental", WrittenFiles: written, AffectedURLs: affectedURLs, Duration: time.Since(start)}, nil
 }
 
 func renderMarkdownFields(pg *content.Page, sc *shortcode.Registry, md *markdown.Renderer, site *content.Site) error {
-	expanded, err := sc.Expand(pg.RawContent, pg, site)
-	if err != nil {
-		return err
-	}
-	html, err := md.Render(expanded)
-	if err != nil {
-		return err
-	}
-	plain := StripHTMLTagsForSummary(html)
-	summary := html
-	if idx := strings.Index(pg.RawContent, "<!--more-->"); idx != -1 {
-		if sumHTML, err := md.Render(pg.RawContent[:idx]); err == nil {
-			summary = sumHTML
-		}
-	} else {
-		summary = TruncateHTMLToBlockBoundary(html, 120)
-	}
-	pg.Content, pg.Plain, pg.WordCount, pg.Summary = template.HTML(html), plain, CountWordsInPlain(plain), template.HTML(summary)
-	return nil
-}
-
-func (e *IncrementalEngine) isStaticExcluded(rel string) bool {
-	rel = filepath.ToSlash(rel)
-	for _, ex := range e.opts.StaticExclude {
-		if strings.HasPrefix(rel, strings.TrimPrefix(filepath.ToSlash(ex), "/")) {
-			return true
-		}
-	}
-	return false
+	return renderMarkdownWithCache(pg, sc, md, site, nil, [32]byte{})
 }
 
 func (e *IncrementalEngine) staticDestRel(rel string) (string, bool) {
 	rel = filepath.ToSlash(rel)
+	excluded := slices.ContainsFunc(e.opts.StaticExclude, func(ex string) bool { return strings.HasPrefix(rel, strings.TrimPrefix(filepath.ToSlash(ex), "/")) })
 	if e.opts.StaticRoot != "" {
-		rootPrefix := strings.Trim(filepath.ToSlash(e.opts.StaticRoot), "/") + "/"
-		if strings.HasPrefix(rel, rootPrefix) {
-			dest := strings.TrimPrefix(rel, rootPrefix)
+		if dest, ok := strings.CutPrefix(rel, strings.Trim(filepath.ToSlash(e.opts.StaticRoot), "/")+"/"); ok {
 			return dest, dest != ""
 		}
-		if e.isStaticExcluded(rel) {
-			return "", false
-		}
-		if fileStatOK(filepath.Join(e.staticAbs, filepath.FromSlash(e.opts.StaticRoot), filepath.FromSlash(rel))) {
-			return "", false
-		}
-		return rel, true
+		return rel, !excluded && !fileStatOK(filepath.Join(e.staticAbs, filepath.FromSlash(e.opts.StaticRoot), filepath.FromSlash(rel)))
 	}
-	if e.isStaticExcluded(rel) {
-		return "", false
-	}
-	return rel, true
+	return rel, !excluded
 }
 
 func metadataTopologyEqual(a, b *content.Page) bool {
-	return a.Slug == b.Slug && a.Date == b.Date && a.Lastmod == b.Lastmod &&
-		a.Weight == b.Weight && a.Draft == b.Draft &&
-		a.PublishDate == b.PublishDate && a.ExpiryDate == b.ExpiryDate &&
-		a.Hidden == b.Hidden && a.Build == b.Build &&
-		a.Cascade == b.Cascade && a.Sitemap == b.Sitemap &&
-		a.Author == b.Author && a.Image == b.Image &&
-		a.FeaturedImage == b.FeaturedImage && a.Type == b.Type &&
-		slices.Equal(a.Tags, b.Tags) && slices.Equal(a.Keywords, b.Keywords)
-}
-
-func (e *IncrementalEngine) updateSiteTaxonomyTitleLocked(pg *content.Page) {
-	if e.siteCtx == nil {
-		return
-	}
-	for _, tax := range e.siteCtx.Taxonomies {
-		for _, pages := range tax {
-			for _, c := range pages {
-				if c != nil && c.RelPermalink == pg.URL {
-					c.Title = pg.Title
-				}
-			}
-		}
-	}
+	return a.Slug == b.Slug && a.Date == b.Date && a.Lastmod == b.Lastmod && a.Weight == b.Weight && a.Draft == b.Draft &&
+		a.PublishDate == b.PublishDate && a.ExpiryDate == b.ExpiryDate && a.Hidden == b.Hidden && a.Build == b.Build &&
+		a.Cascade == b.Cascade && a.Sitemap == b.Sitemap && a.Author == b.Author && a.Image == b.Image &&
+		a.FeaturedImage == b.FeaturedImage && a.Type == b.Type && slices.Equal(a.Tags, b.Tags) && slices.Equal(a.Keywords, b.Keywords)
 }
 
 func (e *IncrementalEngine) sortOrderStableOnTitleChange(oldPg *content.Page, newTitle string) bool {
-	if newTitle == oldPg.Title {
-		return true
-	}
 	coll := i18n.BuildCollator(e.cfg.LanguageCode)
-	sameOrder := func(neighborTitle string) bool {
-		before := coll.CompareString(oldPg.Title, neighborTitle)
-		after := coll.CompareString(newTitle, neighborTitle)
-		if before < 0 {
-			return after < 0
-		}
-		if before > 0 {
-			return after > 0
-		}
-		return after == 0
+	okNeighbor := func(d time.Time, w int, title string) bool {
+		return !d.Equal(oldPg.DateParsed) || w != oldPg.Weight ||
+			cmp.Compare(coll.CompareString(oldPg.Title, title), 0) == cmp.Compare(coll.CompareString(newTitle, title), 0)
 	}
 	if oldPg.Parent != nil {
-		if idx, ok := e.parentRegIdx[oldPg]; ok {
-			peers := oldPg.Parent.RegularPages
-			for _, ni := range []int{idx - 1, idx + 1} {
-				if ni >= 0 && ni < len(peers) {
-					nb := peers[ni]
-					if nb.DateParsed.Equal(oldPg.DateParsed) && nb.Weight == oldPg.Weight && !sameOrder(nb.Title) {
+		for _, peers := range [][]*content.Page{oldPg.Parent.RegularPages, oldPg.Parent.Pages} {
+			if idx := slices.Index(peers, oldPg); idx >= 0 {
+				for _, ni := range []int{idx - 1, idx + 1} {
+					if ni >= 0 && ni < len(peers) && !okNeighbor(peers[ni].DateParsed, peers[ni].Weight, peers[ni].Title) {
 						return false
 					}
 				}
@@ -966,14 +828,11 @@ func (e *IncrementalEngine) sortOrderStableOnTitleChange(oldPg *content.Page, ne
 		}
 	}
 	if ctx := e.lookup[oldPg]; ctx != nil && e.siteCtx != nil {
-		if idx, ok := e.siteRegIdx[ctx]; ok {
-			peers := e.siteCtx.RegularPages
+		if idx := slices.Index(e.siteCtx.RegularPages, any(ctx)); idx >= 0 {
 			for _, ni := range []int{idx - 1, idx + 1} {
-				if ni >= 0 && ni < len(peers) {
-					if nb := tmpl.AsCtx(peers[ni]); nb != nil {
-						if nb.Date.Equal(oldPg.DateParsed) && nb.Weight == oldPg.Weight && !sameOrder(nb.Title) {
-							return false
-						}
+				if ni >= 0 && ni < len(e.siteCtx.RegularPages) {
+					if nb := tmpl.AsCtx(e.siteCtx.RegularPages[ni]); nb != nil && !okNeighbor(nb.Date, nb.Weight, nb.Title) {
+						return false
 					}
 				}
 			}
@@ -982,174 +841,172 @@ func (e *IncrementalEngine) sortOrderStableOnTitleChange(oldPg *content.Page, ne
 	return true
 }
 
-func analyzeTemplateDeps(root *template.Template) map[string]templateDepKind {
-	if root == nil {
-		return nil
+func hasNonLeafSiteDep(deps map[string]templateDepKind) bool {
+	for name, dep := range deps {
+		if dep == depSitePages && (name == "404.html" || strings.HasSuffix(name, "/list.html") || strings.HasSuffix(name, "/terms.html") || name == "_default/baseof.html") {
+			return true
+		}
 	}
-	direct := map[string]templateDepKind{}
-	calls := map[string][]string{}
-	dynPartial := map[string]bool{}
+	return false
+}
+
+func analyzeTemplateDeps(root *template.Template) (map[string]templateDepKind, bool) {
+	if root == nil {
+		return nil, false
+	}
+	resolved, calls, dynPartial, bodyMetrics := map[string]templateDepKind{}, map[string][]string{}, map[string]bool{}, map[string]bool{}
 	var allPartials []string
 	for _, t := range root.Templates() {
 		if t == nil {
 			continue
 		}
-		name := t.Name()
-		if strings.HasPrefix(name, "partials/") {
+		if name := t.Name(); strings.HasPrefix(name, "partials/") {
 			allPartials = append(allPartials, name)
 		}
-		if t.Tree == nil || t.Tree.Root == nil {
-			continue
+		if t.Tree != nil && t.Tree.Root != nil {
+			w := depWalker{siteVars: map[string]bool{}}
+			w.walk(t.Tree.Root, false)
+			resolved[t.Name()], calls[t.Name()], dynPartial[t.Name()], bodyMetrics[t.Name()] = w.dep, w.calls, w.dynPartial, w.usesBody
 		}
-		var dep templateDepKind
-		var callees []string
-		var dyn bool
-		walkTemplateNode(t.Tree.Root, map[string]bool{}, false, &dep, &callees, &dyn)
-		direct[name] = dep
-		calls[name] = callees
-		dynPartial[name] = dyn
-	}
-	resolved := make(map[string]templateDepKind, len(direct))
-	for name, d := range direct {
-		resolved[name] = d
 	}
 	for changed := true; changed; {
 		changed = false
 		for name := range resolved {
-			cur := resolved[name]
-			for _, callee := range calls[name] {
-				if cd := resolved[callee]; cd > cur {
-					cur = cd
-				}
-			}
+			cur, curBody, targets := resolved[name], bodyMetrics[name], calls[name]
 			if dynPartial[name] {
-				for _, pName := range allPartials {
-					if pd := resolved[pName]; pd > cur {
-						cur = pd
-					}
-				}
+				targets = append(targets, allPartials...)
 			}
-			if cur > resolved[name] {
-				resolved[name] = cur
-				changed = true
+			for _, c := range targets {
+				cur, curBody = max(cur, resolved[c]), curBody || bodyMetrics[c]
+			}
+			if cur > resolved[name] || (curBody && !bodyMetrics[name]) {
+				resolved[name], bodyMetrics[name], changed = cur, curBody, true
 			}
 		}
 	}
-	return resolved
+	for name, uses := range bodyMetrics {
+		if uses && (name == "index.html" || strings.HasSuffix(name, "/list.html") || resolved[name] >= depSectionSiblings) {
+			return resolved, true
+		}
+	}
+	return resolved, false
 }
 
-func depFromIdents(idents []string, fromSite bool) templateDepKind {
-	dep := depNone
-	sawSite := fromSite
+type depWalker struct {
+	siteVars             map[string]bool
+	dep                  templateDepKind
+	calls                []string
+	dynPartial, usesBody bool
+}
+
+func (w *depWalker) noteIdents(idents []string, sawSite bool) {
 	for _, id := range idents {
 		switch id {
 		case "GetPage", "Taxonomies":
-			return depSitePages
+			w.dep = depSitePages
 		case "Site":
 			sawSite = true
 		case "Pages", "RegularPages", "RegularPagesRecursive":
 			if sawSite {
-				return depSitePages
+				w.dep = depSitePages
 			}
 		case "Parent":
-			if dep < depSectionSiblings {
-				dep = depSectionSiblings
-			}
+			w.dep = max(w.dep, depSectionSiblings)
+		case "WordCount", "ReadingTime", "Content", "Plain", "RawContent":
+			w.usesBody = true
 		}
 	}
-	return dep
 }
 
-func isSiteRefExpr(n parse.Node, siteVars map[string]bool) bool {
+func (w *depWalker) isSiteExpr(n parse.Node) bool {
 	switch x := n.(type) {
 	case *parse.IdentifierNode:
 		return x.Ident == "site"
 	case *parse.FieldNode:
 		return len(x.Ident) > 0 && x.Ident[len(x.Ident)-1] == "Site"
 	case *parse.VariableNode:
-		if len(x.Ident) == 1 {
-			return siteVars[x.Ident[0]]
-		}
-		return len(x.Ident) > 1 && x.Ident[len(x.Ident)-1] == "Site"
+		return (len(x.Ident) == 1 && w.siteVars[x.Ident[0]]) || (len(x.Ident) > 1 && x.Ident[len(x.Ident)-1] == "Site")
+	case *parse.PipeNode:
+		return x != nil && len(x.Cmds) == 1 && len(x.Cmds[0].Args) == 1 && w.isSiteExpr(x.Cmds[0].Args[0])
 	}
 	return false
 }
 
-func isSiteRefPipe(p *parse.PipeNode, siteVars map[string]bool) bool {
-	return p != nil && len(p.Cmds) == 1 && len(p.Cmds[0].Args) == 1 && isSiteRefExpr(p.Cmds[0].Args[0], siteVars)
+func (w *depWalker) containsSite(n parse.Node) bool {
+	if w.isSiteExpr(n) {
+		return true
+	}
+	switch x := n.(type) {
+	case *parse.PipeNode:
+		return slices.ContainsFunc(x.Cmds, func(c *parse.CommandNode) bool { return w.containsSite(c) })
+	case *parse.CommandNode:
+		return slices.ContainsFunc(x.Args, w.containsSite)
+	}
+	return false
 }
 
-func walkTemplateNode(node parse.Node, siteVars map[string]bool, dotIsSite bool, dep *templateDepKind, calls *[]string, dynPartial *bool) {
-	if node == nil {
-		return
-	}
-	merge := func(d templateDepKind) {
-		if d > *dep {
-			*dep = d
-		}
-	}
+func (w *depWalker) walk(node parse.Node, dotIsSite bool) {
 	switch n := node.(type) {
 	case *parse.ListNode:
 		if n != nil {
 			for _, child := range n.Nodes {
-				walkTemplateNode(child, siteVars, dotIsSite, dep, calls, dynPartial)
+				w.walk(child, dotIsSite)
 			}
 		}
 	case *parse.ActionNode:
-		walkTemplateNode(n.Pipe, siteVars, dotIsSite, dep, calls, dynPartial)
+		w.walk(n.Pipe, dotIsSite)
 	case *parse.PipeNode:
-		if n == nil {
-			return
-		}
-		for _, cmd := range n.Cmds {
-			walkTemplateNode(cmd, siteVars, dotIsSite, dep, calls, dynPartial)
-		}
-		if len(n.Decl) > 0 && isSiteRefPipe(n, siteVars) {
-			if decl := n.Decl[len(n.Decl)-1]; len(decl.Ident) > 0 {
-				siteVars[decl.Ident[0]] = true
+		if n != nil {
+			for _, cmd := range n.Cmds {
+				w.walk(cmd, dotIsSite)
+			}
+			if len(n.Decl) > 0 && w.isSiteExpr(n) {
+				if decl := n.Decl[len(n.Decl)-1]; len(decl.Ident) > 0 {
+					w.siteVars[decl.Ident[0]] = true
+				}
 			}
 		}
 	case *parse.CommandNode:
-		if len(n.Args) >= 1 {
+		if len(n.Args) >= 2 {
 			if id, ok := n.Args[0].(*parse.IdentifierNode); ok && (id.Ident == "partial" || id.Ident == "partialCached") {
-				if len(n.Args) >= 2 {
-					if sn, ok := n.Args[1].(*parse.StringNode); ok {
-						*calls = append(*calls, "partials/"+strings.TrimPrefix(sn.Text, "partials/"))
-						if len(n.Args) >= 3 && isSiteRefExpr(n.Args[2], siteVars) {
-							merge(depSitePages)
-						}
-					} else {
-						*dynPartial = true
+				if sn, ok := n.Args[1].(*parse.StringNode); ok {
+					w.calls = append(w.calls, "partials/"+strings.TrimPrefix(sn.Text, "partials/"))
+					if slices.ContainsFunc(n.Args[2:], w.containsSite) {
+						w.dep = depSitePages
 					}
+				} else {
+					w.dynPartial = true
 				}
 			}
 		}
 		for _, arg := range n.Args {
-			walkTemplateNode(arg, siteVars, dotIsSite, dep, calls, dynPartial)
+			w.walk(arg, dotIsSite)
 		}
 	case *parse.TemplateNode:
-		*calls = append(*calls, n.Name)
-		walkTemplateNode(n.Pipe, siteVars, dotIsSite, dep, calls, dynPartial)
+		w.calls = append(w.calls, n.Name)
+		if w.containsSite(n.Pipe) {
+			w.dep = depSitePages
+		}
+		w.walk(n.Pipe, dotIsSite)
 	case *parse.IfNode:
-		walkTemplateNode(n.Pipe, siteVars, dotIsSite, dep, calls, dynPartial)
-		walkTemplateNode(n.List, siteVars, dotIsSite, dep, calls, dynPartial)
-		walkTemplateNode(n.ElseList, siteVars, dotIsSite, dep, calls, dynPartial)
+		w.walk(n.Pipe, dotIsSite)
+		w.walk(n.List, dotIsSite)
+		w.walk(n.ElseList, dotIsSite)
 	case *parse.RangeNode:
-		walkTemplateNode(n.Pipe, siteVars, dotIsSite, dep, calls, dynPartial)
-		walkTemplateNode(n.List, siteVars, false, dep, calls, dynPartial)
-		walkTemplateNode(n.ElseList, siteVars, dotIsSite, dep, calls, dynPartial)
+		w.walk(n.Pipe, dotIsSite)
+		w.walk(n.List, false)
+		w.walk(n.ElseList, dotIsSite)
 	case *parse.WithNode:
-		walkTemplateNode(n.Pipe, siteVars, dotIsSite, dep, calls, dynPartial)
-		walkTemplateNode(n.List, siteVars, isSiteRefPipe(n.Pipe, siteVars), dep, calls, dynPartial)
-		walkTemplateNode(n.ElseList, siteVars, dotIsSite, dep, calls, dynPartial)
+		w.walk(n.Pipe, dotIsSite)
+		w.walk(n.List, w.isSiteExpr(n.Pipe))
+		w.walk(n.ElseList, dotIsSite)
 	case *parse.FieldNode:
-		merge(depFromIdents(n.Ident, dotIsSite))
+		w.noteIdents(n.Ident, dotIsSite)
 	case *parse.VariableNode:
-		fromSite := len(n.Ident) > 0 && siteVars[n.Ident[0]]
-		merge(depFromIdents(n.Ident, fromSite))
+		w.noteIdents(n.Ident, len(n.Ident) > 0 && w.siteVars[n.Ident[0]])
 	case *parse.ChainNode:
-		walkTemplateNode(n.Node, siteVars, dotIsSite, dep, calls, dynPartial)
-		merge(depFromIdents(n.Field, isSiteRefExpr(n.Node, siteVars)))
+		w.walk(n.Node, dotIsSite)
+		w.noteIdents(n.Field, w.isSiteExpr(n.Node))
 	}
 }
 
@@ -1169,22 +1026,19 @@ func canonicalAbs(p string) string {
 
 func relUnderDir(dirAbs, fileAbs string) (string, bool) {
 	rel, err := filepath.Rel(dirAbs, fileAbs)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", false
-	}
-	return rel, true
+	return rel, err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func buildSectionAPICaches(site *content.Site, cfg *config.Config, includeDrafts, includeFuture, includeExpired bool, now time.Time) map[string]*sectionAPICache {
 	bySec := map[string][]*content.Page{}
 	for _, p := range site.Pages {
-		if p.Kind == "page" && pagePublishable(p, includeDrafts, includeFuture, includeExpired, now) {
+		if p.Kind == "page" && p.Section != "" && p.Build.List != "never" && p.Build.Render != "never" && pagePublishable(p, includeDrafts, includeFuture, includeExpired, now) {
 			bySec[p.Section] = append(bySec[p.Section], p)
 		}
 	}
 	out := make(map[string]*sectionAPICache, len(bySec))
 	for sec, pages := range bySec {
-		sort.Slice(pages, func(i, j int) bool { return pages[i].Date > pages[j].Date })
+		slices.SortStableFunc(pages, func(a, b *content.Page) int { return cmp.Or(cmp.Compare(b.Date, a.Date), cmp.Compare(a.URL, b.URL)) })
 		sc := &sectionAPICache{idxByPage: make(map[*content.Page]int, len(pages)), itemJSON: make([][]byte, len(pages))}
 		for i, p := range pages {
 			sc.idxByPage[p] = i
@@ -1218,15 +1072,5 @@ func (sc *sectionAPICache) marshalArray() []byte {
 	if len(sc.itemJSON) == 0 {
 		return []byte("[]")
 	}
-	var buf bytes.Buffer
-	buf.WriteString("[\n")
-	for i, b := range sc.itemJSON {
-		if i > 0 {
-			buf.WriteString(",\n")
-		}
-		buf.WriteString("  ")
-		buf.Write(b)
-	}
-	buf.WriteString("\n]")
-	return buf.Bytes()
+	return append(append([]byte("[\n  "), bytes.Join(sc.itemJSON, []byte(",\n  "))...), "\n]"...)
 }

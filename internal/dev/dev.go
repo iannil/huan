@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,22 +29,88 @@ import (
 //go:embed livereload.js
 var livereloadJS []byte
 
-// ServerOptions configures a dev Server.
-type ServerOptions struct {
-	OutputDir, Bind, Port string
-	Hub                   *LiveReloadHub
-	AdminHandler          http.Handler
-	Gate                  *Gate
-	Logf                  func(format string, args ...any)
-}
+const (
+	perClientSendBufferSize = 16
+	writeTimeout            = 100 * time.Millisecond
+)
 
-// Server serves the built site over HTTP with LiveReload and optional admin/gate support.
-type Server struct {
-	opts   ServerOptions
-	logf   func(string, ...any)
-	addrCh chan string
-	hub    *LiveReloadHub
-}
+const (
+	gateOpen gateState = iota
+	gateClosed
+	gateFailed
+	gateShutdown
+	gateTimeout
+	gateCanceled
+)
+
+var (
+	conditionalHeaders = []string{"If-Modified-Since", "If-None-Match", "If-Range", "If-Match", "If-Unmodified-Since"}
+	ignoredSuffixes    = []string{".swp", ".swo", ".swn", "~", ".orig", ".rej", ".bak"}
+	gateMessages       = map[gateState][2]string{
+		gateTimeout:  {"Rebuilding", "rebuild in progress, retry shortly"},
+		gateShutdown: {"Shutting down", "dev server is shutting down"},
+	}
+)
+
+type (
+	ServerOptions struct {
+		OutputDir, Bind, Port string
+		Hub                   *LiveReloadHub
+		AdminHandler          http.Handler
+		Gate                  *Gate
+		Logf                  func(format string, args ...any)
+	}
+	Server struct {
+		opts   ServerOptions
+		logf   func(string, ...any)
+		addrCh chan string
+		hub    *LiveReloadHub
+	}
+	gateState int
+	Gate      struct {
+		maxWait       time.Duration
+		mu            sync.Mutex
+		state         gateState
+		gen           uint64
+		err           error
+		changed       chan struct{}
+		liveReloadURL string
+	}
+	LiveReloadHub struct {
+		mu      sync.RWMutex
+		clients map[*websocket.Conn]chan []byte
+	}
+	RebuildQueue struct {
+		mu                    sync.Mutex
+		idle                  *sync.Cond
+		rebuild               func([]string)
+		running, closed, full bool
+		pending               []string
+		seen                  map[string]bool
+	}
+	WatcherOptions struct {
+		SourceDir  string
+		Debounce   time.Duration
+		OnChange   func()
+		OnChanges  func([]string)
+		Logf       func(format string, args ...any)
+		IgnoreDirs []string
+		OnDirty    func()
+	}
+	Watcher struct {
+		opts            WatcherOptions
+		fsw             *fsnotify.Watcher
+		mu              sync.Mutex
+		timer           *time.Timer
+		logf            func(string, ...any)
+		ignoreAbs, seen map[string]bool
+		pending         []string
+		generation      uint64
+		stopped         bool
+		ctx             context.Context
+		callbacks       sync.WaitGroup
+	}
+)
 
 func New(opts ServerOptions) *Server {
 	if opts.Logf == nil {
@@ -51,7 +118,6 @@ func New(opts ServerOptions) *Server {
 	}
 	return &Server{opts: opts, logf: opts.Logf, hub: opts.Hub}
 }
-
 func (s *Server) Run(ctx context.Context) error {
 	listener, err := net.Listen("tcp", net.JoinHostPort(s.opts.Bind, s.opts.Port))
 	if err != nil {
@@ -78,9 +144,14 @@ func (s *Server) Run(ctx context.Context) error {
 		r = uncachedRequest(w, r)
 		if PathResolvesToFile(s.opts.OutputDir, r.URL.Path) {
 			fileServer.ServeHTTP(w, r)
-			return
+		} else if data, err := os.ReadFile(filepath.Join(s.opts.OutputDir, "404.html")); err == nil {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write(data)
+		} else {
+			http.NotFound(w, r)
 		}
-		serveNotFoundHTML(w, r, s.opts.OutputDir)
 	})
 	if s.opts.Gate != nil {
 		content = s.opts.Gate.Middleware(content, isGateBypass)
@@ -95,6 +166,7 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 	go func() {
 		s.logf("Serving at: http://%s/\n", listener.Addr())
 		if err := httpSrv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -118,36 +190,20 @@ func (s *Server) Run(ctx context.Context) error {
 	if s.opts.Gate != nil {
 		s.opts.Gate.Close()
 	}
-	err = httpSrv.Shutdown(shutdownCtx)
-	signal.Stop(sigCh)
-	return err
+	return httpSrv.Shutdown(shutdownCtx)
 }
-
-var conditionalHeaders = []string{"If-Modified-Since", "If-None-Match", "If-Range", "If-Match", "If-Unmodified-Since"}
-
 func uncachedRequest(w http.ResponseWriter, r *http.Request) *http.Request {
 	w.Header().Set("Cache-Control", "no-store")
-	var cloned *http.Request
+	r = r.Clone(r.Context())
 	for _, name := range conditionalHeaders {
-		if r.Header.Get(name) != "" {
-			if cloned == nil {
-				cloned = r.Clone(r.Context())
-			}
-			cloned.Header.Del(name)
-		}
-	}
-	if cloned != nil {
-		return cloned
+		r.Header.Del(name)
 	}
 	return r
 }
-
 func isGateBypass(r *http.Request) bool {
 	p := r.URL.Path
 	return p == "/livereload.js" || p == "/livereload" || p == "/admin" || strings.HasPrefix(p, "/admin/")
 }
-
-// PathResolvesToFile reports whether urlPath resolves to a regular file or directory index.html under outputDir.
 func PathResolvesToFile(outputDir, urlPath string) bool {
 	if !strings.HasPrefix(urlPath, "/") {
 		return false
@@ -164,61 +220,31 @@ func PathResolvesToFile(outputDir, urlPath string) bool {
 	if err != nil {
 		return false
 	}
-	defer f.Close()
 	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	if !info.IsDir() {
-		return true
+	_ = f.Close()
+	if err != nil || !info.IsDir() {
+		return err == nil
 	}
 	idx, err := dir.Open(path.Join(clean, "index.html"))
-	if err != nil {
-		return false
+	if err == nil {
+		_ = idx.Close()
 	}
-	idx.Close()
-	return true
+	return err == nil
 }
-
-func pathResolvesToFile(outputDir, urlPath string) bool {
-	return PathResolvesToFile(outputDir, urlPath)
-}
-
-func serveNotFoundHTML(w http.ResponseWriter, r *http.Request, outputDir string) {
-	data, err := os.ReadFile(filepath.Join(outputDir, "404.html"))
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusNotFound)
-	_, _ = w.Write(data)
-}
-
-// MarkdownOnlyChanges reports whether every changed path is a .md file under source/content.
 func MarkdownOnlyChanges(source string, paths []string) bool {
-	if len(paths) == 0 {
-		return false
-	}
 	root, err := filepath.Abs(filepath.Join(source, "content"))
-	if err != nil {
+	if len(paths) == 0 || err != nil {
 		return false
 	}
 	for _, p := range paths {
-		abs, err := filepath.Abs(p)
-		if err != nil {
+		if abs, err := filepath.Abs(p); err != nil {
 			return false
-		}
-		rel, err := filepath.Rel(root, abs)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.Ext(rel) != ".md" {
+		} else if rel, ok := watcherRelativeWithin(root, abs); !ok || filepath.Ext(rel) != ".md" {
 			return false
 		}
 	}
 	return true
 }
-
-// NewAdminDevProxy proxies non-API /admin/ requests to devURL while routing /admin/api/ to apiHandler.
 func NewAdminDevProxy(devURL string, apiHandler http.Handler) http.Handler {
 	target, err := url.Parse(devURL)
 	if err != nil {
@@ -233,32 +259,10 @@ func NewAdminDevProxy(devURL string, apiHandler http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/admin/api/") {
 			apiHandler.ServeHTTP(w, r)
-			return
+		} else {
+			proxy.ServeHTTP(w, r)
 		}
-		proxy.ServeHTTP(w, r)
 	})
-}
-
-// --- Gate ---
-
-type gateState int
-
-const (
-	gateOpen gateState = iota
-	gateClosed
-	gateFailed
-	gateShutdown
-)
-
-// Gate holds back site requests while a rebuild is pending or running.
-type Gate struct {
-	maxWait       time.Duration
-	mu            sync.Mutex
-	state         gateState
-	gen           uint64
-	err           error
-	changed       chan struct{}
-	liveReloadURL string
 }
 
 func NewGate(maxWait time.Duration) *Gate {
@@ -267,61 +271,30 @@ func NewGate(maxWait time.Duration) *Gate {
 func (g *Gate) SetLiveReloadURL(wsURL string) { g.mu.Lock(); g.liveReloadURL = wsURL; g.mu.Unlock() }
 func (g *Gate) Generation() uint64            { g.mu.Lock(); defer g.mu.Unlock(); return g.gen }
 func (g *Gate) notifyLocked()                 { close(g.changed); g.changed = make(chan struct{}) }
-
 func (g *Gate) Dirty() uint64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.state == gateShutdown {
-		return g.gen
+	if g.state != gateShutdown {
+		g.gen++
+		g.state, g.err = gateClosed, nil
+		g.notifyLocked()
 	}
-	g.gen++
-	g.state, g.err = gateClosed, nil
-	g.notifyLocked()
 	return g.gen
 }
-
-func (g *Gate) Open(gen uint64) bool {
+func (g *Gate) transition(gen uint64, matchGen bool, st gateState, err error) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if gen != g.gen || g.state == gateShutdown {
+	if g.state == gateShutdown || (matchGen && gen != g.gen) {
 		return false
 	}
-	g.state, g.err = gateOpen, nil
+	g.state, g.err = st, err
 	g.notifyLocked()
 	return true
 }
-
-func (g *Gate) Fail(gen uint64, err error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if gen != g.gen || g.state == gateShutdown {
-		return
-	}
-	g.state, g.err = gateFailed, err
-	g.notifyLocked()
-}
-
-func (g *Gate) Close() {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.state == gateShutdown {
-		return
-	}
-	g.state, g.err = gateShutdown, nil
-	g.notifyLocked()
-}
-
-type gateOutcome int
-
-const (
-	outcomeOpen gateOutcome = iota
-	outcomeFailed
-	outcomeTimeout
-	outcomeCanceled
-	outcomeShutdown
-)
-
-func (g *Gate) wait(ctx context.Context) (gateOutcome, error) {
+func (g *Gate) Open(gen uint64) bool       { return g.transition(gen, true, gateOpen, nil) }
+func (g *Gate) Fail(gen uint64, err error) { g.transition(gen, true, gateFailed, err) }
+func (g *Gate) Close()                     { g.transition(0, false, gateShutdown, nil) }
+func (g *Gate) wait(ctx context.Context) (gateState, error) {
 	var timer *time.Timer
 	defer func() {
 		if timer != nil {
@@ -332,13 +305,8 @@ func (g *Gate) wait(ctx context.Context) (gateOutcome, error) {
 		g.mu.Lock()
 		state, err, changed := g.state, g.err, g.changed
 		g.mu.Unlock()
-		switch state {
-		case gateOpen:
-			return outcomeOpen, nil
-		case gateFailed:
-			return outcomeFailed, err
-		case gateShutdown:
-			return outcomeShutdown, nil
+		if state != gateClosed {
+			return state, err
 		}
 		if timer == nil {
 			timer = time.NewTimer(g.maxWait)
@@ -346,97 +314,74 @@ func (g *Gate) wait(ctx context.Context) (gateOutcome, error) {
 		select {
 		case <-changed:
 		case <-ctx.Done():
-			return outcomeCanceled, ctx.Err()
+			return gateCanceled, ctx.Err()
 		case <-timer.C:
-			return outcomeTimeout, nil
+			return gateTimeout, nil
 		}
 	}
 }
-
 func (g *Gate) Middleware(next http.Handler, bypass func(*http.Request) bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if bypass != nil && bypass(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		outcome, err := g.wait(r.Context())
-		switch outcome {
-		case outcomeOpen:
+		state, err := g.wait(r.Context())
+		if state == gateOpen {
 			next.ServeHTTP(w, r)
-		case outcomeFailed:
+		} else if state == gateFailed {
 			msg := "rebuild failed"
 			if err != nil {
-				msg = "rebuild failed: " + err.Error()
+				msg += ": " + err.Error()
 			}
 			g.serveUnavailable(w, r, "Rebuild failed", msg)
-		case outcomeTimeout:
-			g.serveUnavailable(w, r, "Rebuilding", "rebuild in progress, retry shortly")
-		case outcomeShutdown:
-			g.serveUnavailable(w, r, "Shutting down", "dev server is shutting down")
+		} else if pair, ok := gateMessages[state]; ok {
+			g.serveUnavailable(w, r, pair[0], pair[1])
 		}
 	})
 }
-
 func (g *Gate) serveUnavailable(w http.ResponseWriter, r *http.Request, title, msg string) {
 	g.mu.Lock()
 	lrURL := g.liveReloadURL
 	g.mu.Unlock()
-	h := w.Header()
-	h.Set("Cache-Control", "no-store")
-	h.Set("Retry-After", "1")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Retry-After", "1")
 	if !strings.Contains(r.Header.Get("Accept"), "text/html") {
-		h.Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		fmt.Fprintf(w, "huan dev: %s\n", msg)
 		return
 	}
 	et := html.EscapeString(title)
-	page := "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>" + et +
-		"</title></head><body><h1>" + et + "</h1><pre>huan dev: " +
-		html.EscapeString(msg) + "</pre><p>This page reloads when the next rebuild succeeds.</p></body></html>\n"
+	page := "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>" + et + "</title></head><body><h1>" + et + "</h1><pre>huan dev: " + html.EscapeString(msg) + "</pre><p>This page reloads when the next rebuild succeeds.</p></body></html>\n"
 	if lrURL != "" {
 		page = build.InjectLiveReload(page, lrURL)
 	}
-	h.Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusServiceUnavailable)
 	_, _ = w.Write([]byte(page))
 }
 
-// --- LiveReloadHub ---
-
-const (
-	perClientSendBufferSize = 16
-	writeTimeout            = 100 * time.Millisecond
-)
-
-type LiveReloadHub struct {
-	mu      sync.RWMutex
-	clients map[*websocket.Conn]chan []byte
-}
-
 func NewHub() *LiveReloadHub { return &LiveReloadHub{clients: map[*websocket.Conn]chan []byte{}} }
-
 func writeWS(ctx context.Context, c *websocket.Conn, data []byte) error {
 	wctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
 	return c.Write(wctx, websocket.MessageText, data)
 }
-
 func (h *LiveReloadHub) HandleConn(ctx context.Context, c *websocket.Conn) {
 	send := make(chan []byte, perClientSendBufferSize)
+	hello, _ := json.Marshal(map[string]any{"command": "hello", "protocols": []string{"http://livereload.com/protocols/official-7"}, "serverName": "huan"})
+	send <- hello
 	h.mu.Lock()
 	h.clients[c] = send
 	h.mu.Unlock()
 	defer h.remove(c)
-	hello, _ := json.Marshal(map[string]any{"command": "hello", "protocols": []string{"http://livereload.com/protocols/official-7"}, "serverName": "huan"})
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
-		if writeWS(ctx, c, hello) != nil {
-			return
-		}
 		for msg := range send {
 			if writeWS(ctx, c, msg) != nil {
+				h.remove(c)
 				return
 			}
 		}
@@ -449,7 +394,6 @@ func (h *LiveReloadHub) HandleConn(ctx context.Context, c *websocket.Conn) {
 	h.remove(c)
 	<-writerDone
 }
-
 func (h *LiveReloadHub) BroadcastReload() {
 	h.broadcast(map[string]any{"command": "reload", "path": "/", "liveCSS": true})
 }
@@ -457,7 +401,17 @@ func (h *LiveReloadHub) BroadcastAlert(msg string) {
 	h.broadcast(map[string]any{"command": "alert", "message": msg})
 }
 func (h *LiveReloadHub) ClientCount() int { h.mu.RLock(); defer h.mu.RUnlock(); return len(h.clients) }
-
+func (h *LiveReloadHub) Close() {
+	h.mu.Lock()
+	conns := make([]*websocket.Conn, 0, len(h.clients))
+	for c := range h.clients {
+		conns = append(conns, c)
+	}
+	h.mu.Unlock()
+	for _, c := range conns {
+		h.remove(c)
+	}
+}
 func (h *LiveReloadHub) broadcast(msg map[string]any) {
 	data, _ := json.Marshal(msg)
 	h.mu.RLock()
@@ -469,38 +423,21 @@ func (h *LiveReloadHub) broadcast(msg map[string]any) {
 		}
 	}
 }
-
 func (h *LiveReloadHub) remove(c *websocket.Conn) {
 	h.mu.Lock()
 	send, ok := h.clients[c]
-	if ok {
-		delete(h.clients, c)
-	}
+	delete(h.clients, c)
 	h.mu.Unlock()
 	if ok {
 		func() { defer func() { _ = recover() }(); close(send) }()
 	}
 	_ = c.CloseNow()
 }
-
 func (h *LiveReloadHub) AcceptHTTP(w http.ResponseWriter, r *http.Request) {
-	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-	if err != nil {
-		return
+	if c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true}); err == nil {
+		defer c.CloseNow()
+		h.HandleConn(r.Context(), c)
 	}
-	defer c.CloseNow()
-	h.HandleConn(r.Context(), c)
-}
-
-// --- RebuildQueue ---
-
-type RebuildQueue struct {
-	mu                    sync.Mutex
-	idle                  *sync.Cond
-	rebuild               func([]string)
-	running, closed, full bool
-	pending               []string
-	seen                  map[string]bool
 }
 
 func NewRebuildQueue(rebuild func([]string)) *RebuildQueue {
@@ -508,7 +445,6 @@ func NewRebuildQueue(rebuild func([]string)) *RebuildQueue {
 	q.idle = sync.NewCond(&q.mu)
 	return q
 }
-
 func (q *RebuildQueue) Submit(paths []string) {
 	q.mu.Lock()
 	if q.closed || (paths != nil && len(paths) == 0) {
@@ -523,8 +459,7 @@ func (q *RebuildQueue) Submit(paths []string) {
 		}
 		for _, p := range paths {
 			if !q.seen[p] {
-				q.seen[p] = true
-				q.pending = append(q.pending, p)
+				q.seen[p], q.pending = true, append(q.pending, p)
 			}
 		}
 	}
@@ -533,6 +468,15 @@ func (q *RebuildQueue) Submit(paths []string) {
 		return
 	}
 	q.running = true
+	defer func() {
+		if r := recover(); r != nil {
+			q.mu.Lock()
+			q.running = false
+			q.idle.Broadcast()
+			q.mu.Unlock()
+			panic(r)
+		}
+	}()
 	for {
 		batch := q.pending
 		q.full, q.pending, q.seen = false, nil, nil
@@ -547,7 +491,6 @@ func (q *RebuildQueue) Submit(paths []string) {
 		}
 	}
 }
-
 func (q *RebuildQueue) Close() { q.mu.Lock(); q.closed = true; q.mu.Unlock() }
 func (q *RebuildQueue) Wait() {
 	q.mu.Lock()
@@ -555,33 +498,6 @@ func (q *RebuildQueue) Wait() {
 	for q.running {
 		q.idle.Wait()
 	}
-}
-
-// --- Watcher ---
-
-type WatcherOptions struct {
-	SourceDir  string
-	Debounce   time.Duration
-	OnChange   func()
-	OnChanges  func([]string)
-	Logf       func(format string, args ...any)
-	IgnoreDirs []string
-	OnDirty    func()
-}
-
-type Watcher struct {
-	opts       WatcherOptions
-	fsw        *fsnotify.Watcher
-	mu         sync.Mutex
-	timer      *time.Timer
-	logf       func(string, ...any)
-	ignoreAbs  map[string]bool
-	pending    []string
-	seen       map[string]bool
-	generation uint64
-	stopped    bool
-	ctx        context.Context
-	callbacks  sync.WaitGroup
 }
 
 func NewWatcher(opts WatcherOptions) (*Watcher, error) {
@@ -620,28 +536,21 @@ func NewWatcher(opts WatcherOptions) (*Watcher, error) {
 	}
 	return w, nil
 }
-
 func watcherRelativeWithin(root, p string) (string, bool) {
 	rel, err := filepath.Rel(root, p)
 	return rel, err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
-
 func resolveWatcherDirectory(p string) string {
 	orig := filepath.Clean(p)
-	for cur, tail := orig, ""; ; {
+	for cur, tail := orig, ""; ; cur = filepath.Dir(cur) {
 		if real, err := filepath.EvalSymlinks(cur); err == nil {
 			return filepath.Join(real, tail)
-		} else if !os.IsNotExist(err) {
+		} else if !os.IsNotExist(err) || filepath.Dir(cur) == cur {
 			return orig
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return orig
-		}
-		tail, cur = filepath.Join(filepath.Base(cur), tail), parent
+		tail = filepath.Join(filepath.Base(cur), tail)
 	}
 }
-
 func (w *Watcher) addRecursive(root string) error {
 	return filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
 		if err != nil || !info.IsDir() {
@@ -653,43 +562,28 @@ func (w *Watcher) addRecursive(root string) error {
 		return w.fsw.Add(p)
 	})
 }
-
 func (w *Watcher) FSW() *fsnotify.Watcher  { return w.fsw }
 func (w *Watcher) IsIgnored(p string) bool { return w.isIgnored(p) }
-
 func (w *Watcher) isIgnored(p string) bool {
 	base := filepath.Base(p)
-	if strings.HasPrefix(base, ".") || base == "4913" || (strings.HasPrefix(base, "#") && strings.HasSuffix(base, "#")) {
-		return true
-	}
-	for _, suf := range []string{".swp", ".swo", ".swn", "~", ".orig", ".rej", ".bak"} {
-		if strings.HasSuffix(base, suf) {
-			return true
-		}
-	}
-	return false
+	return strings.HasPrefix(base, ".") || base == "4913" ||
+		(strings.HasPrefix(base, "#") && strings.HasSuffix(base, "#")) ||
+		slices.ContainsFunc(ignoredSuffixes, func(s string) bool { return strings.HasSuffix(base, s) })
 }
-
 func (w *Watcher) isIgnoredDir(p string) bool {
-	if len(w.ignoreAbs) == 0 {
-		return false
-	}
 	abs, err := filepath.Abs(p)
-	if err != nil {
+	if len(w.ignoreAbs) == 0 || err != nil {
 		return false
 	}
-	for d := filepath.Clean(abs); ; {
+	for d := filepath.Clean(abs); ; d = filepath.Dir(d) {
 		if w.ignoreAbs[d] {
 			return true
 		}
-		parent := filepath.Dir(d)
-		if parent == d {
+		if filepath.Dir(d) == d {
 			return false
 		}
-		d = parent
 	}
 }
-
 func (w *Watcher) Run(ctx context.Context) error {
 	defer w.fsw.Close()
 	w.mu.Lock()
@@ -697,11 +591,10 @@ func (w *Watcher) Run(ctx context.Context) error {
 	w.mu.Unlock()
 	defer func() {
 		w.mu.Lock()
-		w.stopped = true
+		w.stopped, w.pending, w.seen = true, nil, nil
 		if w.timer != nil {
 			w.timer.Stop()
 		}
-		w.pending, w.seen = nil, nil
 		w.mu.Unlock()
 		w.callbacks.Wait()
 	}()
@@ -731,22 +624,18 @@ func (w *Watcher) Run(ctx context.Context) error {
 		}
 	}
 }
-
 func (w *Watcher) schedule(changedPath string) {
 	w.mu.Lock()
 	if w.stopped {
 		w.mu.Unlock()
 		return
 	}
-	if w.opts.OnDirty != nil {
-		w.opts.OnDirty()
-	}
+	onDirty := w.opts.OnDirty
 	if w.seen == nil {
 		w.seen = map[string]bool{}
 	}
 	if changedPath != "" && !w.seen[changedPath] {
-		w.seen[changedPath] = true
-		w.pending = append(w.pending, changedPath)
+		w.seen[changedPath], w.pending = true, append(w.pending, changedPath)
 	}
 	if w.timer != nil {
 		w.timer.Stop()
@@ -774,4 +663,7 @@ func (w *Watcher) schedule(changedPath string) {
 		}
 	})
 	w.mu.Unlock()
+	if onDirty != nil {
+		onDirty()
+	}
 }

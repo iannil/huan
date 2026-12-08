@@ -1,7 +1,7 @@
 # MEMORY — huan 项目长期记忆
 
 > 维护规则：当检测到有意义信息（用户偏好 / 关键决策 / 项目上下文变化）时智能合并；过期信息主动更新或删除。
-> 最近更新：2026-11-28（新增「基于快照的增量构建」小节：分支待验收、未编译）
+> 最近更新：2026-12-08（完成 Round-2 四目标深度工程优化：Stage-3 跨进程 CLI 增量 ≥100x、核心代码降至 15,679 行/-51.15%、56 项属性测试、30+ 新不变量反例修复）
 
 ## 用户偏好
 
@@ -166,15 +166,15 @@
 - 下游升级不能只更新 PATH 里的主程序：zhurongshuo 用 `scripts/check_huan_install.py` 按 deploy.yml 容器 tag 校验版本，必须用 `scripts/install_huan.py --source <干净 tag checkout>` 重装 `~/.huan/releases/v<版本>` 完整 bundle（主程序 + 全部插件 + manifest）。
 - `.github/workflows/deploy.yml` 本身是 zhurongshuo `deployment_receipt.py` 的输入：只改 pin 不重建站点会让 CI 的 receipt 校验失败；升级必须整跑一次 `deploy.sh`（步骤 5 重新写 receipt）。
 
-### 2026-11-28 基于快照的增量构建（阶段一，分支 `feat/incremental-build-snapshot`，待验收、未合入）
+### 2026-12-08 Round-1 & Round-2 四目标深度优化（Stage-2 + Stage-3 增量构建 & 架构大收敛）
 
-- **状态**：代码在无 Go 工具链的 Parallels Linux 虚拟机里写成，用户决定不装 Go，**未编译、未运行**；只经过逐任务和整分支的读码评审。验收要在 Mac 上按 `docs/progress/2026-11-28-incremental-build-snapshot.md` 的命令清单跑。在那之前不能说功能可用，也没有任何性能数字。
-- **做法（方案 C）**：每次仍完整渲染，写盘器按内容哈希与快照比对，只写变化的、删多余的，插件只处理变化的文件。阶段二（方案 B，按记录的依赖跳过渲染）未开始，需另行设计。
-- **用户定的原则**：增量结果须与干净全量逐字节一致并可对拍（`build --verify`）；拿不准退回全量；快照存目标站点根 `.huan/snapshots/`；dev 浏览器只在重建完成后刷新，不读旧版本或新旧混合。
-- **关键位置**：`internal/build/snapshot`（快照、判定、核对、会话、比对）；`internal/output/recorder.go`；`internal/build/pipeline_incremental.go`；`pkg/plugin/hook.go` 的 `IncrementalPostBuildHook`；`cmd/huan/build_snapshot.go` / `build_verify.go` / `dev_rebuild.go`；`internal/dev/gate.go`。
-- **开关与输出**：`--full`、`--noSnapshot`、`--noCache`（连同其他缓存一起关）、`build --verify [--known-instability]`；摘要行 `Snapshot: mode=… reason=… written=… skipped=… removed=…` 或 `Snapshot: disabled reason=…`。
-- **一直全量的情况**：图片处理插件、主题钩子、`cleanPublishDir: false`、发布目录即源目录、语言并行、插件未实现增量接口、插件 `.so` 文件名与自报名字不符合约定。
-- **使用方站点须知**：`.huan/` 必须在 `.gitignore` 里；站点专属插件要实现增量接口才有提速。
+- **增量构建两级引擎（已取代旧 Stage-1 `snapshot.Session`/`output.Recorder` 与 `daemon/dag`/`build/cache`）**：
+  - **Stage-2 常驻增量引擎**（`internal/build/incremental_engine.go`）：供 `huan dev` 与 `huan daemon` 使用（支持单语言与多语言、AST 模板依赖分析、相邻页/分页/RSS/Tag/ContentAPI 并发重渲染、Fail-Closed 门禁）。2,500 页实测 **0.105–2.79 ms**（相对冷全量 **205x–5,445x**）。
+  - **Stage-3 跨进程 CLI 增量引擎**（`internal/build/persistent_inc.go`，`incstate.bin` `HUANIS07`）：供 `huan build` 跨进程使用（并行 `Lstat` + 目录 mtime + 2s racy-mtime 哈希守卫 + $O(1)$ 字节级 `patchSectionAPIFile` + `IncrementalPostBuildHook` + `assetRefs` 门禁），复用 `internal/build/snapshot`（`Dir`/`Lock`/`MarkInProgress`/`ClearInProgress`/`Decide`/`CompareTrees`）。2,500 页实测 **1.81–3.00 ms**（相对冷全量 **191x–317x**，相对 `v0.14.0` Stage-1 **136x–226x**），冷全量亦优化至 **572.7 ms**。
+  - **全部用户 CLI 开关与输出契约完整保留**：`--full`、`--noSnapshot`、`--noCache`、`--verify [--known-instability]`、`--timings` 与 `Snapshot: mode=…` / `Snapshot: disabled reason=…`。
+- **核心代码减半（-51.15%）**：核心非测试 Go 代码（`cmd/` + `internal/` + `pkg/`，不含 `internal/testprop/`）从 `v0.14.0` 的 **32,094 行 / 177 文件**收敛至 **15,679 行 / 46 文件**，全量 `gofmt`、`go vet`、`go build` 与 36/36（主仓 30 + 独立插件 6）`-race` 测试通过。
+- **不变量守护与属性测试体系**：`internal/testprop` 零依赖确定性属性测试框架，全仓累计 **56 个 `TestProp_*` 套件**（含 24 个 Round-2 `TestProp_R2_*`）+ 永久回归测试。
+- **报告索引**：`docs/reports/2026-12-08-round2-deep-optimization.md`、`docs/reports/2026-12-08-incremental-100x-speedup.md`、`docs/reports/2026-12-08-code-reduction-50pct.md`、`docs/reports/2026-12-08-formal-invariants-and-counterexamples.md`、`docs/reports/2026-12-08-historical-fixes-property-tests.md`。
 
 ## 经验教训（2026-11-28 增量构建）
 

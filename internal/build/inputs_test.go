@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestInputPageIsolation(t *testing.T) {
@@ -89,24 +88,22 @@ func TestInputPipelineCacheIsolation(t *testing.T) {
 	}
 	var copies []*content.Page
 	for i := 0; i < 2; i++ {
-		pc := NewPipelineCache()
-		p := newPipeline(Options{SourceDir: dir, PipelineCache: pc, PageFilter: func(pg *content.Page) bool { pg.Tags[0] = "filtered"; return true }})
+		p := newPipeline(Options{SourceDir: dir, PageFilter: func(pg *content.Page) bool { pg.Tags[0] = "filtered"; return true }})
 		p.cfg, p.inputs = cfg, in
 		if err := p.loadContent(); err != nil {
 			t.Fatal(err)
 		}
-		cached, err := pc.ContentCache.GetOrLoad("posts/foo.md", func(string) (*content.Page, time.Time, error) { t.Fatal("cache miss"); return nil, time.Time{}, nil })
-		if err != nil || cached != p.pages[0] || cached == in.pages[0] {
-			t.Fatalf("cache did not store current pipeline copy: %v", err)
+		if len(p.pages) != 1 || p.pages[0] == in.pages[0] {
+			t.Fatalf("pipeline did not isolate language input copy")
 		}
-		copies = append(copies, cached)
+		copies = append(copies, p.pages[0])
 	}
 	if copies[0] == copies[1] || in.pages[0].Tags[0] != "original" {
-		t.Fatal("filter/cache shared language input")
+		t.Fatal("filter shared language input")
 	}
 }
 
-func TestInputPipelineCachePairedLanguages(t *testing.T) {
+func TestInputPairedLanguagesIsolation(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, "content/posts/foo.md", "---\ntitle: Source\n---\nDefault body")
 	writeFile(t, dir, "content/posts/foo.en.md", "---\ntitle: English\n---\nEnglish body")
@@ -121,8 +118,7 @@ func TestInputPipelineCachePairedLanguages(t *testing.T) {
 	for _, lang := range []string{"", "en"} {
 		t.Run("language_"+lang, func(t *testing.T) {
 			calls := 0
-			pc := NewPipelineCache()
-			p := newPipeline(Options{SourceDir: dir, PipelineCache: pc, PageFilter: func(pg *content.Page) bool {
+			p := newPipeline(Options{SourceDir: dir, PageFilter: func(pg *content.Page) bool {
 				calls++
 				if strings.HasPrefix(pg.RelPath, "gallery/") {
 					return pg.Language == ""
@@ -137,21 +133,17 @@ func TestInputPipelineCachePairedLanguages(t *testing.T) {
 				t.Fatalf("filter calls=%d retained=%d", calls, len(p.pages))
 			}
 			for _, retained := range p.pages {
-				cached, err := pc.ContentCache.GetOrLoad(retained.RelPath, func(string) (*content.Page, time.Time, error) { t.Fatal("cache miss"); return nil, time.Time{}, nil })
-				if err != nil || cached != retained || cached.Language != retained.Language || cached.RawContent != retained.RawContent {
-					t.Fatalf("cache contains excluded variant for %s: cached=%+v retained=%+v err=%v", retained.RelPath, cached, retained, err)
-				}
 				if strings.HasPrefix(retained.RelPath, "gallery/") {
-					if cached.Language != "" || !strings.Contains(cached.RawContent, "Neutral body") {
-						t.Fatal("neutral gallery cache language changed")
+					if retained.Language != "" || !strings.Contains(retained.RawContent, "Neutral body") {
+						t.Fatal("neutral gallery language changed")
 					}
-					neutralCopies = append(neutralCopies, cached)
+					neutralCopies = append(neutralCopies, retained)
 				}
 			}
 		})
 	}
 	if len(neutralCopies) != 2 || neutralCopies[0] == neutralCopies[1] {
-		t.Fatal("neutral cache copies share identity")
+		t.Fatal("neutral copies share identity")
 	}
 }
 

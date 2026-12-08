@@ -1,85 +1,30 @@
-// Package snapshot persists previous build output metadata so later builds skip unchanged files.
+// Package snapshot provides build header fingerprinting, snapshot locking/markers,
+// decision logic, and byte-level output tree comparison for incremental builds.
 package snapshot
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
-	"encoding/binary"
-	"encoding/gob"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"unicode"
 )
 
-// FormatVersion is the on-disk snapshot format version.
-const FormatVersion = 1
-
 const (
-	snapshotFileName = "snapshot.bin"
-	markerFileName   = "in-progress"
-	lockFileName     = "lock"
-	magic            = "HUANSNAP"
-	headerLen        = len(magic) + 4
+	FormatVersion  = 1
+	markerFileName = "in-progress"
+	lockFileName   = "lock"
+	compareChunk   = 64 << 10
 )
-
-// Hash is a SHA-256 digest of file content.
-type Hash [32]byte
-
-// Source describes how an output file was produced.
-type Source uint8
-
-const (
-	SourceCore Source = iota + 1
-	SourceStatic
-	SourceDerived
-)
-
-// Entry records one output file of the previous build.
-type Entry struct {
-	Path, Lang          string
-	Source              Source
-	CoreHash, FinalHash Hash
-	SrcSize, SrcModNS   int64
-	Size, ModNS         int64
-	Unsettled           bool
-	Ext                 map[string][]byte
-}
-
-// PluginID identifies a plugin participating in a build.
-type PluginID struct{ Name, Hash string }
-
-// Params holds build parameters that influence output bytes.
-type Params struct {
-	IncludeDrafts, IncludeFuture, IncludeExpired, InjectLiveReload bool
-	BaseURLOverride, LiveReloadURL, StrictI18N, MinifyOverride     string
-}
-
-// Header describes the environment a snapshot was produced in.
-type Header struct {
-	Format     int
-	Executable string
-	Plugins    []PluginID // sorted by Name
-	ConfigHash Hash
-	Params     Params
-}
-
-// Snapshot is the full record of a previous build.
-type Snapshot struct {
-	Header  Header
-	Entries map[string]*Entry
-}
-
-// Reason explains why a build cannot run incrementally (empty means incremental).
-type Reason string
 
 const (
 	ReasonNoSnapshot           Reason = "no_snapshot"
@@ -103,70 +48,85 @@ const (
 	ReasonForeignOutput        Reason = "foreign_output"
 )
 
-// DisablesSnapshot reports reasons under which no snapshot is saved either.
+type (
+	Hash     [32]byte
+	Reason   string
+	PluginID struct{ Name, Hash string }
+	Params   struct {
+		IncludeDrafts, IncludeFuture, IncludeExpired, InjectLiveReload bool
+		BaseURLOverride, LiveReloadURL, StrictI18N, MinifyOverride     string
+	}
+	Header struct {
+		Format     int
+		Executable string
+		Plugins    []PluginID
+		ConfigHash Hash
+		Params     Params
+	}
+	Snapshot struct{ Header Header }
+	Blockers struct {
+		ForceFull, NoCache, ParallelLanguages, CleanDisabled bool
+		OutputIsSource, ImageProcessor, ThemeHooks           bool
+		NonIncrementalPlugin                                 string
+	}
+	TreeDiff struct {
+		OnlyInA, OnlyInB, Different, Exempt []string
+		Compared                            int
+	}
+	treeEntry struct {
+		full string
+		kind uint8 // 0=file, 1=dir, 2=symlink, 3=other
+	}
+)
+
 func (r Reason) DisablesSnapshot() bool {
 	return r == ReasonNoClean || r == ReasonImageProcessor || r == ReasonThemeHooks || r == ReasonLocked
 }
 
-// Blockers are caller-gathered conditions that rule out incremental builds.
-type Blockers struct {
-	ForceFull, NoCache, ParallelLanguages, CleanDisabled bool
-	OutputIsSource, ImageProcessor, ThemeHooks           bool
-	NonIncrementalPlugin                                 string
-}
-
-// Decide returns the reason the build must be full, or "" if it may run incrementally.
-func Decide(prev *Snapshot, loadErr error, cur Header, b Blockers, inProgress, outputDirExists bool) Reason {
-	switch {
-	case b.CleanDisabled || b.OutputIsSource:
-		return ReasonNoClean
-	case b.ImageProcessor:
-		return ReasonImageProcessor
-	case b.ThemeHooks:
-		return ReasonThemeHooks
-	case b.ForceFull || b.NoCache:
-		return ReasonForced
-	case b.ParallelLanguages:
-		return ReasonParallelLanguages
-	case b.NonIncrementalPlugin != "":
-		return ReasonPluginNotIncremental
-	case loadErr != nil && errors.Is(loadErr, os.ErrNotExist):
-		return ReasonNoSnapshot
-	case loadErr != nil:
-		return ReasonUnreadable
-	case prev == nil:
-		return ReasonNoSnapshot
-	case prev.Header.Format != cur.Format:
-		return ReasonFormat
-	case prev.Header.Executable != cur.Executable:
-		return ReasonExecutable
-	case !slices.Equal(prev.Header.Plugins, cur.Plugins):
-		return ReasonPlugins
-	case prev.Header.ConfigHash != cur.ConfigHash:
-		return ReasonConfig
-	case prev.Header.Params != cur.Params:
-		return ReasonParams
-	case inProgress:
-		return ReasonInProgress
-	case !outputDirExists:
-		return ReasonNoOutputDir
-	default:
-		return ""
+func when(cond bool, r Reason) Reason {
+	if cond {
+		return r
 	}
+	return ""
 }
 
-// Dir returns <projectRoot>/.huan/snapshots/<safe name>.
+func Decide(prev *Snapshot, loadErr error, cur Header, b Blockers, inProgress, outputDirExists bool) Reason {
+	if r := cmp.Or(
+		when(b.CleanDisabled || b.OutputIsSource, ReasonNoClean),
+		when(b.ImageProcessor, ReasonImageProcessor),
+		when(b.ThemeHooks, ReasonThemeHooks),
+		when(b.ForceFull || b.NoCache, ReasonForced),
+		when(b.ParallelLanguages, ReasonParallelLanguages),
+		when(b.NonIncrementalPlugin != "", ReasonPluginNotIncremental),
+		when(loadErr != nil && errors.Is(loadErr, os.ErrNotExist), ReasonNoSnapshot),
+		when(loadErr != nil, ReasonUnreadable),
+		when(prev == nil, ReasonNoSnapshot),
+	); r != "" {
+		return r
+	}
+	return cmp.Or(
+		when(prev.Header.Format != cur.Format, ReasonFormat),
+		when(prev.Header.Executable != cur.Executable, ReasonExecutable),
+		when(!slices.Equal(prev.Header.Plugins, cur.Plugins), ReasonPlugins),
+		when(prev.Header.ConfigHash != cur.ConfigHash, ReasonConfig),
+		when(prev.Header.Params != cur.Params, ReasonParams),
+		when(inProgress, ReasonInProgress),
+		when(!outputDirExists, ReasonNoOutputDir),
+	)
+}
+
 func Dir(projectRoot, publishDir string) string {
-	root, pub := absClean(projectRoot), absClean(publishDir)
-	rel, ok := relInside(root, pub)
-	var name string
-	switch {
-	case !ok:
+	rawRoot, err := filepath.Abs(projectRoot)
+	if err != nil {
+		rawRoot = filepath.Clean(projectRoot)
+	}
+	pub := absClean(publishDir)
+	rel, ok := relInside(absClean(projectRoot), pub)
+	name := "root"
+	if !ok {
 		sum := sha256.Sum256([]byte(pub))
 		name = "ext_" + hex.EncodeToString(sum[:])[:16]
-	case rel == ".":
-		name = "root"
-	default:
+	} else if rel != "." {
 		name = strings.Map(func(r rune) rune {
 			if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' || r == '-' || r == '_' {
 				return r
@@ -174,123 +134,176 @@ func Dir(projectRoot, publishDir string) string {
 			return '_'
 		}, strings.ReplaceAll(filepath.ToSlash(rel), "/", "_"))
 	}
-	return filepath.Join(root, ".huan", "snapshots", name)
+	return filepath.Join(rawRoot, ".huan", "snapshots", name)
 }
 
 func absClean(p string) string {
-	if abs, err := filepath.Abs(p); err == nil {
-		return abs
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = filepath.Clean(p)
 	}
-	return filepath.Clean(p)
+	if r, err := filepath.EvalSymlinks(abs); err == nil {
+		return r
+	}
+	var tail []string
+	for cur := abs; ; {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail, cur = append(tail, filepath.Base(cur)), parent
+		if r, err := filepath.EvalSymlinks(cur); err == nil {
+			slices.Reverse(tail)
+			return filepath.Join(append([]string{r}, tail...)...)
+		}
+	}
 }
 
 func relInside(base, target string) (string, bool) {
 	rel, err := filepath.Rel(base, target)
-	if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", false
-	}
-	return rel, true
+	return rel, err == nil && !filepath.IsAbs(rel) && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// Load reads the snapshot stored in dir.
-func Load(dir string) (snap *Snapshot, err error) {
-	data, err := os.ReadFile(filepath.Join(dir, snapshotFileName))
-	if err != nil {
-		return nil, err
+func LockDir(dir string) (func(), bool, error) { return Lock(dir) }
+func Lock(dir string) (func(), bool, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, false, err
 	}
-	if len(data) < headerLen || string(data[:len(magic)]) != magic {
-		return nil, errors.New("snapshot: bad magic")
-	}
-	if v := binary.BigEndian.Uint32(data[len(magic):headerLen]); v != FormatVersion {
-		return nil, fmt.Errorf("snapshot: unsupported format version %d", v)
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			snap, err = nil, fmt.Errorf("snapshot: decode panic: %v", r)
-		}
-	}()
-	var s Snapshot
-	if derr := gob.NewDecoder(bytes.NewReader(data[headerLen:])).Decode(&s); derr != nil {
-		return nil, fmt.Errorf("snapshot: decode: %w", derr)
-	}
-	if s.Entries == nil {
-		s.Entries = map[string]*Entry{}
-	}
-	return &s, nil
+	return lockFile(filepath.Join(dir, lockFileName))
 }
-
-// Save writes the snapshot to dir atomically via temp file + rename.
-func (s *Snapshot) Save(dir string) (err error) {
-	if err = os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	var buf bytes.Buffer
-	buf.WriteString(magic)
-	var ver [4]byte
-	binary.BigEndian.PutUint32(ver[:], FormatVersion)
-	buf.Write(ver[:])
-	if err = gob.NewEncoder(&buf).Encode(s); err != nil {
-		return fmt.Errorf("snapshot: encode: %w", err)
-	}
-	tmp, err := os.CreateTemp(dir, "snapshot-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer func() {
-		if err != nil {
-			_ = tmp.Close()
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err = tmp.Write(buf.Bytes()); err != nil {
-		return err
-	}
-	if err = tmp.Sync(); err != nil {
-		return err
-	}
-	if err = tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, filepath.Join(dir, snapshotFileName))
-}
-
-// MarkInProgress records that a build is writing into the publish directory.
 func MarkInProgress(dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	return os.WriteFile(filepath.Join(dir, markerFileName), nil, 0o644)
 }
-
-// ClearInProgress removes the in-progress marker; missing marker is not an error.
 func ClearInProgress(dir string) error {
 	if err := os.Remove(filepath.Join(dir, markerFileName)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
 }
-
-// InProgress reports whether the in-progress marker exists.
 func InProgress(dir string) bool {
 	_, err := os.Stat(filepath.Join(dir, markerFileName))
 	return err == nil
 }
 
-// Lock acquires a non-blocking exclusive lock on dir.
-func Lock(dir string) (unlock func(), ok bool, err error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, false, err
+func (d TreeDiff) Empty() bool {
+	return len(d.OnlyInA) == 0 && len(d.OnlyInB) == 0 && len(d.Different) == 0
+}
+
+func CompareTrees(a, b string, presenceOnly map[string]bool) (TreeDiff, error) {
+	scan := func(root string) (map[string]treeEntry, error) {
+		resolved, err := resolveDir(root, "compare trees")
+		if err != nil {
+			return nil, err
+		}
+		tree := map[string]treeEntry{}
+		err = walkRel(resolved, func(rel, full string, d fs.DirEntry) error {
+			kind := uint8(3)
+			if t := d.Type(); t.IsDir() {
+				kind = 1
+			} else if t&fs.ModeSymlink != 0 {
+				kind = 2
+			} else if t.IsRegular() {
+				kind = 0
+			}
+			tree[rel] = treeEntry{full, kind}
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("compare trees: walk %s: %w", root, err)
+		}
+		return tree, nil
 	}
-	return lockFile(filepath.Join(dir, lockFileName))
+	treeA, err := scan(a)
+	if err != nil {
+		return TreeDiff{}, err
+	}
+	treeB, err := scan(b)
+	if err != nil {
+		return TreeDiff{}, err
+	}
+	all := maps.Clone(treeA)
+	maps.Copy(all, treeB)
+	bufA, bufB := make([]byte, compareChunk), make([]byte, compareChunk)
+	var d TreeDiff
+	for _, key := range slices.Sorted(maps.Keys(all)) {
+		ea, okA := treeA[key]
+		eb, okB := treeB[key]
+		switch {
+		case okA && okB:
+			if ea.kind == 1 && eb.kind == 1 {
+				continue
+			}
+			if ea.kind != eb.kind || (presenceOnly[key] && ea.kind != 0) {
+				d.Different = append(d.Different, key)
+			} else if presenceOnly[key] {
+				d.Exempt = append(d.Exempt, key)
+			} else {
+				d.Compared++
+				if same, err := sameEntry(ea, eb, bufA, bufB); err != nil {
+					return TreeDiff{}, fmt.Errorf("compare trees: %s: %w", key, err)
+				} else if !same {
+					d.Different = append(d.Different, key)
+				}
+			}
+		case okA && ea.kind != 1:
+			d.OnlyInA = append(d.OnlyInA, key)
+		case okB && eb.kind != 1:
+			d.OnlyInB = append(d.OnlyInB, key)
+		}
+	}
+	return d, nil
+}
+
+func sameEntry(ea, eb treeEntry, bufA, bufB []byte) (bool, error) {
+	if ea.kind == 2 {
+		ta, errA := os.Readlink(ea.full)
+		tb, errB := os.Readlink(eb.full)
+		return ta == tb, cmp.Or(errA, errB)
+	}
+	if ea.kind != 0 {
+		return false, nil
+	}
+	ia, errA := os.Lstat(ea.full)
+	ib, errB := os.Lstat(eb.full)
+	if err := cmp.Or(errA, errB); err != nil || !ia.Mode().IsRegular() || !ib.Mode().IsRegular() || ia.Size() != ib.Size() {
+		return false, err
+	}
+	fa, errA := os.Open(ea.full)
+	if errA != nil {
+		return false, errA
+	}
+	defer fa.Close()
+	fb, errB := os.Open(eb.full)
+	if errB != nil {
+		return false, errB
+	}
+	defer fb.Close()
+	for {
+		na, eA := io.ReadFull(fa, bufA)
+		nb, eB := io.ReadFull(fb, bufB)
+		doneA, doneB := errors.Is(eA, io.EOF) || errors.Is(eA, io.ErrUnexpectedEOF), errors.Is(eB, io.EOF) || errors.Is(eB, io.ErrUnexpectedEOF)
+		if (eA != nil && !doneA) || (eB != nil && !doneB) {
+			if eA != nil && !doneA {
+				return false, eA
+			}
+			return false, eB
+		}
+		if !bytes.Equal(bufA[:na], bufB[:nb]) {
+			return false, nil
+		}
+		if doneA || doneB {
+			return doneA == doneB, nil
+		}
+	}
 }
 
 func resolveDir(dir, errPrefix string) (string, error) {
-	info, err := os.Stat(dir)
-	if err != nil {
+	if info, err := os.Stat(dir); err != nil {
 		return "", fmt.Errorf("%s: %w", errPrefix, err)
-	}
-	if !info.IsDir() {
+	} else if !info.IsDir() {
 		return "", fmt.Errorf("%s: %s is not a directory", errPrefix, dir)
 	}
 	resolved, err := filepath.EvalSymlinks(dir)
@@ -300,54 +313,15 @@ func resolveDir(dir, errPrefix string) (string, error) {
 	return resolved, nil
 }
 
-func runPool(n, workers int, fn func(int)) {
-	if n == 0 {
-		return
-	}
-	if workers <= 0 {
-		workers = runtime.GOMAXPROCS(0)
-	}
-	workers = min(workers, n)
-	next := make(chan int)
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := range next {
-				fn(i)
-			}
-		}()
-	}
-	for i := range n {
-		next <- i
-	}
-	close(next)
-	wg.Wait()
-}
-
-func hashRegularFile(full, key string) (fileState, bool, error) {
-	f, err := os.Open(full)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return fileState{}, false, nil
+func walkRel(root string, fn func(rel, full string, d fs.DirEntry) error) error {
+	return filepath.WalkDir(root, func(full string, d fs.DirEntry, err error) error {
+		if err != nil || full == root {
+			return err
 		}
-		return fileState{}, false, fmt.Errorf("snapshot: open %s: %w", key, err)
-	}
-	defer f.Close()
-	// Stat before reading so concurrent writes leave an older mtime that forces rehash next build.
-	opened, err := f.Stat()
-	if err != nil {
-		return fileState{}, false, fmt.Errorf("snapshot: stat %s: %w", key, err)
-	}
-	if !opened.Mode().IsRegular() {
-		return fileState{}, false, nil
-	}
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return fileState{}, false, fmt.Errorf("snapshot: read %s: %w", key, err)
-	}
-	st := fileState{size: opened.Size(), modNS: opened.ModTime().UnixNano()}
-	h.Sum(st.hash[:0])
-	return st, true, nil
+		rel, err := filepath.Rel(root, full)
+		if err != nil {
+			return err
+		}
+		return fn(filepath.ToSlash(rel), full, d)
+	})
 }

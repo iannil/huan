@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/iannil/huan/internal/build"
 	"github.com/iannil/huan/internal/build/snapshot"
 	"github.com/iannil/huan/internal/config"
 	"github.com/iannil/huan/internal/plugin"
@@ -26,18 +27,15 @@ func TestProp_SnapshotFailClosedOnPanicAndUnresolvablePlugin(t *testing.T) {
 			t.Fatalf("expected snapshotPluginIDs to fail closed for unresolvable plugin %q", pName)
 		}
 
-		// 2. finishSnapshot MUST mark build failed (no snapshot saved) when recovering a panic (af453dc).
+		// 2. finishSnapshot MUST mark build failed (keep in-progress marker, no snapshot saved) when recovering a panic (af453dc).
 		root := t.TempDir()
 		pub := filepath.Join(root, "public")
 		_ = os.MkdirAll(pub, 0o755)
 		snapDir := snapshot.Dir(root, pub)
-		sess := snapshot.Open(snapshot.SessionOptions{
-			Dir:        snapDir,
-			PublishDir: pub,
-			Header:     snapshot.Header{Format: snapshot.FormatVersion, Executable: "test"},
-			Workers:    1,
-		})
-		bs := &buildSnapshot{session: sess}
+		if err := snapshot.MarkInProgress(snapDir); err != nil {
+			t.Fatal(err)
+		}
+		bs := &buildSnapshot{dir: snapDir}
 		var errOut error
 		panicked := false
 		func() {
@@ -52,7 +50,10 @@ func TestProp_SnapshotFailClosedOnPanicAndUnresolvablePlugin(t *testing.T) {
 		if !panicked {
 			t.Fatalf("expected finishSnapshot to re-panic after closing session")
 		}
-		if _, err := snapshot.Load(snapDir); !os.IsNotExist(err) {
+		if !snapshot.InProgress(snapDir) {
+			t.Fatalf("in-progress marker must remain set after panic")
+		}
+		if _, err := build.ReadPersistentHeader(snapDir); !os.IsNotExist(err) {
 			t.Fatalf("snapshot must NOT be saved after panic")
 		}
 	})

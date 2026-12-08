@@ -17,54 +17,50 @@ const (
 	heartbeatInterval = 15 * time.Second
 )
 
-// Event is a single SSE message sent to clients.
-type Event struct {
-	Type string
-	Data any
-	raw  bool
-}
+type (
+	Event struct {
+		Type string
+		Data any
+		raw  bool
+	}
+	SSEHub struct {
+		mu      sync.RWMutex
+		clients map[chan Event]struct{}
+		done    chan struct{}
+		closed  bool
+		logf    func(format string, args ...any)
+	}
+)
 
-// SSEHub manages SSE client connections and broadcasts daemon events.
-type SSEHub struct {
-	mu      sync.RWMutex
-	clients map[chan Event]struct{}
-	logf    func(format string, args ...any)
-}
-
-// NewSSEHub creates an empty SSEHub.
 func NewSSEHub(logf func(string, ...any)) *SSEHub {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	return &SSEHub{clients: map[chan Event]struct{}{}, logf: logf}
+	return &SSEHub{clients: map[chan Event]struct{}{}, done: make(chan struct{}), logf: logf}
 }
-
+func (h *SSEHub) Close() {
+	h.mu.Lock()
+	if !h.closed {
+		h.closed = true
+		close(h.done)
+	}
+	h.mu.Unlock()
+}
 func (h *SSEHub) registerClient() chan Event {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if len(h.clients) >= maxClients {
-		h.logf("sse: maxClients %d reached, refusing new client", maxClients)
+	if h.closed || len(h.clients) >= maxClients {
 		return nil
 	}
 	ch := make(chan Event, clientBufferSize)
 	h.clients[ch] = struct{}{}
 	return ch
 }
-
-func (h *SSEHub) unregisterClient(ch chan Event) {
-	h.mu.Lock()
-	delete(h.clients, ch)
-	h.mu.Unlock()
-}
-
-// ClientCount returns the number of connected SSE clients.
-func (h *SSEHub) ClientCount() int {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return len(h.clients)
-}
-
-// Broadcast sends an event to all connected clients without blocking slow consumers.
+func (h *SSEHub) unregisterClient(ch chan Event)                   { h.mu.Lock(); delete(h.clients, ch); h.mu.Unlock() }
+func (h *SSEHub) ClientCount() int                                 { h.mu.RLock(); defer h.mu.RUnlock(); return len(h.clients) }
+func (h *SSEHub) broadcastRaw(line string)                         { h.Broadcast(Event{Data: line, raw: true}) }
+func (h *SSEHub) Start(ctx context.Context)                        { go h.startHeartbeat(ctx) }
+func (h *SSEHub) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.HandleSubscribe(w, r) }
 func (h *SSEHub) Broadcast(event Event) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
@@ -76,9 +72,6 @@ func (h *SSEHub) Broadcast(event Event) {
 		}
 	}
 }
-
-func (h *SSEHub) broadcastRaw(line string) { h.Broadcast(Event{Data: line, raw: true}) }
-
 func (h *SSEHub) startHeartbeat(ctx context.Context) {
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
@@ -91,7 +84,6 @@ func (h *SSEHub) startHeartbeat(ctx context.Context) {
 		}
 	}
 }
-
 func encodeEvent(ev Event) (string, error) {
 	if ev.raw {
 		if s, ok := ev.Data.(string); ok {
@@ -107,23 +99,14 @@ func encodeEvent(ev Event) (string, error) {
 	}
 	return fmt.Sprintf("event: %s\ndata: %s\n\n", ev.Type, data), nil
 }
-
-// SubscribeBus forwards build, content, and plugin events from bus to SSE clients.
 func (h *SSEHub) SubscribeBus(bus eventbus.EventBus) {
-	for _, et := range []eventbus.EventType{
-		eventbus.EventBuildCompleted, eventbus.EventBuildFailed,
-		eventbus.EventContentChanged, eventbus.EventPluginLoaded, eventbus.EventPluginUnloaded,
-	} {
+	for _, et := range []eventbus.EventType{eventbus.EventBuildCompleted, eventbus.EventBuildFailed, eventbus.EventContentChanged, eventbus.EventPluginLoaded, eventbus.EventPluginUnloaded} {
 		bus.Subscribe(et, func(_ context.Context, ev eventbus.Event) error {
-			h.Broadcast(Event{Type: ev.Type.String(), Data: ev.Payload})
+			h.Broadcast(Event{ev.Type.String(), ev.Payload, false})
 			return nil
 		})
 	}
 }
-
-func (h *SSEHub) Start(ctx context.Context)                        { go h.startHeartbeat(ctx) }
-func (h *SSEHub) ServeHTTP(w http.ResponseWriter, r *http.Request) { h.HandleSubscribe(w, r) }
-
 func (h *SSEHub) HandleSubscribe(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -140,30 +123,28 @@ func (h *SSEHub) HandleSubscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer h.unregisterClient(ch)
-	hdr := w.Header()
-	hdr.Set("Content-Type", "text/event-stream")
-	hdr.Set("Cache-Control", "no-cache")
-	hdr.Set("Connection", "keep-alive")
-	hdr.Set("X-Accel-Buffering", "no")
+	for k, v := range map[string]string{"Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"} {
+		w.Header().Set(k, v)
+	}
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-h.done:
+			return
 		case ev, ok := <-ch:
 			if !ok {
 				return
 			}
-			line, err := encodeEvent(ev)
-			if err != nil {
+			if line, err := encodeEvent(ev); err != nil {
 				h.logf("sse: encode error: %v", err)
-				continue
-			}
-			if _, err := fmt.Fprint(w, line); err != nil {
+			} else if _, err := fmt.Fprint(w, line); err != nil {
 				return
+			} else {
+				flusher.Flush()
 			}
-			flusher.Flush()
 		}
 	}
 }

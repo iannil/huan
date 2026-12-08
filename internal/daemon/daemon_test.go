@@ -16,10 +16,8 @@ import (
 	"time"
 
 	"github.com/iannil/huan/internal/build"
-	"github.com/iannil/huan/internal/content"
 	"github.com/iannil/huan/internal/daemon/cache"
 	"github.com/iannil/huan/internal/daemon/contentindex"
-	"github.com/iannil/huan/internal/daemon/dag"
 	"github.com/iannil/huan/internal/daemon/eventbus"
 	"github.com/iannil/huan/internal/daemon/sse"
 )
@@ -85,7 +83,6 @@ Hello, world.
 	bus := eventbus.NewChannelBus()
 	defer bus.Close()
 
-	dag := dag.NewDependencyGraph()
 	jitCache := cache.NewJITCache(100, 5*time.Minute)
 	metrics := NewMetricsCollector()
 	health := NewHealthChecker()
@@ -94,7 +91,6 @@ Hello, world.
 		SourceDir:   tmpDir,
 		OutputDir:   tmpDir,
 		Bus:         bus,
-		DAG:         dag,
 		JITCache:    jitCache,
 		Metrics:     metrics,
 		BuildDrafts: true,
@@ -261,7 +257,6 @@ func TestBuilder_FullBuildFailure(t *testing.T) {
 		SourceDir: "/nonexistent/path/that/does/not/exist",
 		OutputDir: t.TempDir(),
 		Bus:       bus,
-		DAG:       dag.NewDependencyGraph(),
 		JITCache:  cache.NewJITCache(100, 5*time.Minute),
 		Metrics:   metrics,
 		Logf:      t.Logf,
@@ -409,10 +404,10 @@ func TestWatcher_isSkippedDir(t *testing.T) {
 		path    string
 		skipped bool
 	}{
-		{"layouts", true},
-		{"static", true},
+		{"layouts", false},
+		{"static", false},
 		{".git", true},
-		{"themes", true},
+		{"themes", false},
 		{"docs", true},
 		{"node_modules", true},
 		{"public", true},
@@ -443,10 +438,8 @@ func TestMetrics_RecordRequest(t *testing.T) {
 func TestBuilder_HandleContentChanged(t *testing.T) {
 	bus := eventbus.NewChannelBus()
 	defer bus.Close()
-	dagGraph := dag.NewDependencyGraph()
 	builder := NewBuilder(BuilderOptions{
 		Bus:  bus,
-		DAG:  dagGraph,
 		Logf: t.Logf,
 	})
 	err := builder.HandleContentChanged(context.Background(), eventbus.Event{
@@ -468,10 +461,8 @@ func TestBuilder_HandleContentChanged(t *testing.T) {
 func TestBuilder_HandleContentChanged_NoPayload(t *testing.T) {
 	bus := eventbus.NewChannelBus()
 	defer bus.Close()
-	dagGraph := dag.NewDependencyGraph()
 	builder := NewBuilder(BuilderOptions{
 		Bus:  bus,
-		DAG:  dagGraph,
 		Logf: t.Logf,
 	})
 	err := builder.HandleContentChanged(context.Background(), eventbus.Event{
@@ -490,7 +481,6 @@ func TestBuilder_TriggerRebuild(t *testing.T) {
 	defer bus.Close()
 	builder := NewBuilder(BuilderOptions{
 		Bus:  bus,
-		DAG:  dag.NewDependencyGraph(),
 		Logf: t.Logf,
 	})
 
@@ -531,7 +521,6 @@ func TestBuilder_IncrementalBuild_EmptyDAG(t *testing.T) {
 	defer bus.Close()
 	builder := NewBuilder(BuilderOptions{
 		Bus:  bus,
-		DAG:  dag.NewDependencyGraph(),
 		Logf: t.Logf,
 	})
 
@@ -567,127 +556,10 @@ func TestBuilder_QueueBuild_ErrorPropagation(t *testing.T) {
 	}
 }
 
-// TestBuilder_buildAndPersistDAG verifies DAG serialization after build.
-func TestBuilder_buildAndPersistDAG(t *testing.T) {
-	bus := eventbus.NewChannelBus()
-	defer bus.Close()
-	tmpDir := t.TempDir()
-	dagGraph := dag.NewDependencyGraph()
-	metrics := NewMetricsCollector()
-	builder := NewBuilder(BuilderOptions{
-		SourceDir: tmpDir,
-		OutputDir: tmpDir,
-		Bus:       bus,
-		DAG:       dagGraph,
-		JITCache:  cache.NewJITCache(100, 5*time.Minute),
-		Metrics:   metrics,
-		Logf:      t.Logf,
-	})
-
-	// Create a minimal site for the DAG
-	// This tests that buildAndPersistDAG doesn't panic
-	site := &content.Site{
-		Title: "Test Site",
-	}
-	err := builder.buildAndPersistDAG(site)
-	if err != nil {
-		t.Errorf("buildAndPersistDAG should not error: %v", err)
-	}
-}
-
 // TestBuilder_FullBuild_PopulatesPipelineCache verifies that when a Builder is
 // configured with a PipelineCache, a successful full build populates the cache
 // with reusable rendering state (templates, site config, writer).
 //
-// This locks in the Task 6 wiring contract: daemon creates the cache, hands it
-// to the Builder, and BuildSite fills it via build.Options.PipelineCache.
-func TestBuilder_FullBuild_PopulatesPipelineCache(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "huan-pipeline-cache-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	// Minimal site scaffold (mirrors TestDaemonStartupHealthCheck).
-	huanYAML := []byte(`baseURL: "https://example.com/"
-title: "Pipeline Cache Test"
-publishDir: "docs"
-`)
-	if err := os.WriteFile(filepath.Join(tmpDir, "huan.yaml"), huanYAML, 0644); err != nil {
-		t.Fatal(err)
-	}
-	contentDir := filepath.Join(tmpDir, "content")
-	if err := os.MkdirAll(contentDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	pageMD := []byte(`---
-title: "Test Page"
-date: "2026-01-01"
----
-Hello, world.
-`)
-	if err := os.WriteFile(filepath.Join(contentDir, "test.md"), pageMD, 0644); err != nil {
-		t.Fatal(err)
-	}
-	layoutsDir := filepath.Join(tmpDir, "layouts", "_default")
-	if err := os.MkdirAll(layoutsDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	singleTmpl := []byte(`<!doctype html><html><body>{{ .Content }}</body></html>`)
-	if err := os.WriteFile(filepath.Join(layoutsDir, "single.html"), singleTmpl, 0644); err != nil {
-		t.Fatal(err)
-	}
-	listTmpl := []byte(`<!doctype html><html><body>{{ .Content }}</body></html>`)
-	if err := os.WriteFile(filepath.Join(layoutsDir, "list.html"), listTmpl, 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	bus := eventbus.NewChannelBus()
-	defer bus.Close()
-
-	// Create a PipelineCache the same way daemon.Run() will after Task 6 wiring.
-	pipelineCache := build.NewPipelineCache()
-	if pipelineCache == nil {
-		t.Fatal("NewPipelineCache returned nil")
-	}
-
-	builder := NewBuilder(BuilderOptions{
-		SourceDir:     tmpDir,
-		OutputDir:     tmpDir,
-		Bus:           bus,
-		DAG:           dag.NewDependencyGraph(),
-		JITCache:      cache.NewJITCache(100, 5*time.Minute),
-		Metrics:       NewMetricsCollector(),
-		BuildDrafts:   true,
-		Logf:          t.Logf,
-		PipelineCache: pipelineCache,
-	})
-
-	if err := builder.FullBuild(context.Background()); err != nil {
-		t.Fatalf("FullBuild failed: %v", err)
-	}
-
-	// After a successful full build, the cache must be populated with the
-	// reusable rendering infrastructure. The BuiltAt timestamp should move
-	// forward (NewPipelineCache stamps it at creation; populateCache re-stamps
-	// at population time, but even creation time is acceptable — we only
-	// assert infrastructure pointers are set).
-	if pipelineCache.Templates == nil {
-		t.Error("PipelineCache.Templates should be populated after FullBuild")
-	}
-	if pipelineCache.SiteCfg == nil {
-		t.Error("PipelineCache.SiteCfg should be populated after FullBuild")
-	}
-	if pipelineCache.Writer == nil {
-		t.Error("PipelineCache.Writer should be populated after FullBuild")
-	}
-	t.Logf("PipelineCache populated: templates=%v siteCfg=%v writer=%v builtAt=%v",
-		pipelineCache.Templates != nil,
-		pipelineCache.SiteCfg != nil,
-		pipelineCache.Writer != nil,
-		pipelineCache.BuiltAt)
-}
-
 // TestServing_jitFallback verifies JIT fallback behavior.
 func TestServing_jitFallback(t *testing.T) {
 	bus := eventbus.NewChannelBus()
@@ -698,7 +570,6 @@ func TestServing_jitFallback(t *testing.T) {
 	health := NewHealthChecker()
 	builder := NewBuilder(BuilderOptions{
 		Bus:      bus,
-		DAG:      dag.NewDependencyGraph(),
 		JITCache: jitCache,
 		Metrics:  metrics,
 		Logf:     t.Logf,
@@ -851,73 +722,6 @@ func TestDaemon_PluginManager_Disabled(t *testing.T) {
 	}
 }
 
-// TestPipelineCache_PopulatedAfterFullBuild verifies that a successful full
-// build populates the PipelineCache with reusable rendering state.
-func TestPipelineCache_PopulatedAfterFullBuild(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "huan-incr-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	// Minimal site: config + 2 pages + templates.
-	mustWriteIncFile(t, tmpDir, "huan.yaml", []byte(`baseURL: "https://example.com/"
-title: "Test"
-publishDir: "docs"
-`))
-	mustWriteIncFile(t, tmpDir, "content/posts/a.md", []byte(`---
-title: "Page A"
-date: "2026-01-01"
----
-Content A.
-`))
-	mustWriteIncFile(t, tmpDir, "content/posts/b.md", []byte(`---
-title: "Page B"
-date: "2026-01-02"
----
-Content B.
-`))
-	mustWriteIncFile(t, tmpDir, "layouts/_default/single.html",
-		[]byte(`<!doctype html><html><body><h1>{{ .Title }}</h1>{{ .Content }}</body></html>`))
-	mustWriteIncFile(t, tmpDir, "layouts/_default/list.html",
-		[]byte(`<!doctype html><html><body>{{ range .Pages }}<a href="{{ .URL }}">{{ .Title }}</a>{{ end }}</body></html>`))
-
-	bus := eventbus.NewChannelBus()
-	defer bus.Close()
-	dagGraph := dag.NewDependencyGraph()
-	pipelineCache := build.NewPipelineCache()
-	builder := NewBuilder(BuilderOptions{
-		SourceDir:     tmpDir,
-		OutputDir:     tmpDir,
-		Bus:           bus,
-		DAG:           dagGraph,
-		JITCache:      cache.NewJITCache(100, 5*time.Minute),
-		Metrics:       NewMetricsCollector(),
-		BuildDrafts:   true,
-		Logf:          t.Logf,
-		PipelineCache: pipelineCache,
-	})
-
-	// Full build.
-	if err := builder.FullBuild(context.Background()); err != nil {
-		t.Fatalf("FullBuild: %v", err)
-	}
-
-	// PipelineCache should be populated.
-	if pipelineCache.Templates == nil {
-		t.Error("PipelineCache.Templates not populated after full build")
-	}
-	if pipelineCache.Writer == nil {
-		t.Error("PipelineCache.Writer not populated after full build")
-	}
-	if pipelineCache.SiteCfg == nil {
-		t.Error("PipelineCache.SiteCfg not populated after full build")
-	}
-	if dagGraph.NodeCount() == 0 {
-		t.Error("DAG should have nodes after full build")
-	}
-}
-
 // TestIncrementalBuild_ContentChange verifies that a content file change
 // triggers incremental re-rendering and produces updated output.
 func TestIncrementalBuild_ContentChange(t *testing.T) {
@@ -944,18 +748,14 @@ Original content.
 
 	bus := eventbus.NewChannelBus()
 	defer bus.Close()
-	dagGraph := dag.NewDependencyGraph()
-	pipelineCache := build.NewPipelineCache()
 	builder := NewBuilder(BuilderOptions{
-		SourceDir:     tmpDir,
-		OutputDir:     tmpDir,
-		Bus:           bus,
-		DAG:           dagGraph,
-		JITCache:      cache.NewJITCache(100, 5*time.Minute),
-		Metrics:       NewMetricsCollector(),
-		BuildDrafts:   true,
-		Logf:          t.Logf,
-		PipelineCache: pipelineCache,
+		SourceDir:   tmpDir,
+		OutputDir:   tmpDir,
+		Bus:         bus,
+		JITCache:    cache.NewJITCache(100, 5*time.Minute),
+		Metrics:     NewMetricsCollector(),
+		BuildDrafts: true,
+		Logf:        t.Logf,
 	})
 
 	// Full build first.
@@ -1028,18 +828,14 @@ Content.
 
 	bus := eventbus.NewChannelBus()
 	defer bus.Close()
-	dagGraph := dag.NewDependencyGraph()
-	pipelineCache := build.NewPipelineCache()
 	builder := NewBuilder(BuilderOptions{
-		SourceDir:     tmpDir,
-		OutputDir:     tmpDir,
-		Bus:           bus,
-		DAG:           dagGraph,
-		JITCache:      cache.NewJITCache(100, 5*time.Minute),
-		Metrics:       NewMetricsCollector(),
-		BuildDrafts:   true,
-		Logf:          t.Logf,
-		PipelineCache: pipelineCache,
+		SourceDir:   tmpDir,
+		OutputDir:   tmpDir,
+		Bus:         bus,
+		JITCache:    cache.NewJITCache(100, 5*time.Minute),
+		Metrics:     NewMetricsCollector(),
+		BuildDrafts: true,
+		Logf:        t.Logf,
 	})
 
 	// Full build.
@@ -1071,21 +867,17 @@ Content.
 // which mirrors how production serves draft pages on demand.
 func TestDaemon_JIT_RenderUnbuiltPage(t *testing.T) {
 	tmpDir := setupJITDaemonSite(t)
-	pipelineCache := build.NewPipelineCache()
 	bus := eventbus.NewChannelBus()
 	defer bus.Close()
-	dagGraph := dag.NewDependencyGraph()
 	jitCache := cache.NewJITCache(100, 5*time.Minute)
 	builder := NewBuilder(BuilderOptions{
-		SourceDir:     tmpDir,
-		OutputDir:     tmpDir,
-		Bus:           bus,
-		DAG:           dagGraph,
-		JITCache:      jitCache,
-		Metrics:       NewMetricsCollector(),
-		BuildDrafts:   true,
-		Logf:          t.Logf,
-		PipelineCache: pipelineCache,
+		SourceDir:   tmpDir,
+		OutputDir:   tmpDir,
+		Bus:         bus,
+		JITCache:    jitCache,
+		Metrics:     NewMetricsCollector(),
+		BuildDrafts: true,
+		Logf:        t.Logf,
 	})
 
 	if err := builder.FullBuild(context.Background()); err != nil {
@@ -1148,17 +940,14 @@ func TestDaemon_JIT_RenderUnbuiltPage(t *testing.T) {
 // so the error contract is asserted without going through HTTP.
 func TestDaemon_JIT_PageNotFound(t *testing.T) {
 	tmpDir := setupJITDaemonSite(t)
-	pipelineCache := build.NewPipelineCache()
 	bus := eventbus.NewChannelBus()
 	defer bus.Close()
 	builder := NewBuilder(BuilderOptions{
-		SourceDir:     tmpDir,
-		OutputDir:     tmpDir,
-		Bus:           bus,
-		DAG:           dag.NewDependencyGraph(),
-		JITCache:      cache.NewJITCache(100, 5*time.Minute),
-		Logf:          t.Logf,
-		PipelineCache: pipelineCache,
+		SourceDir: tmpDir,
+		OutputDir: tmpDir,
+		Bus:       bus,
+		JITCache:  cache.NewJITCache(100, 5*time.Minute),
+		Logf:      t.Logf,
 	})
 	if err := builder.FullBuild(context.Background()); err != nil {
 		t.Fatalf("FullBuild: %v", err)
@@ -1190,19 +979,16 @@ func TestDaemon_JIT_PageNotFound(t *testing.T) {
 // is never served after content/templates change).
 func TestJITCache_InvalidatedOnFullBuild(t *testing.T) {
 	tmpDir := setupJITDaemonSite(t)
-	pipelineCache := build.NewPipelineCache()
 	bus := eventbus.NewChannelBus()
 	defer bus.Close()
 	jitCache := cache.NewJITCache(100, 5*time.Minute)
 	builder := NewBuilder(BuilderOptions{
-		SourceDir:     tmpDir,
-		OutputDir:     tmpDir,
-		Bus:           bus,
-		DAG:           dag.NewDependencyGraph(),
-		JITCache:      jitCache,
-		BuildDrafts:   true,
-		Logf:          t.Logf,
-		PipelineCache: pipelineCache,
+		SourceDir:   tmpDir,
+		OutputDir:   tmpDir,
+		Bus:         bus,
+		JITCache:    jitCache,
+		BuildDrafts: true,
+		Logf:        t.Logf,
 	})
 	if err := builder.FullBuild(context.Background()); err != nil {
 		t.Fatalf("FullBuild: %v", err)
@@ -1316,18 +1102,14 @@ Beta body.
 
 	bus := eventbus.NewChannelBus()
 	defer bus.Close()
-	dagGraph := dag.NewDependencyGraph()
-	pipelineCache := build.NewPipelineCache()
 	builder := NewBuilder(BuilderOptions{
-		SourceDir:     tmpDir,
-		OutputDir:     tmpDir,
-		Bus:           bus,
-		DAG:           dagGraph,
-		JITCache:      cache.NewJITCache(100, 5*time.Minute),
-		Metrics:       NewMetricsCollector(),
-		BuildDrafts:   true,
-		Logf:          t.Logf,
-		PipelineCache: pipelineCache,
+		SourceDir:   tmpDir,
+		OutputDir:   tmpDir,
+		Bus:         bus,
+		JITCache:    cache.NewJITCache(100, 5*time.Minute),
+		Metrics:     NewMetricsCollector(),
+		BuildDrafts: true,
+		Logf:        t.Logf,
 	})
 
 	// Full build first.
@@ -1445,7 +1227,6 @@ func TestServing_ContentAPI_RoutesV1(t *testing.T) {
 		Port:      port,
 		JITCache:  cache.NewJITCache(10, 5*time.Minute),
 		Builder: NewBuilder(BuilderOptions{
-			DAG:  dag.NewDependencyGraph(),
 			Logf: t.Logf,
 		}),
 		ContentAPI: contentindex.NewHandler(idx),
@@ -1540,16 +1321,14 @@ Hello body.
 
 	idx := contentindex.NewContentIndex("https://example.com/")
 	builder := NewBuilder(BuilderOptions{
-		SourceDir:     tmpDir,
-		OutputDir:     tmpDir,
-		Bus:           bus,
-		DAG:           dag.NewDependencyGraph(),
-		JITCache:      cache.NewJITCache(100, 5*time.Minute),
-		Metrics:       NewMetricsCollector(),
-		BuildDrafts:   true,
-		Logf:          t.Logf,
-		PipelineCache: build.NewPipelineCache(),
-		ContentIndex:  idx,
+		SourceDir:    tmpDir,
+		OutputDir:    tmpDir,
+		Bus:          bus,
+		JITCache:     cache.NewJITCache(100, 5*time.Minute),
+		Metrics:      NewMetricsCollector(),
+		BuildDrafts:  true,
+		Logf:         t.Logf,
+		ContentIndex: idx,
 	})
 
 	// Before build, index is empty.
@@ -1614,16 +1393,14 @@ Original body.
 
 	idx := contentindex.NewContentIndex("https://example.com/")
 	builder := NewBuilder(BuilderOptions{
-		SourceDir:     tmpDir,
-		OutputDir:     tmpDir,
-		Bus:           bus,
-		DAG:           dag.NewDependencyGraph(),
-		JITCache:      cache.NewJITCache(100, 5*time.Minute),
-		Metrics:       NewMetricsCollector(),
-		BuildDrafts:   true,
-		Logf:          t.Logf,
-		PipelineCache: build.NewPipelineCache(),
-		ContentIndex:  idx,
+		SourceDir:    tmpDir,
+		OutputDir:    tmpDir,
+		Bus:          bus,
+		JITCache:     cache.NewJITCache(100, 5*time.Minute),
+		Metrics:      NewMetricsCollector(),
+		BuildDrafts:  true,
+		Logf:         t.Logf,
+		ContentIndex: idx,
 	})
 
 	// Full build to seed the index + DAG + PipelineCache.
@@ -1672,7 +1449,6 @@ func TestDaemon_ContentAPI_AfterBuild(t *testing.T) {
 		SourceDir:    tmpDir,
 		OutputDir:    tmpDir,
 		Bus:          bus,
-		DAG:          dag.NewDependencyGraph(),
 		JITCache:     cache.NewJITCache(100, 5*time.Minute),
 		Logf:         t.Logf,
 		ContentIndex: contentIdx,
@@ -1704,7 +1480,6 @@ func TestDaemon_ContentAPI_RefreshOnBuild(t *testing.T) {
 		SourceDir:    tmpDir,
 		OutputDir:    tmpDir,
 		Bus:          eventbus.NewChannelBus(),
-		DAG:          dag.NewDependencyGraph(),
 		JITCache:     cache.NewJITCache(100, 5*time.Minute),
 		Logf:         t.Logf,
 		ContentIndex: contentIdx,
@@ -1737,7 +1512,6 @@ func TestDaemon_ContentAPI_ExcludesDraft(t *testing.T) {
 		SourceDir:    tmpDir,
 		OutputDir:    tmpDir,
 		Bus:          eventbus.NewChannelBus(),
-		DAG:          dag.NewDependencyGraph(),
 		JITCache:     cache.NewJITCache(100, 5*time.Minute),
 		Logf:         t.Logf,
 		ContentIndex: contentIdx,
@@ -1767,7 +1541,6 @@ func TestDaemon_ContentAPI_ExcludesDraftEvenWithBuildDrafts(t *testing.T) {
 		SourceDir:    tmpDir,
 		OutputDir:    tmpDir,
 		Bus:          eventbus.NewChannelBus(),
-		DAG:          dag.NewDependencyGraph(),
 		JITCache:     cache.NewJITCache(100, 5*time.Minute),
 		Logf:         t.Logf,
 		ContentIndex: contentIdx,
@@ -1880,7 +1653,6 @@ func TestServing_SSEHub_RoutesEvents(t *testing.T) {
 		Port:      port,
 		JITCache:  cache.NewJITCache(10, 5*time.Minute),
 		Builder: NewBuilder(BuilderOptions{
-			DAG:  dag.NewDependencyGraph(),
 			Logf: t.Logf,
 		}),
 		SSEHub: hub,
@@ -1940,7 +1712,6 @@ func TestServing_SSEHub_NilSkipsRegistration(t *testing.T) {
 		Port:      port,
 		JITCache:  cache.NewJITCache(10, 5*time.Minute),
 		Builder: NewBuilder(BuilderOptions{
-			DAG:  dag.NewDependencyGraph(),
 			Logf: t.Logf,
 		}),
 		SSEHub: nil, // explicitly nil
@@ -1990,7 +1761,6 @@ func TestDaemon_SSE_BuildEventPushed(t *testing.T) {
 		SourceDir:    tmpDir,
 		OutputDir:    tmpDir,
 		Bus:          bus,
-		DAG:          dag.NewDependencyGraph(),
 		JITCache:     cache.NewJITCache(100, 5*time.Minute),
 		Logf:         t.Logf,
 		ContentIndex: contentIdx,
@@ -2117,7 +1887,6 @@ func TestDaemon_SSE_ContentChangedPushed(t *testing.T) {
 		Port:      port,
 		JITCache:  cache.NewJITCache(10, 5*time.Minute),
 		Builder: NewBuilder(BuilderOptions{
-			DAG:  dag.NewDependencyGraph(),
 			Logf: t.Logf,
 		}),
 		Bus:    bus,

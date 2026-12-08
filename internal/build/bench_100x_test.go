@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/iannil/huan/internal/build/snapshot"
 	"github.com/iannil/huan/internal/content"
@@ -76,35 +77,25 @@ tags:
 	return src, out, targetPath
 }
 
-// BenchmarkBaseline_Stage1SnapshotIncremental measures the current v0.14.0
-// Stage-1 (Plan C) snapshot incremental rebuild latency after editing 1 page
-// in a 2,500-page site.
-func BenchmarkBaseline_Stage1SnapshotIncremental(b *testing.B) {
+// BenchmarkBaseline_CachedFullRebuild2500 measures warm-cached full rebuild latency
+// after editing 1 page in a 2,500-page site.
+func BenchmarkBaseline_CachedFullRebuild2500(b *testing.B) {
 	src, out, targetPath := buildLargeBenchSite(b, 2500)
-	snapDir := snapshot.Dir(src, out)
 	mdCache := NewMarkdownCache(128 << 20)
 	parseCache := content.NewParseCache(64 << 20)
-	hdr := snapshot.Header{Format: snapshot.FormatVersion, Executable: "bench"}
 
-	// Warm initial full build.
-	s0 := snapshot.Open(snapshot.SessionOptions{Dir: snapDir, PublishDir: out, Header: hdr, Workers: 8})
 	if _, err := BuildSite(Options{
 		SourceDir:     src,
 		OutputDir:     out,
 		MarkdownCache: mdCache,
 		ParseCache:    parseCache,
-		Snapshot:      s0,
 		Logf:          func(string, ...any) {},
 	}); err != nil {
-		b.Fatal(err)
-	}
-	if err := s0.Finish(nil); err != nil {
 		b.Fatal(err)
 	}
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		// Edit 1 page's body (after <!--more-->).
 		updated := fmt.Sprintf(`---
 title: "Article 1250 现实建构与系统架构"
 date: 2023-09-19T10:00:00Z
@@ -123,18 +114,13 @@ tags:
 		if err := os.WriteFile(targetPath, []byte(updated), 0o644); err != nil {
 			b.Fatal(err)
 		}
-		sess := snapshot.Open(snapshot.SessionOptions{Dir: snapDir, PublishDir: out, Header: hdr, Workers: 8})
 		if _, err := BuildSite(Options{
 			SourceDir:     src,
 			OutputDir:     out,
 			MarkdownCache: mdCache,
 			ParseCache:    parseCache,
-			Snapshot:      sess,
 			Logf:          func(string, ...any) {},
 		}); err != nil {
-			b.Fatal(err)
-		}
-		if err := sess.Finish(nil); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -656,4 +642,138 @@ languages:
 		t.Fatalf("structural tag edit should fallback to full: mode=%s reason=%s err=%v", res.Mode, res.Reason, err)
 	}
 	verify("multilang-structural-fallback")
+}
+
+func backdateTree(root string, age time.Duration) {
+	past := time.Now().Add(-age)
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err == nil {
+			_ = os.Chtimes(p, past, past)
+		}
+		return nil
+	})
+}
+
+func TestStage3_PersistentCLIEqualsCleanFull(t *testing.T) {
+	root := t.TempDir()
+	src, out, cleanOut := filepath.Join(root, "site"), filepath.Join(root, "out"), filepath.Join(root, "clean")
+	snapDir := snapshot.Dir(src, out)
+	hdr := snapshot.Header{Format: snapshot.FormatVersion, Executable: "stage3-test"}
+	for _, sub := range []string{"content/posts", "layouts/_default", "layouts", "static/css"} {
+		_ = os.MkdirAll(filepath.Join(src, sub), 0o755)
+	}
+	_ = os.WriteFile(filepath.Join(src, "huan.yaml"), []byte("title: Stage3\nbaseURL: https://s3.example.com/\npaginate: 10\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(src, "static/css/app.css"), []byte("body{color:black}"), 0o644)
+	_ = os.WriteFile(filepath.Join(src, "layouts/_default/single.html"), []byte(`<html><body><h1>{{ .Title }}</h1>{{ .Content }}</body></html>`), 0o644)
+	_ = os.WriteFile(filepath.Join(src, "layouts/_default/list.html"), []byte(`<html><body>{{ range .Pages }}{{ .Title }}{{ end }}</body></html>`), 0o644)
+	_ = os.WriteFile(filepath.Join(src, "layouts/index.html"), []byte(`<html><body>{{ range .Paginator.Pages }}{{ .Title }}:{{ .Summary }}{{ end }}</body></html>`), 0o644)
+	post := filepath.Join(src, "content/posts/p1.md")
+	_ = os.WriteFile(post, []byte("---\ntitle: P1\ndate: 2026-01-01T10:00:00Z\n---\nSummary\n\n<!--more-->\n\nBody v1\n"), 0o644)
+	backdateTree(src, 10*time.Second)
+
+	baseOpts := Options{SourceDir: src, OutputDir: out, Logf: func(string, ...any) {}, PersistentSnapDir: snapDir, PersistentHeader: &hdr}
+	if _, err := BuildSite(baseOpts); err != nil {
+		t.Fatalf("initial BuildSite: %v", err)
+	}
+	verify := func(stage string) {
+		t.Helper()
+		_ = os.RemoveAll(cleanOut)
+		if _, err := BuildSite(Options{SourceDir: src, OutputDir: cleanOut, Logf: func(string, ...any) {}}); err != nil {
+			t.Fatalf("%s clean build: %v", stage, err)
+		}
+		diff, err := snapshot.CompareTrees(out, cleanOut, nil)
+		if err != nil || !diff.Empty() {
+			t.Fatalf("%s diff: err=%v onlyA=%v onlyB=%v diff=%v", stage, err, diff.OnlyInA, diff.OnlyInB, diff.Different)
+		}
+	}
+
+	// 1. No-op build -> stage3-noop.
+	handled, res, err := TryPersistentIncremental(baseOpts, snapDir, hdr)
+	if !handled || err != nil || res.Mode != "stage3-noop" {
+		t.Fatalf("noop: handled=%v mode=%s reason=%s err=%v", handled, res.Mode, res.Reason, err)
+	}
+	verify("noop")
+
+	// 2. Body-only edit -> stage3 incremental.
+	_ = os.WriteFile(post, []byte("---\ntitle: P1\ndate: 2026-01-01T10:00:00Z\n---\nSummary\n\n<!--more-->\n\nBody v2 changed\n"), 0o644)
+	handled, res, err = TryPersistentIncremental(baseOpts, snapDir, hdr)
+	if !handled || err != nil || res.Mode != "stage3" || len(res.WrittenFiles) == 0 {
+		t.Fatalf("body edit: handled=%v mode=%s reason=%s written=%v err=%v", handled, res.Mode, res.Reason, res.WrittenFiles, err)
+	}
+	verify("body-edit")
+
+	// 3. Static edit -> stage3 incremental.
+	_ = os.WriteFile(filepath.Join(src, "static/css/app.css"), []byte("body{color:blue}"), 0o644)
+	handled, res, err = TryPersistentIncremental(baseOpts, snapDir, hdr)
+	if !handled || err != nil || res.Mode != "stage3" || len(res.WrittenFiles) == 0 {
+		t.Fatalf("static edit: handled=%v mode=%s reason=%s written=%v err=%v", handled, res.Mode, res.Reason, res.WrittenFiles, err)
+	}
+	verify("static-edit")
+
+	// 4. Title edit -> fail-closed fallback (handled=false).
+	_ = os.WriteFile(post, []byte("---\ntitle: P1 Renamed\ndate: 2026-01-01T10:00:00Z\n---\nSummary\n\n<!--more-->\n\nBody v2 changed\n"), 0o644)
+	handled, res, err = TryPersistentIncremental(baseOpts, snapDir, hdr)
+	if handled || err != nil || res.Reason != "metadata_changed" {
+		t.Fatalf("title edit should fail-closed: handled=%v reason=%s err=%v", handled, res.Reason, err)
+	}
+}
+
+func BenchmarkStage3_PersistentCLIIncremental_BodyEdit(b *testing.B) {
+	src, out, targetPath := buildLargeBenchSite(b, 2500)
+	backdateTree(src, 10*time.Second)
+	snapDir := snapshot.Dir(src, out)
+	hdr := snapshot.Header{Format: snapshot.FormatVersion, Executable: "bench"}
+	opts := Options{SourceDir: src, OutputDir: out, Logf: func(string, ...any) {}, PersistentSnapDir: snapDir, PersistentHeader: &hdr}
+	if _, err := BuildSite(opts); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		updated := fmt.Sprintf("---\ntitle: \"Article 1250 现实建构与系统架构\"\ndate: 2023-09-19T10:00:00Z\ntags:\n  - \"systems\"\n  - \"设计\"\n---\n这是第 1250 篇文章的正文开头，用于测试静态站点生成器的增量重建吞吐量与摘要边界。\n\n<!--more-->\n\n## 第二节：深入分析（修订 %d）\n\n修订内容 iteration=%d。\n", i, i)
+		if err := os.WriteFile(targetPath, []byte(updated), 0o644); err != nil {
+			b.Fatal(err)
+		}
+		handled, _, err := TryPersistentIncremental(Options{SourceDir: src, OutputDir: out, Logf: func(string, ...any) {}}, snapDir, hdr)
+		if !handled || err != nil {
+			b.Fatalf("stage3 failed: handled=%v err=%v", handled, err)
+		}
+	}
+}
+
+func BenchmarkStage3_PersistentCLIIncremental_NoOp(b *testing.B) {
+	src, out, _ := buildLargeBenchSite(b, 2500)
+	backdateTree(src, 10*time.Second)
+	snapDir := snapshot.Dir(src, out)
+	hdr := snapshot.Header{Format: snapshot.FormatVersion, Executable: "bench"}
+	if _, err := BuildSite(Options{SourceDir: src, OutputDir: out, Logf: func(string, ...any) {}, PersistentSnapDir: snapDir, PersistentHeader: &hdr}); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		handled, _, err := TryPersistentIncremental(Options{SourceDir: src, OutputDir: out, Logf: func(string, ...any) {}}, snapDir, hdr)
+		if !handled || err != nil {
+			b.Fatalf("stage3 noop failed: handled=%v err=%v", handled, err)
+		}
+	}
+}
+
+func BenchmarkStage3_PersistentCLIIncremental_StaticEdit(b *testing.B) {
+	src, out, _ := buildLargeBenchSite(b, 2500)
+	backdateTree(src, 10*time.Second)
+	snapDir := snapshot.Dir(src, out)
+	hdr := snapshot.Header{Format: snapshot.FormatVersion, Executable: "bench"}
+	if _, err := BuildSite(Options{SourceDir: src, OutputDir: out, Logf: func(string, ...any) {}, PersistentSnapDir: snapDir, PersistentHeader: &hdr}); err != nil {
+		b.Fatal(err)
+	}
+	cssPath := filepath.Join(src, "static", "css", "main.css")
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := os.WriteFile(cssPath, []byte(fmt.Sprintf("body{margin:%dpx;}\n", i%50)), 0o644); err != nil {
+			b.Fatal(err)
+		}
+		handled, _, err := TryPersistentIncremental(Options{SourceDir: src, OutputDir: out, Logf: func(string, ...any) {}}, snapDir, hdr)
+		if !handled || err != nil {
+			b.Fatalf("stage3 static failed: handled=%v err=%v", handled, err)
+		}
+	}
 }

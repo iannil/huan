@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/iannil/huan/internal/build"
-	"github.com/iannil/huan/internal/build/snapshot"
 	"github.com/iannil/huan/internal/dev"
 )
 
@@ -249,17 +248,12 @@ func TestDevRebuildPanicIsAFailedRebuild(t *testing.T) {
 		nextDir:  live + ".next",
 		swapper:  &build.BuildDirSwapper{},
 		runBuild: func(build.Options) error { panic("boom") },
-		prev:     &snapshot.Snapshot{},
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(r.nextDir) })
 
-	// reg is nil, so the rebuild has no session and takes the full path.
 	err := r.safeRebuild(build.Options{})
 	if err == nil || !strings.Contains(err.Error(), "rebuild panicked: boom") {
 		t.Fatalf("safeRebuild = %v, want the panic as an error", err)
-	}
-	if r.prev != nil {
-		t.Fatal("prev kept after a panicked rebuild")
 	}
 	if _, err := os.Stat(r.nextDir); !os.IsNotExist(err) {
 		t.Fatalf("nextDir left behind (err=%v)", err)
@@ -267,23 +261,7 @@ func TestDevRebuildPanicIsAFailedRebuild(t *testing.T) {
 	if !strings.Contains(errOut.String(), "rebuild panic: boom") {
 		t.Fatalf("panic not logged: %q", errOut.String())
 	}
-
-	// With a session, the panic finishes it with an error: nothing is saved
-	// and a later Finish(nil) cannot save either.
-	session := snapshot.Open(snapshot.SessionOptions{
-		PublishDir: live,
-		Header:     snapshot.Header{Format: snapshot.FormatVersion},
-	})
-	if err := r.buildInto(build.Options{}, live, session); err == nil {
+	if err := r.buildInto(build.Options{}, live); err == nil {
 		t.Fatal("buildInto returned nil for a panicking build")
-	}
-	if err := session.Finish(nil); err != nil {
-		t.Fatalf("second Finish: %v", err)
-	}
-	if session.Result() != nil {
-		t.Fatal("session saved a result: the panicked build did not finish it")
-	}
-	if r.prev != nil {
-		t.Fatal("prev set after a panicked build")
 	}
 }

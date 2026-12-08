@@ -6,12 +6,8 @@ import (
 	"unicode"
 )
 
-// CountLatinWords returns the number of whitespace-separated tokens in s.
 func CountLatinWords(s string) int { return len(strings.Fields(s)) }
-
-// CountCJKRunes returns the number of CJK Unified Ideograph (Han) runes in s.
-func CountCJKRunes(s string) int {
-	n := 0
+func CountCJKRunes(s string) (n int) {
 	for _, r := range s {
 		if unicode.In(r, unicode.Han) {
 			n++
@@ -19,8 +15,6 @@ func CountCJKRunes(s string) int {
 	}
 	return n
 }
-
-// CJKFraction returns the ratio of Han runes to total letter runes in s.
 func CJKFraction(s string) float64 {
 	total, cjk := 0, 0
 	for _, r := range s {
@@ -36,33 +30,42 @@ func CJKFraction(s string) float64 {
 	}
 	return float64(cjk) / float64(total)
 }
-
-// CJKRunesOutsideCode counts Han runes in s outside fenced and inline code.
 func CJKRunesOutsideCode(s string) int {
 	count, inFence := 0, false
 	for _, line := range strings.Split(s, "\n") {
 		if strings.HasPrefix(strings.TrimLeft(line, " \t"), "```") {
 			inFence = !inFence
-			continue
-		}
-		if !inFence {
+		} else if !inFence {
 			count += CountCJKRunes(StripInlineCode(line))
 		}
 	}
 	return count
 }
-
-// StripInlineCode removes backtick-delimited inline code spans from a single line.
 func StripInlineCode(line string) string {
 	var b strings.Builder
-	inCode := false
-	for _, r := range line {
-		if r == '`' {
-			inCode = !inCode
+	b.Grow(len(line))
+	for i := 0; i < len(line); {
+		if line[i] != '`' {
+			b.WriteByte(line[i])
+			i++
 			continue
 		}
-		if !inCode {
-			b.WriteRune(r)
+		ticks := 0
+		for i+ticks < len(line) && line[i+ticks] == '`' {
+			ticks++
+		}
+		delim, closeAt := line[i:i+ticks], -1
+		for j := i + ticks; j+ticks <= len(line); j++ {
+			if line[j:j+ticks] == delim && (j == i+ticks || line[j-1] != '`') && (j+ticks == len(line) || line[j+ticks] != '`') {
+				closeAt = j
+				break
+			}
+		}
+		if closeAt < 0 {
+			b.WriteString(delim)
+			i += ticks
+		} else {
+			i = closeAt + ticks
 		}
 	}
 	return b.String()

@@ -4,11 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
-	"github.com/iannil/huan/internal/build/cache"
 	"github.com/iannil/huan/internal/config"
 	"github.com/iannil/huan/internal/content"
 	"github.com/iannil/huan/internal/markdown"
@@ -64,8 +61,8 @@ func TestRegression_V6_RenderPagePreservesOutputDir(t *testing.T) {
 	}
 }
 
-// Regression for V5: IncrementalRender respects shouldRender and never writes drafts when IncludeDrafts=false.
-func TestRegression_V5_IncrementalRenderExcludesDrafts(t *testing.T) {
+// Regression for V5: IncrementalEngine respects shouldRender and never writes drafts when IncludeDrafts=false.
+func TestRegression_V5_IncrementalEngineExcludesDrafts(t *testing.T) {
 	src := t.TempDir()
 	out := t.TempDir()
 
@@ -75,18 +72,20 @@ func TestRegression_V5_IncrementalRenderExcludesDrafts(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(src, "layouts", "_default", "single.html"), []byte("SINGLE:{{ .Title }}"), 0o644)
 	_ = os.WriteFile(filepath.Join(src, "layouts", "_default", "list.html"), []byte("LIST"), 0o644)
 	_ = os.WriteFile(filepath.Join(src, "layouts", "index.html"), []byte("HOME"), 0o644)
-	_ = os.WriteFile(filepath.Join(src, "content", "posts", "secret.md"), []byte("---\ntitle: Secret\ndraft: true\n---\nTop secret\n"), 0o644)
+	secretPath := filepath.Join(src, "content", "posts", "secret.md")
+	_ = os.WriteFile(secretPath, []byte("---\ntitle: Secret\ndraft: true\n---\nTop secret\n"), 0o644)
 
-	pc := NewPipelineCache()
-	if _, err := BuildSite(Options{SourceDir: src, OutputDir: out, IncludeDrafts: false, PipelineCache: pc}); err != nil {
-		t.Fatalf("BuildSite: %v", err)
+	eng := NewIncrementalEngine(Options{SourceDir: src, OutputDir: out, IncludeDrafts: false, Logf: func(string, ...any) {}})
+	if _, err := eng.FullBuild(); err != nil {
+		t.Fatalf("FullBuild: %v", err)
 	}
-	if err := IncrementalRender(Options{SourceDir: src, OutputDir: out, IncludeDrafts: false}, pc, []string{"/posts/secret/"}); err != nil {
-		t.Fatalf("IncrementalRender: %v", err)
+	_ = os.WriteFile(secretPath, []byte("---\ntitle: Secret\ndraft: true\n---\nTop secret updated\n"), 0o644)
+	if _, err := eng.Rebuild([]string{secretPath}); err != nil {
+		t.Fatalf("Rebuild: %v", err)
 	}
 	secretOut := filepath.Join(out, "posts", "secret", "index.html")
 	if _, err := os.Stat(secretOut); !os.IsNotExist(err) {
-		t.Fatalf("IncrementalRender leaked draft to %s (stat err=%v)", secretOut, err)
+		t.Fatalf("IncrementalEngine leaked draft to %s (stat err=%v)", secretOut, err)
 	}
 }
 
@@ -205,28 +204,4 @@ func TestRegression_V16_MathBlockDoesNotSwallowAfterQuotedClose(t *testing.T) {
 	if !strings.Contains(html, "<p>Rest of document</p>") {
 		t.Fatalf("Rest of document was swallowed by math block: %q", html)
 	}
-}
-
-// Regression for V1: ContentCache.GetOrLoad is concurrency-safe under -race.
-func TestRegression_V1_ContentCacheConcurrentGetOrLoadRaceFree(t *testing.T) {
-	c := cache.NewContentCache(10)
-	c.Store("a.md", &content.Page{Title: "A"}, time.Now())
-	c.Store("b.md", &content.Page{Title: "B"}, time.Now())
-	var wg sync.WaitGroup
-	for i := 0; i < 4; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			key := "a.md"
-			if id%2 == 1 {
-				key = "b.md"
-			}
-			for j := 0; j < 200; j++ {
-				_, _ = c.GetOrLoad(key, func(string) (*content.Page, time.Time, error) {
-					return &content.Page{}, time.Now(), nil
-				})
-			}
-		}(i)
-	}
-	wg.Wait()
 }

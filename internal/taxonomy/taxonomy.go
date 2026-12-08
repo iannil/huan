@@ -2,118 +2,93 @@
 package taxonomy
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 	"strings"
 
 	"github.com/iannil/huan/internal/content"
 )
 
-// Taxonomy maps a urlized term to the pages tagged with it.
-type Taxonomy map[string]WeightedPages
+type (
+	Taxonomy      map[string]WeightedPages
+	WeightedPages []*content.Page
+	TermEntry     struct {
+		Name  string
+		Pages WeightedPages
+		Count int
+	}
+)
 
-// WeightedPages is a slice of pages associated with a taxonomy term.
-type WeightedPages []*content.Page
-
-// TermEntry represents a single term with its pages.
-type TermEntry struct {
-	Name  string
-	Pages WeightedPages
-	Count int
-}
-
-// Build constructs a taxonomy map from pages for the given frontmatter field.
 func Build(pages []*content.Page, field string) Taxonomy {
 	tax, _ := BuildWithOriginalCase(pages, field)
 	return tax
 }
+func BuildAll(pages []*content.Page) map[string]Taxonomy {
+	return map[string]Taxonomy{"tags": Build(pages, "tags")}
+}
+func BuildAllWithOriginalCase(pages []*content.Page) (map[string]Taxonomy, map[string]map[string]string) {
+	t, o := BuildWithOriginalCase(pages, "tags")
+	return map[string]Taxonomy{"tags": t}, map[string]map[string]string{"tags": o}
+}
 
-// BuildWithOriginalCase builds a taxonomy map and records first-seen original casing per key.
 func BuildWithOriginalCase(pages []*content.Page, field string) (Taxonomy, map[string]string) {
-	tax := Taxonomy{}
-	original := map[string]string{}
+	tax, orig := Taxonomy{}, map[string]string{}
 	if field != "tags" {
-		return tax, original
+		return tax, orig
 	}
 	for _, p := range pages {
 		if p.Draft {
 			continue
 		}
+		seen := map[string]bool{}
 		for _, term := range p.Tags {
-			if term == "" {
-				continue
-			}
-			key := hugoUrlize(term)
-			tax[key] = append(tax[key], p)
-			if _, exists := original[key]; !exists {
-				original[key] = term
+			if key := HugoUrlize(term); term != "" && key != "" && !seen[key] {
+				seen[key] = true
+				tax[key] = append(tax[key], p)
+				if _, ok := orig[key]; !ok {
+					orig[key] = term
+				}
 			}
 		}
 	}
-	return tax, original
+	return tax, orig
 }
 
-// BuildAll builds all supported taxonomies ("tags").
-func BuildAll(pages []*content.Page) map[string]Taxonomy {
-	return map[string]Taxonomy{"tags": Build(pages, "tags")}
-}
-
-// BuildAllWithOriginalCase builds all taxonomies and their original-casing maps.
-func BuildAllWithOriginalCase(pages []*content.Page) (map[string]Taxonomy, map[string]map[string]string) {
-	tagsTax, tagsOrig := BuildWithOriginalCase(pages, "tags")
-	return map[string]Taxonomy{"tags": tagsTax}, map[string]map[string]string{"tags": tagsOrig}
-}
-
-func (t Taxonomy) entries() []TermEntry {
+func (t Taxonomy) entries(less func(a, b TermEntry) int) []TermEntry {
 	out := make([]TermEntry, 0, len(t))
 	for term, pages := range t {
-		out = append(out, TermEntry{Name: term, Pages: pages, Count: len(pages)})
+		out = append(out, TermEntry{term, pages, len(pages)})
 	}
+	slices.SortFunc(out, less)
 	return out
 }
 
-// ByCount returns term entries sorted by page count descending, then name ascending.
 func (t Taxonomy) ByCount() []TermEntry {
-	entries := t.entries()
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].Count != entries[j].Count {
-			return entries[i].Count > entries[j].Count
-		}
-		return entries[i].Name < entries[j].Name
-	})
-	return entries
+	return t.entries(func(a, b TermEntry) int { return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(a.Name, b.Name)) })
 }
-
-// Alphabetical returns term entries sorted alphabetically by name.
 func (t Taxonomy) Alphabetical() []TermEntry {
-	entries := t.entries()
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
-	return entries
+	return t.entries(func(a, b TermEntry) int { return cmp.Compare(a.Name, b.Name) })
 }
-
-// Count returns the number of unique terms.
 func (t Taxonomy) Count() int { return len(t) }
 
-func hugoUrlize(s string) string {
-	b := make([]rune, 0, len(s))
-	for _, r := range s {
-		switch {
-		case r >= 'A' && r <= 'Z':
-			b = append(b, r+32)
-		case r == ' ' || r == '\t' || r == '\n':
-			b = append(b, '-')
-		default:
-			b = append(b, r)
+func HugoUrlize(s string) string {
+	raw := strings.Map(func(r rune) rune {
+		if r >= 'A' && r <= 'Z' {
+			return r + 32
+		}
+		if r == ' ' || r == '\t' || r == '\n' {
+			return '-'
+		}
+		return r
+	}, s)
+	if !strings.Contains(raw, "..") && !strings.Contains(raw, "\\") {
+		return raw
+	}
+	var parts []string
+	for seg := range strings.SplitSeq(strings.ReplaceAll(raw, "\\", "/"), "/") {
+		if seg != "" && seg != "." && seg != ".." {
+			parts = append(parts, seg)
 		}
 	}
-	raw := string(b)
-	if strings.Contains(raw, "..") || strings.Contains(raw, "\\") {
-		var parts []string
-		for _, seg := range strings.Split(strings.ReplaceAll(raw, "\\", "/"), "/") {
-			if seg != "" && seg != "." && seg != ".." {
-				parts = append(parts, seg)
-			}
-		}
-		return strings.Join(parts, "-")
-	}
-	return raw
+	return strings.Join(parts, "-")
 }

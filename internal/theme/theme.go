@@ -13,49 +13,35 @@ type (
 	ThemePlugin       = pkgplugin.ThemePlugin
 	ThemeHooks        = pkgplugin.ThemeHooks
 	ShortcodeProvider = pkgplugin.ShortcodeProvider
+	ThemeInfo         struct {
+		Name, Version, Author, Description, Screenshot, MinHuanVer string
+		Tags                                                       []string
+	}
+	TemplateEntry struct{ Path, Content string }
+	Manager       struct {
+		mu         sync.RWMutex
+		registry   *plugin.Registry
+		active     ThemePlugin
+		activeName string
+	}
 )
 
-// ThemeInfo carries decoded theme metadata.
-type ThemeInfo struct {
-	Name        string
-	Version     string
-	Author      string
-	Description string
-	Screenshot  string
-	Tags        []string
-	MinHuanVer  string
-}
-
-// TemplateEntry carries a decoded template path and content.
-type TemplateEntry struct {
-	Path    string
-	Content string
-}
-
-// DecodeInfo parses a map returned by ThemePlugin.Info() into ThemeInfo.
 func DecodeInfo(m map[string]any) ThemeInfo {
 	str := func(k string) string { s, _ := m[k].(string); return s }
-	return ThemeInfo{
-		Name: str("Name"), Version: str("Version"), Author: str("Author"),
-		Description: str("Description"), Screenshot: str("Screenshot"),
-		Tags: toStringSlice(m["Tags"]), MinHuanVer: str("MinHuanVer"),
-	}
+	return ThemeInfo{Name: str("Name"), Version: str("Version"), Author: str("Author"), Description: str("Description"), Screenshot: str("Screenshot"), Tags: toStringSlice(m["Tags"]), MinHuanVer: str("MinHuanVer")}
 }
-
-// DecodeTemplates parses template entries returned by ThemePlugin.Templates().
 func DecodeTemplates(entries []map[string]string) []TemplateEntry {
-	out := make([]TemplateEntry, 0, len(entries))
-	for _, e := range entries {
-		out = append(out, TemplateEntry{Path: e["path"], Content: e["content"]})
+	out := make([]TemplateEntry, len(entries))
+	for i, e := range entries {
+		out[i] = TemplateEntry{Path: e["path"], Content: e["content"]}
 	}
 	return out
 }
-
 func toStringSlice(v any) []string {
-	switch s := v.(type) {
-	case []string:
+	if s, ok := v.([]string); ok {
 		return s
-	case []any:
+	}
+	if s, ok := v.([]any); ok {
 		out := make([]string, 0, len(s))
 		for _, item := range s {
 			if str, ok := item.(string); ok {
@@ -63,23 +49,10 @@ func toStringSlice(v any) []string {
 			}
 		}
 		return out
-	default:
-		return nil
 	}
+	return nil
 }
-
-// Manager tracks the active ThemePlugin from a plugin Registry.
-type Manager struct {
-	mu         sync.RWMutex
-	registry   *plugin.Registry
-	active     ThemePlugin
-	activeName string
-}
-
-// NewManager creates a theme Manager backed by registry.
 func NewManager(registry *plugin.Registry) *Manager { return &Manager{registry: registry} }
-
-// Activate activates the named ThemePlugin from the registry.
 func (m *Manager) Activate(name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -94,27 +67,7 @@ func (m *Manager) Activate(name string) error {
 	m.active, m.activeName = tp, name
 	return nil
 }
-
-// Deactivate clears the active theme.
-func (m *Manager) Deactivate() {
-	m.mu.Lock()
-	m.active, m.activeName = nil, ""
-	m.mu.Unlock()
-}
-
-// Active returns the currently active ThemePlugin.
-func (m *Manager) Active() ThemePlugin {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.active
-}
-
-// ActiveName returns the name of the currently active theme.
-func (m *Manager) ActiveName() string {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.activeName
-}
-
-// ListAvailable returns all registered ThemePlugin instances.
+func (m *Manager) Deactivate()                  { m.mu.Lock(); m.active, m.activeName = nil, ""; m.mu.Unlock() }
+func (m *Manager) Active() ThemePlugin          { m.mu.RLock(); defer m.mu.RUnlock(); return m.active }
+func (m *Manager) ActiveName() string           { m.mu.RLock(); defer m.mu.RUnlock(); return m.activeName }
 func (m *Manager) ListAvailable() []ThemePlugin { return plugin.Find[ThemePlugin](m.registry) }

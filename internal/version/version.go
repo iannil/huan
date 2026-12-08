@@ -2,58 +2,43 @@
 package version
 
 import (
+	_ "embed"
 	"fmt"
 	"runtime/debug"
 	"strings"
-
-	_ "embed"
 )
 
 //go:embed VERSION
 var versionString string
 
-func init() { versionString = strings.TrimSpace(versionString) }
+func init()                 { versionString = strings.TrimSpace(versionString) }
+func String() string        { return versionString }
+func StringWithVCS() string { return formatVersionWithVCS(versionString, VCS()) }
 
-// String returns the embedded huan version string.
-func String() string { return versionString }
-
-// VCSInfo carries git provenance extracted from debug.ReadBuildInfo.
 type VCSInfo struct {
-	SHA        string
-	Dirty      bool
-	CommitTime string
-	Available  bool
+	SHA, CommitTime  string
+	Dirty, Available bool
 }
 
-// VCS returns embedded VCS provenance from Go build info.
 func VCS() VCSInfo {
 	if info, ok := debug.ReadBuildInfo(); ok {
 		return parseVCSSettings(info.Settings)
 	}
 	return VCSInfo{}
 }
-
-func parseVCSSettings(settings []debug.BuildSetting) VCSInfo {
-	var out VCSInfo
+func parseVCSSettings(settings []debug.BuildSetting) (out VCSInfo) {
 	for _, s := range settings {
 		switch s.Key {
 		case "vcs.revision":
-			out.Available = true
-			out.SHA = s.Value[:min(len(s.Value), 7)]
+			out.Available, out.SHA = true, s.Value[:min(len(s.Value), 7)]
 		case "vcs.modified":
-			out.Available = true
-			out.Dirty = s.Value == "true"
+			out.Available, out.Dirty = true, s.Value == "true"
 		case "vcs.time":
-			out.Available = true
-			out.CommitTime = s.Value
+			out.Available, out.CommitTime = true, s.Value
 		}
 	}
 	return out
 }
-
-// StringWithVCS returns the version suffixed with short SHA (and -dirty) when available.
-func StringWithVCS() string { return formatVersionWithVCS(versionString, VCS()) }
-
 func formatVersionWithVCS(v string, info VCSInfo) string {
 	if !info.Available || info.SHA == "" {
 		return v

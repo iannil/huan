@@ -15,8 +15,35 @@ import (
 	"golang.org/x/net/html"
 )
 
-// Mode selects which equivalence check to run.
-type Mode string
+type (
+	Mode   string
+	Report struct {
+		Mode                                         Mode
+		Identical                                    int
+		Differing, Whitelisted, MissingInA, ExtraInA []string
+	}
+	Heading struct {
+		Level int
+		Text  string
+	}
+	Link struct {
+		Href     string
+		Nofollow bool
+	}
+	SEOFields struct {
+		Title, Description, Canonical, Robots string
+		OG, Twitter                           map[string]string
+		Headings                              []Heading
+		JSONLD                                []string
+		Links                                 []Link
+	}
+	AIFields struct {
+		MainText         string
+		Outline          []Heading
+		JSONLD, NavLinks []string
+		Semantic         map[string]bool
+	}
+)
 
 const (
 	ModeByte       Mode = "byte"
@@ -25,31 +52,15 @@ const (
 	ModeAI         Mode = "ai"
 )
 
-// Report is the output of a single mode comparison over two directories.
-type Report struct {
-	Mode                                         Mode
-	Identical                                    int
-	Differing, Whitelisted, MissingInA, ExtraInA []string
-}
-
-// Pass reports whether this mode's gate is satisfied.
 func (r Report) Pass() bool {
 	return r.Mode == ModeByte || (len(r.Differing) == 0 && len(r.MissingInA) == 0 && len(r.ExtraInA) == 0)
 }
-
-// FormatSummary returns a human-readable summary line.
 func (r Report) FormatSummary() string {
-	status := "PASS"
-	if !r.Pass() {
-		status = "FAIL"
-	}
 	return fmt.Sprintf("[%s] mode=%s identical=%d differing=%d whitelisted=%d missing=%d extra=%d",
-		status, r.Mode, r.Identical, len(r.Differing), len(r.Whitelisted), len(r.MissingInA), len(r.ExtraInA))
+		map[bool]string{false: "FAIL", true: "PASS"}[r.Pass()], r.Mode, r.Identical, len(r.Differing), len(r.Whitelisted), len(r.MissingInA), len(r.ExtraInA))
 }
-
-// CompareDirs runs mode across .html/.htm/.xml files in dirA and dirB.
-func CompareDirs(mode Mode, dirA, dirB string, allowlist map[string]bool) (Report, error) {
-	r := Report{Mode: mode}
+func CompareDirs(mode Mode, dirA, dirB string, allowlist map[string]bool) (r Report, err error) {
+	r.Mode = mode
 	setA, err := collectFiles(dirA)
 	if err != nil {
 		return r, err
@@ -76,18 +87,9 @@ func CompareDirs(mode Mode, dirA, dirB string, allowlist map[string]bool) (Repor
 		if err != nil {
 			return r, fmt.Errorf("read %s in dirB: %w", f, err)
 		}
-		var eq bool
-		switch mode {
-		case ModeByte:
-			eq = string(a) == string(b)
-		case ModeNormalized:
-			eq = NormalizeHTML(string(a)) == NormalizeHTML(string(b))
-		case ModeSEO:
-			eq = ExtractSEO(string(a)).Equal(ExtractSEO(string(b)))
-		case ModeAI:
-			eq = ExtractAI(string(a)).Equal(ExtractAI(string(b)))
-		}
-		if eq {
+		sa, sb := string(a), string(b)
+		if (mode == ModeByte && sa == sb) || (mode == ModeNormalized && NormalizeHTML(sa) == NormalizeHTML(sb)) ||
+			(mode == ModeSEO && ExtractSEO(sa).Equal(ExtractSEO(sb))) || (mode == ModeAI && ExtractAI(sa).Equal(ExtractAI(sb))) {
 			r.Identical++
 		} else if allowlist[f] {
 			r.Whitelisted = append(r.Whitelisted, f)
@@ -100,24 +102,18 @@ func CompareDirs(mode Mode, dirA, dirB string, allowlist map[string]bool) (Repor
 	sort.Strings(r.ExtraInA)
 	return r, nil
 }
-
 func collectFiles(root string) (map[string]bool, error) {
 	out := map[string]bool{}
-	err := filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+	return out, filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() {
 			return err
 		}
-		rel, _ := filepath.Rel(root, p)
-		switch filepath.Ext(rel) {
-		case ".html", ".htm", ".xml":
+		if rel, _ := filepath.Rel(root, p); slices.Contains([]string{".html", ".htm", ".xml"}, filepath.Ext(rel)) {
 			out[filepath.ToSlash(rel)] = true
 		}
 		return nil
 	})
-	return out, err
 }
-
-// NormalizeHTML returns a canonical form of HTML for structural comparison.
 func NormalizeHTML(in string) string {
 	doc, err := html.Parse(strings.NewReader(in))
 	if err != nil {
@@ -125,101 +121,63 @@ func NormalizeHTML(in string) string {
 	}
 	var buf bytes.Buffer
 	var crawl func(*html.Node)
+	kids := func(n *html.Node) {
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			crawl(c)
+		}
+	}
 	crawl = func(n *html.Node) {
-		switch n.Type {
-		case html.DocumentNode:
-			for c := n.FirstChild; c != nil; c = c.NextSibling {
-				crawl(c)
-			}
-		case html.ElementNode:
-			lower := strings.ToLower(n.Data)
-			if lower == "html" || lower == "head" || lower == "body" {
-				for c := n.FirstChild; c != nil; c = c.NextSibling {
-					crawl(c)
-				}
-				return
-			}
-			buf.WriteString("<" + n.Data)
-			attrs := slices.Clone(n.Attr)
-			sort.Slice(attrs, func(i, j int) bool { return attrs[i].Key < attrs[j].Key })
-			for _, a := range attrs {
-				buf.WriteString(" " + a.Key)
-				if a.Val != "" {
-					buf.WriteString(`="` + html.EscapeString(a.Val) + `"`)
-				}
-			}
-			switch lower {
-			case "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr":
-				buf.WriteString("/>")
-			default:
-				buf.WriteByte('>')
-				for c := n.FirstChild; c != nil; c = c.NextSibling {
-					crawl(c)
-				}
-				buf.WriteString("</" + n.Data + ">")
-			}
-		case html.TextNode:
+		if n.Type == html.DocumentNode {
+			kids(n)
+		} else if n.Type == html.TextNode {
 			if folded := strings.TrimSpace(n.Data); folded != "" {
 				buf.WriteString(html.EscapeString(folded))
+			}
+		} else if n.Type == html.ElementNode {
+			if lower := strings.ToLower(n.Data); lower == "html" || lower == "head" || lower == "body" {
+				kids(n)
+			} else {
+				buf.WriteString("<" + n.Data)
+				attrs := slices.Clone(n.Attr)
+				sort.Slice(attrs, func(i, j int) bool { return attrs[i].Key < attrs[j].Key })
+				for _, a := range attrs {
+					buf.WriteString(" " + a.Key)
+					if a.Val != "" {
+						buf.WriteString(`="` + html.EscapeString(a.Val) + `"`)
+					}
+				}
+				if slices.Contains([]string{"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}, lower) {
+					buf.WriteString("/>")
+				} else {
+					buf.WriteByte('>')
+					kids(n)
+					buf.WriteString("</" + n.Data + ">")
+				}
 			}
 		}
 	}
 	crawl(doc)
 	return buf.String()
 }
-
-// Heading is a single h1-h6 entry.
-type Heading struct {
-	Level int
-	Text  string
-}
-
-// Link captures href and nofollow status for SEO link graph comparison.
-type Link struct {
-	Href     string
-	Nofollow bool
-}
-
-// SEOFields is the set of HTML fields that affect SEO.
-type SEOFields struct {
-	Title, Description, Canonical, Robots string
-	OG, Twitter                           map[string]string
-	Headings                              []Heading
-	JSONLD                                []string
-	Links                                 []Link
-}
-
-// Equal reports whether two SEOFields are field-by-field equivalent.
 func (s SEOFields) Equal(o SEOFields) bool {
 	return s.Title == o.Title && s.Description == o.Description && s.Canonical == o.Canonical && s.Robots == o.Robots &&
-		maps.Equal(s.OG, o.OG) && maps.Equal(s.Twitter, o.Twitter) &&
-		slices.Equal(s.Headings, o.Headings) && slices.Equal(s.JSONLD, o.JSONLD) && slices.Equal(s.Links, o.Links)
+		maps.Equal(s.OG, o.OG) && maps.Equal(s.Twitter, o.Twitter) && slices.Equal(s.Headings, o.Headings) && slices.Equal(s.JSONLD, o.JSONLD) && slices.Equal(s.Links, o.Links)
 }
-
-// ExtractSEO parses HTML and returns normalized SEO fields.
 func ExtractSEO(htmlSrc string) SEOFields {
 	out := SEOFields{OG: map[string]string{}, Twitter: map[string]string{}}
-	doc, err := html.Parse(strings.NewReader(htmlSrc))
-	if err != nil {
-		return out
-	}
-	walkNodes(doc, func(n *html.Node) {
-		if n.Type != html.ElementNode {
-			return
-		}
-		switch tag := strings.ToLower(n.Data); tag {
+	walkElements(htmlSrc, func(n *html.Node, tag string) {
+		switch tag {
 		case "title":
 			out.Title = collapseWS(textOf(n))
 		case "meta":
 			name, prop, content := getAttr(n, "name"), getAttr(n, "property"), getAttr(n, "content")
-			switch {
-			case name == "description":
+			if name == "description" {
 				out.Description = content
-			case name == "robots":
+			} else if name == "robots" {
 				out.Robots = content
-			case strings.HasPrefix(prop, "og:"):
+			} else if strings.HasPrefix(prop, "og:") {
 				out.OG[prop] = content
-			case strings.HasPrefix(name, "twitter:"):
+			} else if strings.HasPrefix(name, "twitter:") {
 				out.Twitter[name] = content
 			}
 		case "link":
@@ -230,7 +188,7 @@ func ExtractSEO(htmlSrc string) SEOFields {
 			out.Headings = append(out.Headings, Heading{Level: int(tag[1] - '0'), Text: collapseWS(textOf(n))})
 		case "script":
 			if getAttr(n, "type") == "application/ld+json" {
-				raw := strings.TrimSpace(textOf(n))
+				raw := textOf(n)
 				var v any
 				if json.Unmarshal([]byte(raw), &v) == nil {
 					if b, err := json.Marshal(v); err == nil {
@@ -247,34 +205,13 @@ func ExtractSEO(htmlSrc string) SEOFields {
 	})
 	return out
 }
-
-// AIFields is the set of HTML fields that affect LLM crawler friendliness.
-type AIFields struct {
-	MainText         string
-	Outline          []Heading
-	JSONLD, NavLinks []string
-	Semantic         map[string]bool
-}
-
-// Equal reports whether two AIFields are field-by-field equivalent.
 func (a AIFields) Equal(o AIFields) bool {
-	return a.MainText == o.MainText && slices.Equal(a.Outline, o.Outline) &&
-		slices.Equal(a.JSONLD, o.JSONLD) && maps.Equal(a.Semantic, o.Semantic) && slices.Equal(a.NavLinks, o.NavLinks)
+	return a.MainText == o.MainText && slices.Equal(a.Outline, o.Outline) && slices.Equal(a.JSONLD, o.JSONLD) && maps.Equal(a.Semantic, o.Semantic) && slices.Equal(a.NavLinks, o.NavLinks)
 }
-
-// ExtractAI parses HTML and returns AI-friendliness fields.
 func ExtractAI(htmlSrc string) AIFields {
 	out := AIFields{Semantic: map[string]bool{}}
-	doc, err := html.Parse(strings.NewReader(htmlSrc))
-	if err != nil {
-		return out
-	}
-	var mainText, articleText, divMainText string
-	walkNodes(doc, func(n *html.Node) {
-		if n.Type != html.ElementNode {
-			return
-		}
-		tag := strings.ToLower(n.Data)
+	var texts [3]string
+	walkElements(htmlSrc, func(n *html.Node, tag string) {
 		switch tag {
 		case "header", "nav", "main", "article", "section", "footer", "aside":
 			out.Semantic[tag] = true
@@ -282,7 +219,7 @@ func ExtractAI(htmlSrc string) AIFields {
 			out.Outline = append(out.Outline, Heading{Level: int(tag[1] - '0'), Text: textOf(n)})
 		case "script":
 			if getAttr(n, "type") == "application/ld+json" {
-				out.JSONLD = append(out.JSONLD, strings.TrimSpace(textOf(n)))
+				out.JSONLD = append(out.JSONLD, textOf(n))
 			}
 		}
 		if tag == "nav" {
@@ -294,34 +231,39 @@ func ExtractAI(htmlSrc string) AIFields {
 				}
 			})
 		}
-		if tag == "main" && mainText == "" {
-			mainText = collapseWS(textOf(n))
-		} else if tag == "article" && articleText == "" {
-			articleText = collapseWS(textOf(n))
-		} else if tag == "div" && slices.Contains(strings.Fields(getAttr(n, "class")), "main") && divMainText == "" {
-			divMainText = collapseWS(textOf(n))
+		if tag == "main" && texts[0] == "" {
+			texts[0] = collapseWS(textOf(n))
+		} else if tag == "article" && texts[1] == "" {
+			texts[1] = collapseWS(textOf(n))
+		} else if tag == "div" && texts[2] == "" && slices.Contains(strings.Fields(getAttr(n, "class")), "main") {
+			texts[2] = collapseWS(textOf(n))
 		}
 	})
-	if mainText != "" {
-		out.MainText = mainText
-	} else if articleText != "" {
-		out.MainText = articleText
-	} else {
-		out.MainText = divMainText
+	for _, s := range texts {
+		if s != "" {
+			out.MainText = s
+			break
+		}
 	}
 	return out
 }
-
-func walkNodes(n *html.Node, fn func(*html.Node)) {
-	if n == nil {
-		return
-	}
-	fn(n)
-	for c := n.FirstChild; c != nil; c = c.NextSibling {
-		walkNodes(c, fn)
+func walkElements(htmlSrc string, fn func(*html.Node, string)) {
+	if doc, err := html.Parse(strings.NewReader(htmlSrc)); err == nil {
+		walkNodes(doc, func(n *html.Node) {
+			if n.Type == html.ElementNode {
+				fn(n, strings.ToLower(n.Data))
+			}
+		})
 	}
 }
-
+func walkNodes(n *html.Node, fn func(*html.Node)) {
+	if n != nil {
+		fn(n)
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walkNodes(c, fn)
+		}
+	}
+}
 func getAttr(n *html.Node, key string) string {
 	for _, a := range n.Attr {
 		if a.Key == key {
@@ -330,7 +272,6 @@ func getAttr(n *html.Node, key string) string {
 	}
 	return ""
 }
-
 func textOf(n *html.Node) string {
 	var buf strings.Builder
 	walkNodes(n, func(node *html.Node) {
@@ -340,5 +281,4 @@ func textOf(n *html.Node) string {
 	})
 	return strings.TrimSpace(buf.String())
 }
-
 func collapseWS(s string) string { return strings.Join(strings.Fields(s), " ") }

@@ -3,6 +3,8 @@ package main
 import (
 	"path/filepath"
 	"testing"
+
+	"github.com/iannil/huan/internal/dev"
 )
 
 func TestDevMarkdownOnlyChanges(t *testing.T) {
@@ -22,7 +24,7 @@ func TestDevMarkdownOnlyChanges(t *testing.T) {
 		{"outside", []string{filepath.Join(source, "../content/a.md")}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := devMarkdownOnlyChanges(source, tt.paths); got != tt.want {
+			if got := dev.MarkdownOnlyChanges(source, tt.paths); got != tt.want {
 				t.Fatalf("got %v want %v", got, tt.want)
 			}
 		})
