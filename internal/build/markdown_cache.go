@@ -297,9 +297,10 @@ func (d *markdownDisk) pruneLocked(incoming int64) error {
 		d.approxBytes.Store(total + incoming)
 		return nil
 	}
+	target := min(d.maxBytes-incoming, d.maxBytes*3/4)
 	sort.Slice(items, func(i, j int) bool { return items[i].mtime < items[j].mtime })
 	for _, it := range items {
-		if total+incoming <= d.maxBytes {
+		if total <= target {
 			break
 		}
 		if err := os.Remove(filepath.Join(d.dir, it.name)); err != nil && !os.IsNotExist(err) {
