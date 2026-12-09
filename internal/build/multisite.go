@@ -107,7 +107,9 @@ func buildMultiSite(opts Options, captureEngines bool) (*MultiSiteResult, *confi
 		ls.engine.RebindOutputDir(langOutputDir(opts.OutputDir, ls.isDefault, ls.urlPrefix))
 	}
 	if opts.PersistentSnapDir != "" && opts.PersistentHeader != nil {
-		_ = saveMultiLangPersistentState(opts, masterCfg, specs, opts.PersistentSnapDir, *opts.PersistentHeader)
+		_ = opts.Timings.Measure("multi", "save persistent state", func() error {
+			return saveMultiLangPersistentState(opts, masterCfg, specs, opts.PersistentSnapDir, *opts.PersistentHeader)
+		})
 	}
 	for _, s := range specs {
 		result.PerLanguage = append(result.PerLanguage, LanguageBuildResult{s.code, s.result})
@@ -166,13 +168,12 @@ func buildLanguagesParallel(opts Options, masterCfg *config.Config, specs []lang
 	if total <= 0 {
 		total = runtime.GOMAXPROCS(0)
 	}
-	perLangWorkers := max(max(total, 1)/max(len(specs), 1), 1)
 	var wg sync.WaitGroup
 	errs := make([]error, len(specs))
 	for i := range specs {
 		name := cmp.Or(strings.NewReplacer("/", "_", "\\", "_").Replace(specs[i].code), "default")
 		stageDir := filepath.Join(stagingRoot, name)
-		specs[i].opts.OutputDir, specs[i].opts.MaxWorkers, specs[i].stagingDir = stageDir, perLangWorkers, stageDir
+		specs[i].opts.OutputDir, specs[i].opts.MaxWorkers, specs[i].stagingDir = stageDir, total, stageDir
 		wg.Go(func() {
 			p, err := runBuildPipeline(specs[i].opts, inputs)
 			if p != nil {

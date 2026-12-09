@@ -53,13 +53,16 @@ type (
 		assetRefs    *assetRefs
 		siteCtx      *tmpl.SiteContext
 		lookup       map[*content.Page]*tmpl.Context
+		pageErrors   atomic.Int64
 		extraErrors  atomic.Int64
 	}
 	buildInputs struct {
-		pages     []*content.Page
-		data      map[string]interface{}
-		available map[string]map[string]bool
-		stale     *I18nStaleReport
+		pages       []*content.Page
+		data        map[string]interface{}
+		available   map[string]map[string]bool
+		stale       *I18nStaleReport
+		staticFiles []fileStamp
+		staticDirs  []fileStamp
 	}
 )
 
@@ -121,12 +124,15 @@ func renderLeafOutputs(renderer *tmpl.Renderer, writer *output.Writer, opts Opti
 	written := []string{rel}
 	if cfg.AI.MarkdownMirror && pg.Kind == "page" {
 		if raw == nil {
+			raw = pg.RawFileBytes
+		}
+		if raw == nil {
 			if raw, err = os.ReadFile(pg.FilePath); err != nil {
 				return written, err
 			}
 		}
 		mdRel := strings.TrimPrefix(strings.TrimSuffix(pg.URL, "/")+"/index.md", "/")
-		if err := writer.Write(mdRel, string(raw)); err != nil {
+		if err := writer.WriteBytesPath(mdRel, raw); err != nil {
 			return written, err
 		}
 		written = append(written, mdRel)
@@ -359,9 +365,9 @@ func (p *pipeline) measureVoid(stage string, fn func()) {
 		fn()
 		return
 	}
-	start, before := time.Now(), p.result.Errors
+	start, before := time.Now(), p.pageErrors.Load()+p.extraErrors.Load()
 	fn()
-	p.opts.Timings.Record(p.timingScope, stage, time.Since(start), p.result.Errors > before)
+	p.opts.Timings.Record(p.timingScope, stage, time.Since(start), p.pageErrors.Load()+p.extraErrors.Load() > before)
 }
 
 func sameDir(a, b string) bool {
@@ -455,7 +461,7 @@ func (p *pipeline) shouldRender(pg *content.Page) bool {
 }
 
 func (p *pipeline) renderPages() {
-	var renderedCount, errors atomic.Int64
+	var renderedCount atomic.Int64
 	runWorkers(len(p.site.Pages), p.workerCount(), func(i int) {
 		pg := p.site.Pages[i]
 		tmplName, ctx := ResolveTemplateName(p.tmpls, pg), p.lookup[pg]
@@ -468,7 +474,7 @@ func (p *pipeline) renderPages() {
 		}
 		if err != nil {
 			p.logf("  WARN: render/write %s: %v\n", pg.RelPath, err)
-			errors.Add(1)
+			p.pageErrors.Add(1)
 			if len(written) == 0 {
 				return
 			}
@@ -488,7 +494,7 @@ func (p *pipeline) renderPages() {
 			}
 		}
 	})
-	p.result.PagesRendered, p.result.Errors = int(renderedCount.Load()), int(errors.Load())
+	p.result.PagesRendered, p.result.Errors = int(renderedCount.Load()), int(p.pageErrors.Load())
 }
 
 func (p *pipeline) renderSinglePage(pg *content.Page) (string, error) {
@@ -507,74 +513,96 @@ func (p *pipeline) renderSinglePage(pg *content.Page) (string, error) {
 }
 
 func (p *pipeline) renderFeedsAndSpecials() {
-	p.measureVoid("feeds/taxonomy", func() {
-		taxCtx := BuildTaxonomyContext(p.siteCtx, p.lookup, p.site, p.cfg)
-		if taxCtx == nil {
-			return
-		}
-		p.renderTo("_default/terms.html", taxCtx, "tags/index.html", "terms")
-		p.renderTo("_default/rss.xml", taxCtx, "tags/index.xml", "")
-		if p.tmpls.Lookup("_default/list.html") != nil {
-			runWorkers(len(taxCtx.DataTerms), p.workerCount(), func(i int) {
-				term := taxCtx.DataTerms[i]
-				termCtx, slug := BuildTermContext(p.siteCtx, p.lookup, p.site, p.cfg, term.Name, term.Pages), URLEscape(term.Name)
-				p.renderTo("_default/list.html", termCtx, "tags/"+slug+"/index.html", "")
-				p.renderTo("_default/rss.xml", termCtx, "tags/"+slug+"/index.xml", "")
-			})
-		}
+	hc := FindHomeContext(p.lookup, p.site)
+	var searchHC *tmpl.Context
+	if hc != nil {
+		cp := *hc
+		cp.Scratch = tmpl.NewScratch()
+		searchHC = &cp
+	}
+	p.renderFeedsAndSpecialsWith(hc, searchHC)
+}
+
+func (p *pipeline) renderFeedsAndSpecialsWith(homeCtx, searchHomeCtx *tmpl.Context) {
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		p.measureVoid("feeds/taxonomy", func() {
+			taxCtx := BuildTaxonomyContext(p.siteCtx, p.lookup, p.site, p.cfg)
+			if taxCtx == nil {
+				return
+			}
+			p.renderTo("_default/terms.html", taxCtx, "tags/index.html", "terms")
+			p.renderTo("_default/rss.xml", taxCtx, "tags/index.xml", "")
+			if p.tmpls.Lookup("_default/list.html") != nil {
+				runWorkers(len(taxCtx.DataTerms), p.workerCount(), func(i int) {
+					term := taxCtx.DataTerms[i]
+					termCtx, slug := BuildTermContext(p.siteCtx, p.lookup, p.site, p.cfg, term.Name, term.Pages), URLEscape(term.Name)
+					p.renderTo("_default/list.html", termCtx, "tags/"+slug+"/index.html", "")
+					p.renderTo("_default/rss.xml", termCtx, "tags/"+slug+"/index.xml", "")
+				})
+			}
+		})
 	})
-	p.measureVoid("feeds/empty categories", func() {
-		catCtx := BuildEmptyTaxonomyContext(p.siteCtx, "Categories", "categories")
-		p.renderTo("_default/terms.html", catCtx, "categories/index.html", "")
-		p.renderTo("_default/rss.xml", catCtx, "categories/index.xml", "")
+	wg.Go(func() {
+		p.measureVoid("feeds/empty categories", func() {
+			catCtx := BuildEmptyTaxonomyContext(p.siteCtx, "Categories", "categories")
+			p.renderTo("_default/terms.html", catCtx, "categories/index.html", "")
+			p.renderTo("_default/rss.xml", catCtx, "categories/index.xml", "")
+		})
+		p.measureVoid("feeds/404", func() {
+			if p.tmpls.Lookup("404.html") != nil {
+				perm := p.siteCtx.BaseURL + "404.html"
+				p.renderTo("404.html", &tmpl.Context{
+					Kind: "404", Title: "404 Page not found", Site: p.siteCtx, Data: p.siteCtx.Data,
+					Scratch: tmpl.NewScratch(), RelPermalink: "/404.html", Permalink: perm,
+					OutputFormats: tmpl.HTMLOnlyOutputFormats(perm, "/404.html"),
+				}, "404.html", "")
+			}
+		})
 	})
-	p.measureVoid("feeds/paginated home", func() {
-		homeCtx := FindHomeContext(p.lookup, p.site)
-		if homeCtx == nil {
-			return
-		}
-		mainPageItems, pageSize := FilterMainSections(p.siteCtx.RegularPages, p.cfg.Params.MainSections), p.cfg.Paginate
-		if pageSize <= 0 {
-			pageSize = 10
-		}
-		totalPages := (len(mainPageItems) + pageSize - 1) / pageSize
-		redirect := fmt.Sprintf(`<!doctype html><html lang=%s><head><title>%s</title><link rel=canonical href=%s><meta charset=utf-8><meta http-equiv=refresh content="0; url=%s"></head></html>`,
-			p.cfg.LanguageCode, p.cfg.BaseURL, p.cfg.BaseURL, p.cfg.BaseURL)
-		_ = p.writer.WriteBytesPath("page/1/index.html", []byte(redirect))
-		if totalPages >= 2 {
-			runWorkers(totalPages-1, p.workerCount(), func(idx int) {
-				p.renderTo("index.html", CloneContextForPagination(homeCtx, mainPageItems, pageSize, idx+2, totalPages), fmt.Sprintf("page/%d/index.html", idx+2), "")
-			})
-		}
+	wg.Go(func() {
+		p.measureVoid("feeds/paginated home", func() {
+			if homeCtx == nil {
+				return
+			}
+			mainPageItems, pageSize := FilterMainSections(p.siteCtx.RegularPages, p.cfg.Params.MainSections), p.cfg.Paginate
+			if pageSize <= 0 {
+				pageSize = 10
+			}
+			totalPages := (len(mainPageItems) + pageSize - 1) / pageSize
+			redirect := fmt.Sprintf(`<!doctype html><html lang=%s><head><title>%s</title><link rel=canonical href=%s><meta charset=utf-8><meta http-equiv=refresh content="0; url=%s"></head></html>`,
+				p.cfg.LanguageCode, p.cfg.BaseURL, p.cfg.BaseURL, p.cfg.BaseURL)
+			_ = p.writer.WriteBytesPath("page/1/index.html", []byte(redirect))
+			if totalPages >= 2 {
+				runWorkers(totalPages-1, p.workerCount(), func(idx int) {
+					p.renderTo("index.html", CloneContextForPagination(homeCtx, mainPageItems, pageSize, idx+2, totalPages), fmt.Sprintf("page/%d/index.html", idx+2), "")
+				})
+			}
+		})
 	})
-	p.measureVoid("feeds/404", func() {
-		if p.tmpls.Lookup("404.html") != nil {
-			perm := p.siteCtx.BaseURL + "404.html"
-			p.renderTo("404.html", &tmpl.Context{
-				Kind: "404", Title: "404 Page not found", Site: p.siteCtx, Data: p.siteCtx.Data,
-				Scratch: tmpl.NewScratch(), RelPermalink: "/404.html", Permalink: perm,
-				OutputFormats: tmpl.HTMLOnlyOutputFormats(perm, "/404.html"),
-			}, "404.html", "")
-		}
+	wg.Go(func() {
+		p.measureVoid("feeds/sitemap", func() {
+			p.renderTo("_default/sitemap.xml", BuildSitemapContext(p.siteCtx, p.lookup, p.site, p.cfg), "sitemap.xml", "sitemap")
+		})
 	})
-	p.measureVoid("feeds/sitemap", func() {
-		p.renderTo("_default/sitemap.xml", BuildSitemapContext(p.siteCtx, p.lookup, p.site, p.cfg), "sitemap.xml", "sitemap")
+	wg.Go(func() {
+		p.measureVoid("feeds/search index", func() {
+			if searchHomeCtx != nil {
+				p.renderTo("_default/index.searchindex.json", searchHomeCtx, "search.json", "search")
+			}
+		})
 	})
-	p.measureVoid("feeds/search index", func() {
-		if homeCtx := FindHomeContext(p.lookup, p.site); homeCtx != nil {
-			cp := *homeCtx
-			cp.Scratch = tmpl.NewScratch()
-			p.renderTo("_default/index.searchindex.json", &cp, "search.json", "search")
-		}
+	wg.Go(func() {
+		p.measureVoid("feeds/ai outputs", func() {
+			if p.cfg.AI.LlmsTxt && output.GenerateLlmsTxtWith(p.writer.WriteBytesPath, p.opts.SourceDir, p.cfg) != nil {
+				p.extraErrors.Add(1)
+			}
+			if p.cfg.AI.ContentAPI && output.GenerateContentAPIWith(p.writer.WriteBytesPath, p.site, p.cfg, false, p.opts.IncludeFuture, p.opts.IncludeExpired, p.now) != nil {
+				p.extraErrors.Add(1)
+			}
+		})
 	})
-	p.measureVoid("feeds/ai outputs", func() {
-		if p.cfg.AI.LlmsTxt && output.GenerateLlmsTxtWith(p.writer.WriteBytesPath, p.opts.SourceDir, p.cfg) != nil {
-			p.extraErrors.Add(1)
-		}
-		if p.cfg.AI.ContentAPI && output.GenerateContentAPIWith(p.writer.WriteBytesPath, p.site, p.cfg, false, p.opts.IncludeFuture, p.opts.IncludeExpired, p.now) != nil {
-			p.extraErrors.Add(1)
-		}
-	})
+	wg.Wait()
 }
 
 func (p *pipeline) renderTo(tmplName string, ctx *tmpl.Context, rel, warnLabel string) {
@@ -678,20 +706,37 @@ func loadBuildInputsWithCache(sourceDir string, cfg *config.Config, timings *Tim
 		snap = newStaleTranslationSnapshot()
 		observe = snap.observe
 	}
-	if err := timings.Measure("multi", "shared input preparation/content", func() (err error) {
-		in.pages, err = content.LoadDirWithCache(contentDir, parseCache, observe)
-		return
-	}); err != nil {
-		return nil, fmt.Errorf("load content: %w", err)
+	var contentErr, dataErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		contentErr = timings.Measure("multi", "shared input preparation/content", func() (err error) {
+			in.pages, err = content.LoadDirWithCache(contentDir, parseCache, observe)
+			return
+		})
+	})
+	wg.Go(func() {
+		dataErr = timings.Measure("multi", "shared input preparation/data", func() (err error) {
+			in.data, err = content.LoadDataFiles(filepath.Join(sourceDir, "data"))
+			return
+		})
+	})
+	wg.Go(func() {
+		srcAbs := canonicalAbs(sourceDir)
+		staticAbs := filepath.Join(srcAbs, "static")
+		walkStamps(srcAbs, staticAbs, &in.staticDirs, nil, false)
+		if len(in.staticDirs) > 0 {
+			walkStamps(staticAbs, staticAbs, nil, &in.staticFiles, false)
+		}
+	})
+	wg.Wait()
+	if contentErr != nil {
+		return nil, fmt.Errorf("load content: %w", contentErr)
+	}
+	if dataErr != nil {
+		return nil, fmt.Errorf("load data: %w", dataErr)
 	}
 	if snap != nil {
 		_ = timings.Measure("multi", "shared input preparation/stale check", func() error { in.stale = snap.report(contentDir); return nil })
-	}
-	if err := timings.Measure("multi", "shared input preparation/data", func() (err error) {
-		in.data, err = content.LoadDataFiles(filepath.Join(sourceDir, "data"))
-		return
-	}); err != nil {
-		return nil, fmt.Errorf("load data: %w", err)
 	}
 	in.available = availableTranslationsFromPages(in.pages, cfg)
 	return in, nil

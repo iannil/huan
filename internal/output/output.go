@@ -48,11 +48,11 @@ type (
 		pathLocks                       [256]sync.Mutex
 		publishDir, absPub, resolvedPub string
 		pubOnce                         sync.Once
+		ioSem                           chan struct{}
 		minifier                        *Minifier
 		canonOpts                       *CanonifyOptions
 		dirs, verifiedDirs              sync.Map
-		written, failures               int
-		bytes                           int64
+		written, failures, bytes        atomic.Int64
 	}
 	recordedPayload struct {
 		str   string
@@ -77,17 +77,21 @@ type (
 	}
 )
 
-func NewWriter(publishDir string) *Writer { return &Writer{publishDir: publishDir} }
+var globalIOSem = make(chan struct{}, min(max(runtime.GOMAXPROCS(0), 1), defaultWriteConcurrency))
+
+func NewWriter(publishDir string) *Writer {
+	return &Writer{publishDir: publishDir, ioSem: globalIOSem}
+}
 func NewWriterWithMinify(publishDir string) *Writer {
-	return &Writer{publishDir: publishDir, minifier: NewMinifier()}
+	return &Writer{publishDir: publishDir, ioSem: globalIOSem, minifier: NewMinifier()}
 }
 func (w *Writer) SetCanonify(opts CanonifyOptions) { w.canonOpts = &opts }
 func CleanPublishDir(publishDir string) error      { return os.RemoveAll(publishDir) }
 func PathToFilePath(rel, publishDir string) string {
 	return filepath.Join(publishDir, strings.TrimPrefix(rel, "/"))
 }
-func (w *Writer) Stats() (int, int64) { w.mu.Lock(); defer w.mu.Unlock(); return w.written, w.bytes }
-func (w *Writer) Failures() int       { w.mu.Lock(); defer w.mu.Unlock(); return w.failures }
+func (w *Writer) Stats() (int, int64) { return int(w.written.Load()), w.bytes.Load() }
+func (w *Writer) Failures() int       { return int(w.failures.Load()) }
 func mediaTypeForExt(p string) string { return extMediaType[strings.ToLower(filepath.Ext(p))] }
 
 func URLToFilePath(url, publishDir string) string {
@@ -119,8 +123,10 @@ func (w *Writer) confinedPath(relPath string) (string, error) {
 	}
 	absDir := filepath.Dir(absFull)
 	if w.resolvedPub != "" {
-		if info, err := os.Lstat(absFull); err == nil && info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("output path %q targets a symlink", relPath)
+		if openNoFollowFlag == 0 {
+			if info, err := os.Lstat(absFull); err == nil && info.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("output path %q targets a symlink", relPath)
+			}
 		}
 		if _, verified := w.verifiedDirs.Load(absDir); !verified {
 			for check := absDir; check != w.absPub && strings.HasPrefix(check, w.absPub+sep); check = filepath.Dir(check) {
@@ -169,7 +175,9 @@ func (w *Writer) WriteBytes(relPath string, data []byte) error {
 func (w *Writer) writePayload(relPath string, p recordedPayload) error {
 	return w.withPathLock(relPath, func(fullPath string) error {
 		return w.emitFile(fullPath, p.size(), func(dst string) error {
-			return retryPermission(dst, func() error { return p.writeFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644) })
+			return retryPermission(dst, func() error {
+				return p.writeFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|openNoFollowFlag, 0644)
+			})
 		})
 	})
 }
@@ -191,16 +199,20 @@ func (w *Writer) withPathLock(relPath string, fn func(string) error) error {
 }
 
 func (w *Writer) emitFile(fullPath string, size int64, emit func(string) error) error {
-	if dir := filepath.Dir(fullPath); w.ensureDir(dir) != nil {
-		return w.recordFail(fmt.Errorf("mkdir %s: %w", dir, w.ensureDir(dir)))
+	if w.ioSem != nil {
+		w.ioSem <- struct{}{}
+		defer func() { <-w.ioSem }()
+	}
+	if dir := filepath.Dir(fullPath); dir != "" {
+		if err := w.ensureDir(dir); err != nil {
+			return w.recordFail(fmt.Errorf("mkdir %s: %w", dir, err))
+		}
 	}
 	if err := emit(fullPath); err != nil {
 		return w.recordFail(fmt.Errorf("write %s: %w", fullPath, err))
 	}
-	w.mu.Lock()
-	w.written++
-	w.bytes += size
-	w.mu.Unlock()
+	w.written.Add(1)
+	w.bytes.Add(size)
 	return nil
 }
 
@@ -216,13 +228,41 @@ func (w *Writer) CopyStatic(srcDir string, excludes []string) error {
 	var firstErr error
 	var failed atomic.Bool
 	walkErr := filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
 			return err
 		}
+		if d.IsDir() {
+			if p == srcDir {
+				return nil
+			}
+			rel, rerr := filepath.Rel(srcDir, p)
+			if rerr != nil {
+				return rerr
+			}
+			relSlash := filepath.ToSlash(rel)
+			relDir := relSlash + "/"
+			for _, ex := range excludes {
+				if ex != "" && strings.HasPrefix(relDir, ex) {
+					return filepath.SkipDir
+				}
+			}
+			hasNestedExclude := slices.ContainsFunc(excludes, func(ex string) bool {
+				return ex != "" && strings.HasPrefix(ex, relDir)
+			})
+			if !hasNestedExclude && w.tryCloneDir(p, relSlash) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		var knownSize int64 = -1
 		if d.Type()&os.ModeSymlink != 0 {
 			if ti, serr := os.Stat(p); serr != nil || ti.IsDir() {
 				return nil
+			} else {
+				knownSize = ti.Size()
 			}
+		} else if info, ierr := d.Info(); ierr == nil {
+			knownSize = info.Size()
 		}
 		rel, err := filepath.Rel(srcDir, p)
 		if err != nil {
@@ -237,7 +277,7 @@ func (w *Writer) CopyStatic(srcDir string, excludes []string) error {
 		sem <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			if cerr := w.copyFile(p, rel); cerr != nil {
+			if cerr := w.copyFileSized(p, rel, knownSize); cerr != nil {
 				mu.Lock()
 				firstErr = cmp.Or(firstErr, cerr)
 				mu.Unlock()
@@ -250,14 +290,43 @@ func (w *Writer) CopyStatic(srcDir string, excludes []string) error {
 	return cmp.Or(w.recordFail(walkErr), firstErr)
 }
 
-func (w *Writer) copyFile(src, relPath string) error {
-	return w.withPathLock(relPath, func(dst string) error {
-		info, err := os.Stat(src)
-		if err != nil {
-			return w.recordFail(fmt.Errorf("stat %s: %w", src, err))
+func (w *Writer) tryCloneDir(src, relPath string) bool {
+	if openNoFollowFlag == 0 {
+		return false
+	}
+	var cloned bool
+	_ = w.withPathLock(relPath, func(dst string) error {
+		if w.ioSem != nil {
+			w.ioSem <- struct{}{}
+			defer func() { <-w.ioSem }()
 		}
-		return w.emitFile(dst, info.Size(), func(t string) error {
-			return retryPermission(t, func() error { return copyTo(src, t, os.O_WRONLY|os.O_CREATE|os.O_TRUNC) })
+		if err := w.ensureDir(filepath.Dir(dst)); err != nil {
+			return err
+		}
+		if err := cloneFile(src, dst); err == nil {
+			w.dirs.Store(dst, struct{}{})
+			cloned = true
+		}
+		return nil
+	})
+	return cloned
+}
+
+func (w *Writer) copyFile(src, relPath string) error {
+	return w.copyFileSized(src, relPath, -1)
+}
+
+func (w *Writer) copyFileSized(src, relPath string, size int64) error {
+	return w.withPathLock(relPath, func(dst string) error {
+		if size < 0 {
+			info, err := os.Stat(src)
+			if err != nil {
+				return w.recordFail(fmt.Errorf("stat %s: %w", src, err))
+			}
+			size = info.Size()
+		}
+		return w.emitFile(dst, size, func(t string) error {
+			return retryPermission(t, func() error { return copyTo(src, t, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|openNoFollowFlag) })
 		})
 	})
 }
@@ -272,14 +341,19 @@ func (w *Writer) ensureDir(dir string) error {
 		}
 	}
 	w.dirs.Store(dir, struct{}{})
+	if absDir := dir; filepath.IsAbs(absDir) {
+		w.verifiedDirs.Store(absDir, struct{}{})
+	} else if w.absPub != "" {
+		if a, err := filepath.Abs(dir); err == nil {
+			w.verifiedDirs.Store(a, struct{}{})
+		}
+	}
 	return nil
 }
 
 func (w *Writer) recordFail(err error) error {
 	if err != nil {
-		w.mu.Lock()
-		w.failures++
-		w.mu.Unlock()
+		w.failures.Add(1)
 	}
 	return err
 }

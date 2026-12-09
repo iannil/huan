@@ -26,15 +26,18 @@ import (
 	"github.com/iannil/huan/internal/shortcode"
 	tmpl "github.com/iannil/huan/internal/template"
 	"github.com/iannil/huan/internal/theme"
+	pkgplugin "github.com/iannil/huan/pkg/plugin"
 )
 
 const (
-	persistentMagic      = "HUANIS08"
+	persistentMagic      = "HUANIS09"
 	persistentFileName   = "incstate.bin"
 	persistentRacyNS     = 2_000_000_000
 	maxPersistentChanged = 16
 	pageMetaBytes        = 80
+)
 
+const (
 	pfHasSearch uint8 = 1 << iota
 	pfListBodyMetrics
 	pfHasStatic
@@ -43,7 +46,8 @@ const (
 type (
 	fileStamp struct {
 		Rel         string
-		Size, ModNS int64 // Size == -1 marks a directory entry
+		Size, ModNS int64    // Size == -1 marks a directory entry
+		Hash        [16]byte `json:",omitempty"`
 	}
 	pageMeta struct {
 		Size, ModNS               int64
@@ -55,14 +59,15 @@ type (
 		Hash [16]byte
 	}
 	persistentMeta struct {
-		Header                      snapshot.Header
-		BuildStartNS, OutputRootMod int64
-		Flags                       uint8
-		BaseURL                     string
-		Langs                       []string                   `json:",omitempty"`
-		AvailTrans                  map[string]map[string]bool `json:",omitempty"`
-		Watch, ContentDirs          []fileStamp
-		Statics                     []persistedStatic
+		Header                                      snapshot.Header
+		BuildStartNS, OutputRootMod, NextTransition int64
+		Flags                                       uint8
+		BaseURL                                     string
+		Langs                                       []string                   `json:",omitempty"`
+		AbsentDeps                                  []string                   `json:",omitempty"`
+		AvailTrans                                  map[string]map[string]bool `json:",omitempty"`
+		Watch, ContentDirs                          []fileStamp
+		Statics                                     []persistedStatic
 	}
 	persistentState struct {
 		persistentMeta
@@ -110,21 +115,80 @@ func langStateFile(code string) string {
 	return "incstate-" + cmp.Or(safe, "default") + ".bin"
 }
 
+type sharedStaticScan struct {
+	watchDirs []fileStamp
+	files     []fileStamp
+	hashes    [][16]byte
+	valid     []bool
+}
+
+func scanSharedStatics(srcAbs string, racyCutoff int64, workers int, preDirs, preFiles []fileStamp) *sharedStaticScan {
+	staticAbs := filepath.Join(srcAbs, "static")
+	watchDirs, files := preDirs, preFiles
+	if len(watchDirs) == 0 && len(files) == 0 {
+		walkStamps(srcAbs, staticAbs, &watchDirs, nil, false)
+		if len(watchDirs) == 0 {
+			return &sharedStaticScan{}
+		}
+		walkStamps(staticAbs, staticAbs, nil, &files, false)
+	}
+	if len(watchDirs) == 0 {
+		return &sharedStaticScan{}
+	}
+	hashes := make([][16]byte, len(files))
+	valid := make([]bool, len(files))
+	runWorkers(len(files), min(max(workers, 1), 8), func(i int) {
+		sf := files[i]
+		// Untouched static assets (ModNS < racyCutoff) never need their content
+		// hashed during full build: scanModified only hashes them if Size or
+		// ModNS changes later, in which case zero hash safely triggers copy.
+		if sf.ModNS < racyCutoff {
+			valid[i] = true
+			return
+		}
+		if _, _, h, ok := readRegularAndHash(filepath.Join(staticAbs, filepath.FromSlash(sf.Rel))); ok {
+			hashes[i], valid[i] = h, true
+		}
+	})
+	return &sharedStaticScan{watchDirs: watchDirs, files: files, hashes: hashes, valid: valid}
+}
+
 func saveMultiLangPersistentState(opts Options, masterCfg *config.Config, specs []languageSpec, snapDir string, hdr snapshot.Header) error {
 	if snapDir == "" || persistentEligible(opts, masterCfg) != "" {
 		return nil
 	}
 	langs := make([]string, 0, len(specs))
+	var racyCutoff int64
+	var preDirs, preFiles []fileStamp
 	for i := range specs {
 		p := specs[i].pipe
 		if p == nil || p.result.Errors > 0 || p.writer.Failures() > 0 {
 			return nil
 		}
-		p.opts.OutputDir = langOutputDir(opts.OutputDir, specs[i].isDefault, specs[i].urlPrefix)
-		if err := savePersistentStateFile(p, filepath.Join(snapDir, langStateFile(specs[i].code)), hdr); err != nil {
-			return err
+		if p.inputs != nil && len(preDirs) == 0 {
+			preDirs, preFiles = p.inputs.staticDirs, p.inputs.staticFiles
+		}
+		if c := p.now.UnixNano() - persistentRacyNS; racyCutoff == 0 || c < racyCutoff {
+			racyCutoff = c
 		}
 		langs = append(langs, specs[i].code)
+	}
+	shared := scanSharedStatics(canonicalAbs(opts.SourceDir), racyCutoff, runtime.GOMAXPROCS(0), preDirs, preFiles)
+	errs := make([]error, len(specs))
+	var wg sync.WaitGroup
+	for i := range specs {
+		p := specs[i].pipe
+		p.opts.OutputDir = langOutputDir(opts.OutputDir, specs[i].isDefault, specs[i].urlPrefix)
+		lp := filepath.Join(snapDir, langStateFile(specs[i].code))
+		wg.Go(func() {
+			errs[i] = savePersistentStateFileWithStatics(p, lp, hdr, shared)
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
 	}
 	return writePersistentState(filepath.Join(snapDir, persistentFileName), &persistentState{
 		persistentMeta: persistentMeta{Header: hdr, BaseURL: masterCfg.BaseURL, Langs: langs},
@@ -135,10 +199,14 @@ func savePersistentState(p *pipeline, snapDir string, hdr snapshot.Header) error
 	if p == nil || snapDir == "" || p.cfg == nil || p.cfg.IsMultiLanguage() {
 		return nil
 	}
-	return savePersistentStateFile(p, filepath.Join(snapDir, persistentFileName), hdr)
+	return savePersistentStateFileWithStatics(p, filepath.Join(snapDir, persistentFileName), hdr, nil)
 }
 
 func savePersistentStateFile(p *pipeline, statePath string, hdr snapshot.Header) error {
+	return savePersistentStateFileWithStatics(p, statePath, hdr, nil)
+}
+
+func savePersistentStateFileWithStatics(p *pipeline, statePath string, hdr snapshot.Header, shared *sharedStaticScan) error {
 	if p == nil || statePath == "" || p.result.Errors > 0 || p.writer.Failures() > 0 || persistentEligible(p.opts, p.cfg) != "" {
 		return nil
 	}
@@ -160,64 +228,124 @@ func savePersistentStateFile(p *pipeline, statePath string, hdr snapshot.Header)
 	if listBody {
 		st.Flags |= pfListBodyMetrics
 	}
-	if fi, err := os.Stat(filepath.Join(srcAbs, "huan.yaml")); err == nil && fi.Mode().IsRegular() {
-		st.Watch = append(st.Watch, fileStamp{"huan.yaml", fi.Size(), fi.ModTime().UnixNano()})
+	if fi, _, h, ok := readRegularAndHash(filepath.Join(srcAbs, "huan.yaml")); ok {
+		st.Watch = append(st.Watch, fileStamp{"huan.yaml", fi.Size(), fi.ModTime().UnixNano(), h})
+	} else {
+		st.AbsentDeps = append(st.AbsentDeps, "huan.yaml")
 	}
 	depRoots := []string{"layouts", "i18n", "data"}
 	if themeName != "" {
-		depRoots = append(depRoots, filepath.Join("themes", themeName, "layouts"), filepath.Join("themes", themeName, "i18n"))
+		depRoots = append(depRoots,
+			filepath.Join("themes", themeName, "layouts"),
+			filepath.Join("themes", themeName, "i18n"),
+			filepath.Join("themes", themeName, "static"),
+		)
 	}
 	for _, sub := range depRoots {
-		walkStamps(srcAbs, filepath.Join(srcAbs, sub), &st.Watch, &st.Watch)
-	}
-	contentAbs, staticAbs := filepath.Join(srcAbs, "content"), filepath.Join(srcAbs, "static")
-	walkStamps(contentAbs, contentAbs, &st.ContentDirs, nil)
-	for _, pg := range p.site.Pages {
-		if pg.FilePath == "" {
+		full := filepath.Join(srcAbs, sub)
+		if !fileStatOK(full) {
+			st.AbsentDeps = append(st.AbsentDeps, filepath.ToSlash(sub))
 			continue
 		}
-		fi, _, rawHash, ok := readRegularAndHash(pg.FilePath)
-		rel, err := filepath.Rel(contentAbs, canonicalAbs(pg.FilePath))
-		if !ok || err != nil {
-			continue
+		walkStamps(srcAbs, full, &st.Watch, &st.Watch, true)
+	}
+	contentAbs := filepath.Join(srcAbs, "content")
+	walkStamps(contentAbs, contentAbs, &st.ContentDirs, nil, false)
+	type pageEntry struct {
+		ok   bool
+		meta pageMeta
+		strs [4]string
+		next int64
+	}
+	rawContentDir := filepath.Join(p.opts.SourceDir, "content")
+	entries := make([]pageEntry, len(p.site.Pages))
+	runWorkers(len(p.site.Pages), min(p.workerCount(), 8), func(i int) {
+		pg := p.site.Pages[i]
+		if pg.FilePath == "" {
+			return
+		}
+		var nextNS int64
+		if !p.opts.IncludeFuture && !pg.PublishDateParsed.IsZero() && pg.PublishDateParsed.After(p.now) {
+			nextNS = pg.PublishDateParsed.UnixNano()
+		}
+		if !p.opts.IncludeExpired && !pg.ExpiryDateParsed.IsZero() && !pg.ExpiryDateParsed.Before(p.now) {
+			if exp := pg.ExpiryDateParsed.UnixNano(); nextNS == 0 || exp < nextNS {
+				nextNS = exp
+			}
+		}
+		fi, err := os.Lstat(pg.FilePath)
+		if err != nil || !fi.Mode().IsRegular() {
+			return
+		}
+		var rawHash [16]byte
+		if pg.RawFileBytes != nil && fi.Size() == int64(len(pg.RawFileBytes)) {
+			rawHash = hash128(pg.RawFileBytes)
+		} else {
+			data, rerr := os.ReadFile(pg.FilePath)
+			if rerr != nil {
+				return
+			}
+			rawHash = hash128(data)
+		}
+		rel, err := filepath.Rel(rawContentDir, pg.FilePath)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			rel, err = filepath.Rel(contentAbs, canonicalAbs(pg.FilePath))
+		}
+		if err != nil {
+			return
 		}
 		tm := ResolveTemplateName(p.tmpls, pg)
 		if pg.Kind != "page" || tmplDeps[tm] != depNone {
 			tm = ""
 		}
-		st.PageMeta = append(st.PageMeta, pageMeta{
-			fi.Size(), fi.ModTime().UnixNano(), rawHash, pageTopoHash(pg),
-			hash128([]byte(pg.Summary)), hash128([]byte(pg.Plain)),
-		})
-		st.PageStrs = append(st.PageStrs, filepath.ToSlash(rel), pg.URL, pg.Section, tm)
+		entries[i] = pageEntry{
+			ok: true,
+			meta: pageMeta{
+				fi.Size(), fi.ModTime().UnixNano(), rawHash, pageTopoHash(pg),
+				hash128([]byte(pg.Summary)), hash128([]byte(pg.Plain)),
+			},
+			strs: [4]string{filepath.ToSlash(rel), pg.URL, pg.Section, tm},
+			next: nextNS,
+		}
+	})
+	st.PageMeta = make([]pageMeta, 0, len(entries))
+	st.PageStrs = make([]string, 0, len(entries)*4)
+	for i := range entries {
+		if !entries[i].ok {
+			continue
+		}
+		if n := entries[i].next; n > 0 && (st.NextTransition == 0 || n < st.NextTransition) {
+			st.NextTransition = n
+		}
+		st.PageMeta = append(st.PageMeta, entries[i].meta)
+		st.PageStrs = append(st.PageStrs, entries[i].strs[0], entries[i].strs[1], entries[i].strs[2], entries[i].strs[3])
 	}
-	beforeStatic := len(st.Watch)
-	walkStamps(srcAbs, staticAbs, &st.Watch, nil)
-	if len(st.Watch) > beforeStatic {
+	if shared == nil {
+		shared = scanSharedStatics(srcAbs, p.now.UnixNano()-persistentRacyNS, p.workerCount(), nil, nil)
+	}
+	if len(shared.watchDirs) > 0 {
+		st.Watch = append(st.Watch, shared.watchDirs...)
 		st.Flags |= pfHasStatic
-		var staticFiles []fileStamp
-		walkStamps(staticAbs, staticAbs, nil, &staticFiles)
 		excludes := append([]string{}, p.opts.StaticExclude...)
 		rootPrefix := ""
 		if p.opts.StaticRoot != "" {
 			rootPrefix = strings.Trim(filepath.ToSlash(p.opts.StaticRoot), "/") + "/"
 			excludes = append(excludes, rootPrefix)
 		}
-		byDest := make(map[string]persistedStatic, len(staticFiles))
-		for _, sf := range staticFiles {
-			if slices.ContainsFunc(excludes, func(ex string) bool { return ex != "" && strings.HasPrefix(sf.Rel, ex) }) {
+		byDest := make(map[string]persistedStatic, len(shared.files))
+		for i, sf := range shared.files {
+			if !shared.valid[i] || slices.ContainsFunc(excludes, func(ex string) bool { return ex != "" && strings.HasPrefix(sf.Rel, ex) }) {
 				continue
 			}
-			if _, _, h, ok := readRegularAndHash(filepath.Join(staticAbs, filepath.FromSlash(sf.Rel))); ok {
-				byDest[sf.Rel] = persistedStatic{fileStamp: sf, Hash: h}
-			}
+			byDest[sf.Rel] = persistedStatic{fileStamp: sf, Hash: shared.hashes[i]}
 		}
 		if rootPrefix != "" {
-			for _, sf := range staticFiles {
+			for i, sf := range shared.files {
+				if !shared.valid[i] {
+					continue
+				}
 				if dest, ok := strings.CutPrefix(sf.Rel, rootPrefix); ok && dest != "" {
-					if _, _, h, ok := readRegularAndHash(filepath.Join(staticAbs, filepath.FromSlash(sf.Rel))); ok {
-						byDest[dest] = persistedStatic{fileStamp: sf, Dest: dest, Hash: h}
-					}
+					byDest[dest] = persistedStatic{fileStamp: sf, Dest: dest, Hash: shared.hashes[i]}
 				}
 			}
 		}
@@ -230,7 +358,7 @@ func savePersistentStateFile(p *pipeline, statePath string, hdr snapshot.Header)
 	return writePersistentState(statePath, st)
 }
 
-func walkStamps(baseAbs, dirAbs string, dirs, files *[]fileStamp) {
+func walkStamps(baseAbs, dirAbs string, dirs, files *[]fileStamp, hashFiles bool) {
 	_ = filepath.WalkDir(dirAbs, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || (d.IsDir() && dirs == nil) || (!d.IsDir() && files == nil) {
 			return nil
@@ -241,9 +369,15 @@ func walkStamps(baseAbs, dirAbs string, dirs, files *[]fileStamp) {
 			return nil
 		}
 		if d.IsDir() {
-			*dirs = append(*dirs, fileStamp{filepath.ToSlash(rel), -1, fi.ModTime().UnixNano()})
+			*dirs = append(*dirs, fileStamp{Rel: filepath.ToSlash(rel), Size: -1, ModNS: fi.ModTime().UnixNano()})
 		} else if fi.Mode().IsRegular() {
-			*files = append(*files, fileStamp{filepath.ToSlash(rel), fi.Size(), fi.ModTime().UnixNano()})
+			var h [16]byte
+			if hashFiles {
+				if data, derr := os.ReadFile(path); derr == nil {
+					h = hash128(data)
+				}
+			}
+			*files = append(*files, fileStamp{Rel: filepath.ToSlash(rel), Size: fi.Size(), ModNS: fi.ModTime().UnixNano(), Hash: h})
 		}
 		return nil
 	})
@@ -343,6 +477,9 @@ func TryPersistentIncremental(opts Options, snapDir string, hdr snapshot.Header)
 	// Phase 1: read-only validation and staging across all languages before any output write.
 	totalChanges := 0
 	for i, t := range targets {
+		if t.st.NextTransition > 0 && start.UnixNano() >= t.st.NextTransition {
+			return fallback("publish_window_crossed")
+		}
 		if outInfo, err := os.Stat(t.opts.OutputDir); err != nil || !outInfo.IsDir() || outInfo.ModTime().UnixNano() != t.st.OutputRootMod {
 			return fallback("output_changed")
 		}
@@ -384,7 +521,7 @@ func stagePersistentLang(t *stagedLang, contentAbs, staticAbs string) (string, e
 	st, cfg := t.st, t.cfg
 	racyCutoff := st.BuildStartNS - persistentRacyNS
 	changedPages, missingPage := scanModified(contentAbs, len(st.PageMeta), func(i int) fileStamp {
-		return fileStamp{st.PageStrs[i*4], st.PageMeta[i].Size, st.PageMeta[i].ModNS}
+		return fileStamp{Rel: st.PageStrs[i*4], Size: st.PageMeta[i].Size, ModNS: st.PageMeta[i].ModNS}
 	}, racyCutoff)
 	changedStatics, missingStatic := scanModified(staticAbs, len(st.Statics), func(i int) fileStamp { return st.Statics[i].fileStamp }, racyCutoff)
 	if missingPage || missingStatic || len(changedPages) > maxPersistentChanged {
@@ -396,6 +533,15 @@ func stagePersistentLang(t *stagedLang, contentAbs, staticAbs string) (string, e
 			staticDest[cmp.Or(sf.Dest, sf.Rel)] = true
 		}
 		scReg, md := shortcode.NewRegistry(), markdown.NewRenderer(&cfg.Markup)
+		if t.opts.ThemeManager != nil {
+			if sp, ok := t.opts.ThemeManager.Active().(theme.ShortcodeProvider); ok {
+				for name, h := range sp.Shortcodes() {
+					scReg.Register(name, func(ctx *shortcode.Context) (string, error) {
+						return h(pkgplugin.ShortcodeContext{Params: ctx.Params, Inner: ctx.Inner})
+					})
+				}
+			}
+		}
 		for _, idx := range changedPages {
 			pm, ps := &st.PageMeta[idx], st.PageStrs[idx*4:idx*4+4]
 			abs := filepath.Join(contentAbs, filepath.FromSlash(ps[0]))
@@ -529,7 +675,7 @@ func patchSectionAPIFile(path string, pg *content.Page, cfg *config.Config) ([]b
 	if err != nil || jerr != nil {
 		return nil, false
 	}
-	idx := bytes.Index(data, append([]byte(`    "url": `), urlJSON...))
+	idx := bytes.Index(data, append([]byte("\n    \"url\": "), urlJSON...))
 	if idx < 0 {
 		return nil, false
 	}
@@ -551,14 +697,28 @@ func joinRel(root, rel string) string {
 }
 
 func verifyWatchAndContentDirs(srcAbs, contentAbs string, st *persistentState, knownFiles map[string]bool) bool {
+	for _, rel := range st.AbsentDeps {
+		if fileStatOK(joinRel(srcAbs, rel)) {
+			return false
+		}
+	}
+	racyCutoff := st.BuildStartNS - persistentRacyNS
 	for _, w := range st.Watch {
 		p := joinRel(srcAbs, w.Rel)
 		if w.Size < 0 {
 			if fi, err := os.Stat(p); err != nil || !fi.IsDir() || fi.ModTime().UnixNano() != w.ModNS {
 				return false
 			}
-		} else if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() || fi.Size() != w.Size || fi.ModTime().UnixNano() != w.ModNS {
-			return false
+		} else {
+			fi, err := os.Lstat(p)
+			if err != nil || !fi.Mode().IsRegular() || fi.Size() != w.Size || fi.ModTime().UnixNano() != w.ModNS {
+				return false
+			}
+			if fi.ModTime().UnixNano() >= racyCutoff {
+				if data, rerr := os.ReadFile(p); rerr != nil || hash128(data) != w.Hash {
+					return false
+				}
+			}
 		}
 	}
 	var dirty []string

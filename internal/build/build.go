@@ -14,6 +14,7 @@ import (
 	"github.com/iannil/huan/internal/config"
 	"github.com/iannil/huan/internal/content"
 	"github.com/iannil/huan/internal/plugin"
+	tmpl "github.com/iannil/huan/internal/template"
 	"github.com/iannil/huan/internal/theme"
 )
 
@@ -96,8 +97,21 @@ func runBuildPipeline(opts Options, inputs *buildInputs) (*pipeline, error) {
 		return nil, err
 	}
 	p.measureVoid("contexts", p.buildContexts)
-	p.measureVoid("pages render + write", p.renderPages)
-	p.measureVoid("feeds + specials", p.renderFeedsAndSpecials)
+	var renderWg sync.WaitGroup
+	var searchHomeCtx, pageHomeCtx *tmpl.Context
+	if hc := FindHomeContext(p.lookup, p.site); hc != nil {
+		cp1 := *hc
+		cp1.Scratch = tmpl.NewScratch()
+		searchHomeCtx = &cp1
+		cp2 := *hc
+		cp2.Scratch = tmpl.NewScratch()
+		pageHomeCtx = &cp2
+	}
+	renderWg.Go(func() { p.measureVoid("pages render + write", p.renderPages) })
+	renderWg.Go(func() {
+		p.measureVoid("feeds + specials", func() { p.renderFeedsAndSpecialsWith(pageHomeCtx, searchHomeCtx) })
+	})
+	renderWg.Wait()
 	if err := opts.Timings.Measure(p.timingScope, "static + finalize", p.copyStaticAndFinalize); err != nil {
 		return p, err
 	}
@@ -121,7 +135,9 @@ func runBuildPipeline(opts Options, inputs *buildInputs) (*pipeline, error) {
 		opts.Engine.capturePipeline(p)
 	}
 	if opts.PersistentSnapDir != "" && opts.PersistentHeader != nil {
-		_ = savePersistentState(p, opts.PersistentSnapDir, *opts.PersistentHeader)
+		_ = opts.Timings.Measure(p.timingScope, "save persistent state", func() error {
+			return savePersistentState(p, opts.PersistentSnapDir, *opts.PersistentHeader)
+		})
 	}
 	return p, nil
 }

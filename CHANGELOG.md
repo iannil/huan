@@ -2,6 +2,22 @@
 
 All notable changes to `huan` are documented in this file.
 
+## v0.15.2 (2026-12-09)
+
+### Highlights
+
+- **Cold Full-Build Optimization (`zhurongshuo` 1.723s → 1.18–1.21s; 2,500-page CLI 568ms → 299–309ms)**:
+  - **Packed Single-File Markdown Disk Cache (`HMP1`)**: Replaced per-page `gob` + `CreateTemp`/`Rename` disk writes in CLI `huan build` with `NewPackedMarkdownCache` (1 read on startup, 0 disk syscalls during Markdown rendering, 1 atomic pack flush on `Close()`) and a zero-reflection binary codec (`HMC1`) for per-file persistent caches. Warm `--full` Markdown stage sped up **28.7x** (`64.6 ms → 2.25 ms`).
+  - **Cached `executableHash`**: Avoids re-hashing the entire CLI binary on every invocation when `(size, mtime)` is unchanged (`14–24 ms → 0.11 ms`), dropping end-to-end Stage-3 CLI no-op latency to **~1.94 ms** (2,500 pages) / **~11.3 ms** (`zhurongshuo` stage3-noop).
+  - **APFS Directory `clonefile(2)` & Bounded I/O Concurrency**: Added directory-level `clonefile` fast-path and excluded-dir `filepath.SkipDir` in `output.Writer.CopyStatic` (`zhurongshuo` static copy **6.0x–6.7x faster**: `291 ms → 44 ms`), decoupled CPU rendering from shared process-wide `globalIOSem`, switched to kernel `O_NOFOLLOW` symlink rejection, and moved writer stats to atomics.
+  - **Shared Chroma Formatter & Markdown Fast-Paths**: Reused a single concurrency-safe `chromahtml.Formatter` and cached coalesced lexers across code blocks (-33.7% allocations on 2,500-page cold build), with literal fast-path guards for heading IDs, inline code, and emojis.
+  - **Overlapped Pipeline & Parallel Persistent State**: Overlapped `renderPages` and `renderFeedsAndSpecials` (with parallel sub-feeds and race-free pre-snapshotted home contexts), parallelized `loadBuildInputsWithCache`, `checkStaticParity`, and `saveMultiLangPersistentState` (`186 ms → 28 ms`, **6.6x faster**), and reused `RawFileBytes` to eliminate duplicate `.md` reads in `MarkdownMirror` and persistent state hashing.
+- **Stage-3 Persistent Incremental Invariant Fixes (`HUANIS09`) & Property Tests**:
+  - Fixed 6 Stage-3 invariant counterexamples: racy-mtime hash verification on `st.Watch` files (`huan.yaml`/`layouts/`/`data/`/`i18n/`), `AbsentDeps` tracking for newly created dependency directories, `themes/<name>/static` watching, line-anchored `"url": ` matching in `patchSectionAPIFile`, theme `ShortcodeProvider` registration in `stagePersistentLang`, and `NextTransition` fallback when `publishDate`/`expiryDate` crosses `now`.
+  - Added 5 new `TestProp_R3_*` suites in `internal/build/round3_prop_test.go` (covering `c5a31b7` low-water eviction, `HMC1`/`HMP1` codecs, Stage-3 fixes, and shared Chroma determinism).
+- **Stage-3 CLI Incremental & 50% Core Consolidation** (carried from `0c61cf5` / `c5a31b7`):
+  - Persistent cross-process CLI incremental engine (`internal/build/persistent_inc.go`) achieving **136x–317x** speedup on 2,500-page benchmarks, 50%+ core code consolidation vs `v0.14.0`, 30+ Round-2 invariant fixes, and 24 `TestProp_R2_*` suites.
+
 ## v0.15.0 (2026-12-08)
 
 ### Highlights

@@ -444,14 +444,38 @@ func (p *pipeline) checkReferencedAssets() error {
 }
 
 func (p *pipeline) checkStaticParity() error {
-	expected, err := expectedStaticFiles(p.opts.SourceDir, p.opts.StaticRoot, p.opts.StaticExclude)
-	if err != nil {
-		return err
+	var expected []string
+	if p.inputs != nil && len(p.inputs.staticFiles) > 0 {
+		rootPrefix := ""
+		if p.opts.StaticRoot != "" {
+			rootPrefix = strings.Trim(p.opts.StaticRoot, "/") + "/"
+		}
+		expected = make([]string, 0, len(p.inputs.staticFiles))
+		for _, sf := range p.inputs.staticFiles {
+			rel := sf.Rel
+			if rootPrefix != "" && strings.HasPrefix(rel, rootPrefix) {
+				expected = append(expected, strings.TrimPrefix(rel, rootPrefix))
+			} else if !slices.ContainsFunc(p.opts.StaticExclude, func(ex string) bool { return ex != "" && strings.HasPrefix(rel, ex) }) {
+				expected = append(expected, rel)
+			}
+		}
+	} else {
+		var err error
+		expected, err = expectedStaticFiles(p.opts.SourceDir, p.opts.StaticRoot, p.opts.StaticExclude)
+		if err != nil {
+			return err
+		}
 	}
+	missFlags := make([]bool, len(expected))
+	runWorkers(len(expected), min(p.workerCount(), 8), func(i int) {
+		if !p.outputHasFile(expected[i]) {
+			missFlags[i] = true
+		}
+	})
 	var missing []string
-	for _, rel := range expected {
-		if !p.outputHasFile(rel) {
-			missing = append(missing, rel)
+	for i, m := range missFlags {
+		if m {
+			missing = append(missing, expected[i])
 		}
 	}
 	p.result.MissingStatic = len(missing)

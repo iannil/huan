@@ -50,6 +50,28 @@ var (
 		if err != nil {
 			return "", err
 		}
+		if fi, serr := os.Stat(p); serr == nil {
+			key := fmt.Sprintf("huan-exehash-%x.json", sha256.Sum256([]byte(p)))
+			cachePath := filepath.Join(os.TempDir(), key)
+			var cached struct {
+				Size  int64  `json:"size"`
+				ModNS int64  `json:"mod"`
+				Hash  string `json:"hash"`
+			}
+			if raw, rerr := os.ReadFile(cachePath); rerr == nil && json.Unmarshal(raw, &cached) == nil &&
+				cached.Size == fi.Size() && cached.ModNS == fi.ModTime().UnixNano() && len(cached.Hash) == 64 {
+				return cached.Hash, nil
+			}
+			h, herr := release.SHA256File(p)
+			if herr != nil {
+				return "", herr
+			}
+			cached.Size, cached.ModNS, cached.Hash = fi.Size(), fi.ModTime().UnixNano(), h
+			if out, merr := json.Marshal(cached); merr == nil {
+				_ = os.WriteFile(cachePath, out, 0o600)
+			}
+			return h, nil
+		}
 		return release.SHA256File(p)
 	})
 )
@@ -221,7 +243,7 @@ func commandMarkdownCache(cmd *cobra.Command, timings *build.Timings) *build.Mar
 		if dir := commandCacheDir(cmd); dir != "" {
 			hash, err := executableHash()
 			if err == nil {
-				cache, err = build.NewPersistentMarkdownCache(devMarkdownCacheBytes, dir, "markdown-v1-"+hash, markdownDiskCacheBytes)
+				cache, err = build.NewPackedMarkdownCache(devMarkdownCacheBytes, dir, "markdown-v1-"+hash, markdownDiskCacheBytes)
 			}
 			if err != nil {
 				fmt.Fprintf(cmd.ErrOrStderr(), "huan: cache unavailable, using memory: %v\n", err)
@@ -234,7 +256,7 @@ func commandMarkdownCache(cmd *cobra.Command, timings *build.Timings) *build.Mar
 }
 func pruneCommandCache(cmd *cobra.Command, cache *build.MarkdownCache, timings *build.Timings) {
 	_ = timings.Measure("cli", "markdown cache maintenance", func() error {
-		if err := cache.PruneDisk(); err != nil {
+		if err := cache.PruneDiskIfNeeded(); err != nil {
 			fmt.Fprintf(cmd.ErrOrStderr(), "huan: cache maintenance: %v\n", err)
 		}
 		return nil

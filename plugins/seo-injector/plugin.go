@@ -219,8 +219,8 @@ func (p *SEOInjector) processAll(ctx context.Context, outputDir string) ([]strin
 // outputDir, and ctx.Err() when ctx was cancelled before all files were
 // started.
 func (p *SEOInjector) processFiles(ctx context.Context, outputDir string, files []string) ([]string, error) {
-	// Files are independent read-modify-write units; process concurrently.
-	maxWorkers := runtime.GOMAXPROCS(0)
+	// Files are independent read-modify-write units; cap concurrency to avoid APFS lock thrashing.
+	maxWorkers := min(max(runtime.GOMAXPROCS(0), 1), 6)
 	sem := make(chan struct{}, maxWorkers)
 	var wg sync.WaitGroup
 	var mu sync.Mutex

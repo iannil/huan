@@ -53,6 +53,7 @@ type Page struct {
 	Sitemap       config.SitemapPageConfig `yaml:"sitemap"`
 
 	FilePath, RelPath, URL, Section, Kind, Language, Plain, RawContent string
+	RawFileBytes                                                       []byte
 	Content, Summary                                                   template.HTML
 	WordCount, ReadingTime, Weight                                     int
 	DateParsed, PublishDateParsed, ExpiryDateParsed, LastmodParsed     time.Time
@@ -203,7 +204,7 @@ func (c *ParseCache) put(key parseCacheKey, page *Page) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	stored := cloneParsedPage(page)
-	stored.FilePath, stored.RelPath, stored.Language = "", "", ""
+	stored.FilePath, stored.RelPath, stored.Language, stored.RawFileBytes = "", "", "", nil
 	size := int64(2048 + len(key.path))
 	for _, f := range []*string{
 		&stored.Title, &stored.Date, &stored.PublishDate, &stored.ExpiryDate, &stored.Lastmod,
@@ -381,9 +382,7 @@ func LoadDirWithCache(contentDir string, cache *ParseCache, observe func(path st
 					it.readErr = fmt.Errorf("read %s: %w", p, err)
 					continue
 				}
-				if observe != nil {
-					it.data = data
-				}
+				it.data = data
 				relPath, err := filepath.Rel(contentDir, p)
 				if err != nil {
 					it.err = fmt.Errorf("relpath %s: %w", p, err)
@@ -448,7 +447,7 @@ func LoadDirWithCache(contentDir string, cache *ParseCache, observe func(path st
 				cache.put(it.key, page)
 			}
 		}
-		page.RelPath, page.FilePath, page.Language = it.relPath, it.path, it.langCode
+		page.RelPath, page.FilePath, page.Language, page.RawFileBytes = it.relPath, it.path, it.langCode, it.data
 		pages = append(pages, page)
 	}
 	return pages, nil

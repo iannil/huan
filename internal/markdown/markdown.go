@@ -6,6 +6,7 @@ import (
 	gohtml "html"
 	"regexp"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/alecthomas/chroma/v2"
@@ -43,12 +44,17 @@ func (r *Renderer) Render(src string) (string, error) {
 	if err := r.gm.Convert([]byte(src), &buf); err != nil {
 		return "", err
 	}
-	s := rewriteHeadingIDs(buf.String())
-	s = inlineCodeRe.ReplaceAllStringFunc(s, func(m string) string {
-		i := strings.IndexByte(m, '>') + 1
-		return m[:i] + codeEntityReplacer.Replace(m[i:len(m)-7]) + "</code>"
-	})
-	if strings.Contains(s, ":") {
+	s := buf.String()
+	if strings.Contains(s, "<h") {
+		s = rewriteHeadingIDs(s)
+	}
+	if strings.Contains(s, "<code") {
+		s = inlineCodeRe.ReplaceAllStringFunc(s, func(m string) string {
+			i := strings.IndexByte(m, '>') + 1
+			return m[:i] + codeEntityReplacer.Replace(m[i:len(m)-7]) + "</code>"
+		})
+	}
+	if strings.Contains(s, ":white_check_mark:") || strings.Contains(s, ":warning:") || strings.Contains(s, ":x:") {
 		s = emojiOrCodeRe.ReplaceAllStringFunc(s, func(m string) string {
 			if rep, ok := hugoEmojiMap[m]; ok {
 				return rep
@@ -65,6 +71,46 @@ func (chromaCodeBlockRenderer) RegisterFuncs(reg renderer.NodeRendererFuncRegist
 	reg.Register(ast.KindFencedCodeBlock, renderFencedCodeBlock)
 }
 
+var (
+	monokaiStyle = func() *chroma.Style {
+		if s := styles.Get("monokai"); s != nil {
+			return s
+		}
+		return styles.Fallback
+	}()
+	sharedChromaFormatter = chromahtml.New(chromahtml.WithClasses(true), chromahtml.WithPreWrapper(noopPreWrapper{}))
+	coalescedLexers       sync.Map
+)
+
+type noopPreWrapper struct{}
+
+func (noopPreWrapper) Start(bool, string) string { return "" }
+func (noopPreWrapper) End(bool) string           { return "" }
+
+func coalescedLexer(lang, code string) (chroma.Lexer, string) {
+	if lang != "" {
+		if v, ok := coalescedLexers.Load(lang); ok {
+			if l, _ := v.(chroma.Lexer); l != nil {
+				return l, lang
+			}
+		} else if l := lexers.Get(lang); l != nil {
+			cl := chroma.Coalesce(l)
+			coalescedLexers.Store(lang, cl)
+			return cl, lang
+		} else {
+			coalescedLexers.Store(lang, nil)
+		}
+	}
+	l := lexers.Analyse(code)
+	if l == nil {
+		l = lexers.Fallback
+	}
+	if lang == "" {
+		lang = strings.ToLower(l.Config().Name)
+	}
+	return chroma.Coalesce(l), lang
+}
+
 func renderFencedCodeBlock(w util.BufWriter, source []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
 	if !entering {
 		return ast.WalkContinue, nil
@@ -77,39 +123,18 @@ func renderFencedCodeBlock(w util.BufWriter, source []byte, node ast.Node, enter
 		buf.Write(seg.Value(source))
 	}
 	code := buf.String()
-	var lexer chroma.Lexer
-	if lang != "" {
-		lexer = lexers.Get(lang)
-	}
-	if lexer == nil {
-		if lexer = lexers.Analyse(code); lexer == nil {
-			lexer = lexers.Fallback
-		}
-		if lang == "" {
-			lang = strings.ToLower(lexer.Config().Name)
-		}
-	}
-	style := styles.Get("monokai")
-	if style == nil {
-		style = styles.Fallback
-	}
-	iter, err := chroma.Coalesce(lexer).Tokenise(nil, code)
+	lexer, lang := coalescedLexer(lang, code)
+	iter, err := lexer.Tokenise(nil, code)
 	if err != nil {
 		w.WriteString(preStart(lang, "") + gohtml.EscapeString(code) + "</code></pre>")
 		return ast.WalkContinue, nil
 	}
-	w.WriteString(`<div class="highlight">`)
-	err = chromahtml.New(chromahtml.WithClasses(true), chromahtml.WithPreWrapper(hugoPreWrapper(lang))).Format(w, style, iter)
-	w.WriteString("</div>")
+	w.WriteString(`<div class="highlight">` + preStart(lang, ` class="chroma"`))
+	err = sharedChromaFormatter.Format(w, monokaiStyle, iter)
+	w.WriteString("</code></pre></div>")
 	return ast.WalkContinue, err
 }
 
-type hugoPreWrapper string
-
-func (lang hugoPreWrapper) Start(_ bool, styleAttr string) string {
-	return preStart(string(lang), modeClassRe.ReplaceAllString(styleAttr, ` class="chroma"`))
-}
-func (hugoPreWrapper) End(bool) string { return "</code></pre>" }
 func preStart(lang, styleAttr string) string {
 	if lang == "" {
 		return `<pre tabindex="0"` + styleAttr + `><code>`
@@ -119,7 +144,6 @@ func preStart(lang, styleAttr string) string {
 }
 
 var (
-	modeClassRe        = regexp.MustCompile(` class="chroma\s+\w+"`)
 	inlineCodeRe       = regexp.MustCompile(`(?s)<code[^>]*>.*?</code>`)
 	headingPattern     = regexp.MustCompile(`(?s)<(h[1-6])\s+id="([^"]+)">(.*?)</(h[1-6])>`)
 	htmlTagPattern     = regexp.MustCompile(`<[^>]+>`)
