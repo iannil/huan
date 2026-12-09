@@ -150,10 +150,9 @@ func (p *SEOInjector) processFile(filePath, outputDir string) error {
 	urlPath := "/" + strings.ReplaceAll(rel, string(filepath.Separator), "/")
 
 	// Own one string for parsing and injection; converting twice copies the
-	// whole document twice. Description text is extracted only when needed.
+	// whole document twice. Parse only <head> first to skip full-body parsing
+	// when all required SEO meta tags are already present.
 	src := string(data)
-	analysis := analyzeHTML(src)
-
 	opts := &InjectOptions{
 		DescriptionMaxLength: p.cfg.DescriptionMaxLength,
 		DefaultOGImage:       p.cfg.DefaultOGImage,
@@ -161,8 +160,12 @@ func (p *SEOInjector) processFile(filePath, outputDir string) error {
 		InjectTwitter:        p.cfg.InjectTwitter,
 		PageURL:              urlPath, // relative to site root; caller should prepend baseURL if needed
 		PageKind:             p.guessKind(rel),
-		PageTitle:            analysis.title,
 	}
+	analysis, done := analyzeHTMLFast(src, opts)
+	if done {
+		return nil
+	}
+	opts.PageTitle = analysis.title
 
 	result, err := injectHTML(src, opts, analysis)
 	if err != nil {

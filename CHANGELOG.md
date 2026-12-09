@@ -2,6 +2,15 @@
 
 All notable changes to `huan` are documented in this file.
 
+## v0.15.4 (2026-12-09)
+
+### Highlights
+
+- **Parallel Multi-Language Publish-Dir Replacement (`mergeStagedLanguageOutputsAsync`)**:
+  - Replaced synchronous single-threaded `os.RemoveAll(finalDir)` in `internal/build/multisite.go` with atomic `os.Rename(finalDir, trash)` + crash-safe rollback + 2-level fanned-out `removeDirParallel(trash, min(GOMAXPROCS, 12))` overlapped with `saveMultiLangPersistentState`.
+- **Head-Only Fast Path in `seo-injector`**:
+  - Added `analyzeHTMLFast` in `plugins/seo-injector` to parse only up to `</head>` first and return immediately when all required SEO meta tags are already present, avoiding full-body `html.Parse` on thousands of pages.
+
 ## v0.15.3 (2026-12-09)
 
 ### Highlights

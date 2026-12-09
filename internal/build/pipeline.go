@@ -420,20 +420,27 @@ func removeDirParallel(root string, workers int) {
 		_ = os.RemoveAll(root)
 		return
 	}
-	// Flatten one extra level if a single top-level dir (e.g. posts/) holds most files.
-	targets := make([]string, 0, len(entries))
-	for _, e := range entries {
-		sub := filepath.Join(root, e.Name())
-		if e.IsDir() {
-			if subEntries, serr := os.ReadDir(sub); serr == nil && len(subEntries) > 32 {
-				for _, se := range subEntries {
-					targets = append(targets, filepath.Join(sub, se.Name()))
-				}
-				continue
-			}
+	// Flatten up to 2 levels when subdirs hold many entries (e.g. posts/ and en/posts/).
+	var targets []string
+	var collect func(dir string, depth int)
+	collect = func(dir string, depth int) {
+		es, derr := os.ReadDir(dir)
+		if derr != nil {
+			targets = append(targets, dir)
+			return
 		}
-		targets = append(targets, sub)
+		for _, e := range es {
+			sub := filepath.Join(dir, e.Name())
+			if e.IsDir() && depth < 2 {
+				if subEs, serr := os.ReadDir(sub); serr == nil && (len(subEs) > 32 || (depth == 0 && len(subEs) > 2)) {
+					collect(sub, depth+1)
+					continue
+				}
+			}
+			targets = append(targets, sub)
+		}
 	}
+	collect(root, 0)
 	runWorkers(len(targets), workers, func(i int) { _ = os.RemoveAll(targets[i]) })
 	_ = os.RemoveAll(root)
 }

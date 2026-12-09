@@ -35,6 +35,45 @@ type htmlAnalysis struct {
 	body     *html.Node
 }
 
+// hasAllRequiredMeta reports whether every meta tag that opts might inject is
+// already present in existing. When true, injectHTML is guaranteed to be a no-op.
+func hasAllRequiredMeta(existing map[string]bool, opts *InjectOptions) bool {
+	if !existing["description"] {
+		return false
+	}
+	if opts.InjectOG {
+		if !existing["og:title"] || !existing["og:description"] || !existing["og:url"] || !existing["og:type"] {
+			return false
+		}
+		if opts.DefaultOGImage != "" && !existing["og:image"] {
+			return false
+		}
+	}
+	if opts.InjectTwitter {
+		if !existing["twitter:card"] || !existing["twitter:title"] || !existing["twitter:description"] {
+			return false
+		}
+	}
+	return true
+}
+
+// analyzeHTMLFast parses only up to </head> first; if all required meta tags are
+// already present in <head>, it avoids parsing the full HTML body.
+func analyzeHTMLFast(src string, opts *InjectOptions) (*htmlAnalysis, bool) {
+	headClose := strings.Index(src, "</head>")
+	if headClose < 0 {
+		headClose = strings.Index(src, "</HEAD>")
+	}
+	if headClose < 0 {
+		return nil, true // injectHTML requires </head>; nothing to inject
+	}
+	headAnalysis := analyzeHTML(src[:headClose+7])
+	if hasAllRequiredMeta(headAnalysis.existing, opts) {
+		return headAnalysis, true
+	}
+	return analyzeHTML(src), false
+}
+
 // analyzeHTML parses src once and collects meta tag identifiers (whole
 // document), the first non-empty <title> text, and the first <body> node.
 // Keeping html.Parse preserves its correction of malformed HTML and the

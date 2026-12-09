@@ -80,9 +80,11 @@ func buildMultiSite(opts Options, captureEngines bool) (*MultiSiteResult, *confi
 	}
 
 	result := &MultiSiteResult{}
+	var trashWg sync.WaitGroup
+	defer trashWg.Wait()
 	if opts.ParallelLanguages && len(specs) > 1 {
 		if err := opts.Timings.Measure("multi", "parallel language builds", func() error {
-			return buildLanguagesParallel(opts, masterCfg, specs, inputs)
+			return buildLanguagesParallel(opts, masterCfg, specs, inputs, &trashWg)
 		}); err != nil {
 			return result, nil, nil, nil, err
 		}
@@ -158,7 +160,7 @@ func makeLanguageSpec(opts Options, masterCfg *config.Config, entry config.Langu
 	return languageSpec{code: code, isDefault: isDefault, urlPrefix: urlPrefix, opts: langOpts}
 }
 
-func buildLanguagesParallel(opts Options, masterCfg *config.Config, specs []languageSpec, inputs *buildInputs) error {
+func buildLanguagesParallel(opts Options, masterCfg *config.Config, specs []languageSpec, inputs *buildInputs, trashWg *sync.WaitGroup) error {
 	stagingRoot, err := os.MkdirTemp(filepath.Dir(opts.OutputDir), ".huan-multi-*")
 	if err != nil {
 		return fmt.Errorf("create multi-language staging: %w", err)
@@ -188,31 +190,61 @@ func buildLanguagesParallel(opts Options, masterCfg *config.Config, specs []lang
 			return fmt.Errorf("build language %s: %w", specs[i].code, err)
 		}
 	}
-	return mergeStagedLanguageOutputs(opts.OutputDir, opts.SourceDir, masterCfg.ShouldCleanPublishDir(), specs)
+	return mergeStagedLanguageOutputsAsync(opts.OutputDir, opts.SourceDir, masterCfg.ShouldCleanPublishDir(), specs, trashWg)
 }
 
 func mergeStagedLanguageOutputs(finalDir, sourceDir string, cleanPublishDir bool, staged []languageSpec) error {
+	var wg sync.WaitGroup
+	err := mergeStagedLanguageOutputsAsync(finalDir, sourceDir, cleanPublishDir, staged, &wg)
+	wg.Wait()
+	return err
+}
+
+func mergeStagedLanguageOutputsAsync(finalDir, sourceDir string, cleanPublishDir bool, staged []languageSpec, trashWg *sync.WaitGroup) error {
+	var trash string
 	if cleanPublishDir && !sameDir(finalDir, sourceDir) {
-		if err := os.RemoveAll(finalDir); err != nil {
-			return fmt.Errorf("remove previous publish dir: %w", err)
+		if _, err := os.Stat(finalDir); err == nil {
+			cand := fmt.Sprintf("%s.trash-%d", strings.TrimRight(finalDir, string(filepath.Separator)), time.Now().UnixNano())
+			if rerr := os.Rename(finalDir, cand); rerr == nil {
+				trash = cand
+			} else if rerr := os.RemoveAll(finalDir); rerr != nil {
+				return fmt.Errorf("remove previous publish dir: %w", rerr)
+			}
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("stat previous publish dir: %w", err)
 		}
+	}
+	rollback := func(err error) error {
+		if trash != "" {
+			_ = os.RemoveAll(finalDir)
+			_ = os.Rename(trash, finalDir)
+		}
+		return err
 	}
 	defIdx := slices.IndexFunc(staged, func(s languageSpec) bool { return s.isDefault })
 	if defIdx < 0 {
-		return fmt.Errorf("merge staged outputs: missing default language")
+		return rollback(fmt.Errorf("merge staged outputs: missing default language"))
 	}
 	if err := promoteStagedDir(staged[defIdx].stagingDir, finalDir); err != nil {
-		return fmt.Errorf("merge language %s: %w", staged[defIdx].code, err)
+		return rollback(fmt.Errorf("merge language %s: %w", staged[defIdx].code, err))
 	}
 	for i, s := range staged {
 		if i == defIdx {
 			continue
 		}
 		if s.urlPrefix == "" {
-			return fmt.Errorf("language %s: non-default language needs baseURL prefix for parallel merge", s.code)
+			return rollback(fmt.Errorf("language %s: non-default language needs baseURL prefix for parallel merge", s.code))
 		}
 		if err := promoteStagedDir(s.stagingDir, filepath.Join(finalDir, filepath.FromSlash(s.urlPrefix))); err != nil {
-			return fmt.Errorf("merge language %s: %w", s.code, err)
+			return rollback(fmt.Errorf("merge language %s: %w", s.code, err))
+		}
+	}
+	if trash != "" {
+		workers := min(max(runtime.GOMAXPROCS(0), 1), 12)
+		if trashWg != nil {
+			trashWg.Go(func() { removeDirParallel(trash, workers) })
+		} else {
+			removeDirParallel(trash, workers)
 		}
 	}
 	return nil
