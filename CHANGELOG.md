@@ -2,6 +2,13 @@
 
 All notable changes to `huan` are documented in this file.
 
+## v0.15.12 (2026-12-09)
+
+### Highlights
+
+- **100% Byte-for-Byte HTML Identity Restored (`12,403 / 12,403` files on `zhurongshuo`)**:
+  - Restored `tdewolff/minify/v2/html` (keeping `cachedSubMinifier` for inline SVG/CSS/JS and pooled `Minifier` buffers) in `internal/output/output.go`, restoring exact byte-for-byte HTML equivalence with `v0.15.2` while preserving all `v0.15.3–v0.15.10` speedups (`InPlaceIndex`, `HTMLTransformHook`, overlapped `CopyStatic`, fast frontmatter parser, lazy `.so` loading).
+
 ## v0.15.11 (2026-12-09)
 
 ### Highlights
