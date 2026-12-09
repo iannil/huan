@@ -2,8 +2,10 @@ package template
 
 import (
 	"bytes"
+	"encoding/json"
 	htmltmpl "html/template"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -103,4 +105,69 @@ func TestRegression_T5A_RendererPreservesThemeFuncOverride(t *testing.T) {
 	if got != "THEME:hi" {
 		t.Fatalf("Renderer clobbered theme override: got %q, want %q", got, "THEME:hi")
 	}
+}
+
+// Property: .json templates execute via text/template (no HTML entity escaping of quotes),
+// while .html templates on the same Renderer keep html/template auto-escaping intact.
+func TestProp_JSONTemplate_UnescapedValidJSON(t *testing.T) {
+	fm := FuncMap("https://example.com/")
+	factory := htmltmpl.New("").Funcs(fm)
+	if _, err := factory.New("_default/index.searchindex.json").Parse(
+		`{{- $.Scratch.Add "index" slice -}}` +
+			`{{- range $p := .Site.RegularPages -}}` +
+			`{{- $.Scratch.Add "index" (dict "title" $p.Title "url" $p.Permalink "content" $p.Plain) -}}` +
+			`{{- end -}}` +
+			`{{- $.Scratch.Get "index" | uniq | jsonify -}}`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := factory.New("_default/single.html").Parse(`<p>{{ .Title }}</p>`); err != nil {
+		t.Fatal(err)
+	}
+
+	r := NewRenderer(factory, fm)
+	pages := PageSlice{
+		&Context{Title: `A "quoted" & <tag> 标题`, Permalink: "https://example.com/a/", Plain: `Line with "quotes" & CJK 祝融说`},
+		&Context{Title: `B 'single' > test`, Permalink: "https://example.com/b/", Plain: `Plain text`},
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx := &Context{
+				Title:   `<script>alert("x")</script>`,
+				Scratch: NewScratch(),
+				Site:    &SiteContext{RegularPages: pages},
+			}
+			gotJSON, err := r.Render("_default/index.searchindex.json", ctx)
+			if err != nil {
+				t.Errorf("render json: %v", err)
+				return
+			}
+			if strings.Contains(gotJSON, "&#34;") {
+				t.Errorf("json output must not HTML-escape quotes: %s", gotJSON)
+				return
+			}
+			var decoded []map[string]string
+			if err := json.Unmarshal([]byte(gotJSON), &decoded); err != nil {
+				t.Errorf("json.Unmarshal failed: %v\nraw: %s", err, gotJSON)
+				return
+			}
+			if len(decoded) != 2 || decoded[0]["title"] != `A "quoted" & <tag> 标题` {
+				t.Errorf("unexpected decoded payload: %#v", decoded)
+			}
+
+			gotHTML, err := r.Render("_default/single.html", ctx)
+			if err != nil {
+				t.Errorf("render html: %v", err)
+				return
+			}
+			if strings.Contains(gotHTML, "<script>") {
+				t.Errorf("html output must remain HTML-escaped: %s", gotHTML)
+			}
+		}()
+	}
+	wg.Wait()
 }

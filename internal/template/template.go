@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	texttmpl "text/template"
 	"text/template/parse"
 	"time"
 	"unicode"
@@ -128,6 +129,7 @@ type (
 	}
 	Renderer struct {
 		tmpl                  *template.Template
+		textTmpl              *texttmpl.Template
 		funcMap               template.FuncMap
 		workers               sync.Pool
 		partialBufs           sync.Pool
@@ -136,9 +138,10 @@ type (
 		siteInvariantPartials map[string]bool
 	}
 	renderWorker struct {
-		tmpl *template.Template
-		site *SiteContext
-		buf  bytes.Buffer
+		tmpl     *template.Template
+		textTmpl *texttmpl.Template
+		site     *SiteContext
+		buf      bytes.Buffer
 	}
 	Loader struct {
 		themeDir, layoutsDir string
@@ -250,9 +253,35 @@ func currentI18nBundle() I18nBundle {
 }
 func FuncMap(baseURL string) template.FuncMap { return FuncMapWithI18n(baseURL, nil) }
 func NewRenderer(t *template.Template, fm template.FuncMap) *Renderer {
-	r := &Renderer{tmpl: t, funcMap: fm}
+	r := &Renderer{tmpl: t, textTmpl: buildTextTemplates(t, fm), funcMap: fm}
 	r.purePartials, r.siteInvariantPartials = analyzePartials(t)
 	return r
+}
+
+// buildTextTemplates builds a text/template set mirroring t's unescaped parse
+// trees whenever t contains any .json template. Plain-text formats like JSON
+// must not pass through html/template auto-escaping (which turns `"` into `&#34;`).
+func buildTextTemplates(root *template.Template, fm template.FuncMap) *texttmpl.Template {
+	if root == nil {
+		return nil
+	}
+	subs := root.Templates()
+	if !slices.ContainsFunc(subs, func(t *template.Template) bool {
+		return strings.HasSuffix(t.Name(), ".json") && t.Tree != nil
+	}) {
+		return nil
+	}
+	tfm := texttmpl.FuncMap(FuncMap(""))
+	for k, v := range fm {
+		tfm[k] = v
+	}
+	tt := texttmpl.New("").Funcs(tfm)
+	for _, sub := range subs {
+		if sub.Tree != nil {
+			_, _ = tt.AddParseTree(sub.Name(), sub.Tree.Copy())
+		}
+	}
+	return tt
 }
 
 func analyzePartials(root *template.Template) (pure, siteInvariant map[string]bool) {
@@ -764,6 +793,12 @@ func (r *Renderer) Render(templateName string, ctx *Context) (string, error) {
 		}
 		r.workers.Put(worker)
 	}()
+	if worker.textTmpl != nil && strings.HasSuffix(templateName, ".json") && worker.textTmpl.Lookup(templateName) != nil {
+		if err := worker.textTmpl.ExecuteTemplate(&worker.buf, templateName, ctx); err != nil {
+			return "", fmt.Errorf("execute %s: %w", templateName, err)
+		}
+		return worker.buf.String(), nil
+	}
 	if err := worker.tmpl.ExecuteTemplate(&worker.buf, templateName, ctx); err != nil {
 		return "", fmt.Errorf("execute %s: %w", templateName, err)
 	}
@@ -846,6 +881,14 @@ func (r *Renderer) newWorker() (*renderWorker, error) {
 		}
 	}
 	cloned.Funcs(perBuild)
+	if r.textTmpl != nil {
+		textCloned, err := r.textTmpl.Clone()
+		if err != nil {
+			return nil, fmt.Errorf("clone text template: %w", err)
+		}
+		textCloned.Funcs(texttmpl.FuncMap(perBuild))
+		worker.textTmpl = textCloned
+	}
 	return worker, nil
 }
 func LoadAllTemplates(sourceDir, baseURL string, themeMgr ...*theme.Manager) (*template.Template, error) {

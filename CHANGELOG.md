@@ -2,6 +2,14 @@
 
 All notable changes to `huan` are documented in this file.
 
+## v0.15.13 (2026-12-09)
+
+### Bug Fixes
+
+- **Render `.json` templates with `text/template` (fix HTML-escaped `search.json`)**:
+  - Updated `internal/template/template.go` (`buildTextTemplates`, `Renderer.newWorker`, `Renderer.Render`) to execute `.json` templates via `text/template` using their unescaped parse trees, matching Hugo's plain-text output behavior and fixing `&#34;` HTML-entity escaping in `search.json` / `en/search.json` (`SyntaxError: Expected property name or '}' in JSON at position 2`).
+  - Added concurrent property test `TestProp_JSONTemplate_UnescapedValidJSON` verifying unescaped valid JSON output for `.json` templates while keeping `html/template` auto-escaping intact for `.html` templates.
+
 ## v0.15.12 (2026-12-09)
 
 ### Highlights
