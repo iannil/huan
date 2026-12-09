@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"sync/atomic"
+	"sync"
 )
 
 // HTTPMaxParallel is the hard cap on concurrent in-flight HTTP POST requests
@@ -16,84 +16,67 @@ const HTTPMaxParallel = 3
 const HTTPDegradedParallel = 1
 
 // Limiter caps concurrent HTTP requests per ADR §14.3 (3 normal, 1 degraded).
-//
-// Behavior:
-//   - Initially allows up to HTTPMaxParallel concurrent Acquire calls.
-//   - Degrade() switches the cap to HTTPDegradedParallel permanently (atomic
-//     store; not reversible). In-flight Acquire holders continue; future
-//     Acquires use the smaller semaphore.
-//   - Acquire respects ctx.Done() — goroutine can be cancelled while waiting.
-//   - Release is the caller's responsibility; pair with defer.
-//
-// Limiter is safe for concurrent use.
+// Safe for concurrent use; post-Degrade acquires strictly enforce HTTPDegradedParallel.
 type Limiter struct {
-	normalSem   chan struct{}
-	degradedSem chan struct{}
-	degraded    atomic.Bool
+	mu       sync.Mutex
+	inFlight int
+	degraded bool
+	waitCh   chan struct{}
 }
 
 // NewLimiter returns a fresh Limiter in non-degraded state.
 func NewLimiter() *Limiter {
-	return &Limiter{
-		normalSem:   make(chan struct{}, HTTPMaxParallel),
-		degradedSem: make(chan struct{}, HTTPDegradedParallel),
+	return &Limiter{waitCh: make(chan struct{})}
+}
+
+func (l *Limiter) limitLocked() int {
+	if l.degraded {
+		return HTTPDegradedParallel
 	}
+	return HTTPMaxParallel
 }
 
 // Acquire blocks until a slot is available or ctx is cancelled. Callers MUST
 // call Release when done with the slot.
 func (l *Limiter) Acquire(ctx context.Context) error {
-	sem := l.normalSem
-	if l.degraded.Load() {
-		sem = l.degradedSem
-	}
-	select {
-	case sem <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	for {
+		l.mu.Lock()
+		if l.inFlight < l.limitLocked() {
+			l.inFlight++
+			l.mu.Unlock()
+			return nil
+		}
+		ch := l.waitCh
+		l.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 }
 
 // Release frees one slot. Must be called exactly once per successful Acquire.
-// Releases into whichever semaphore is current (post-Degrade, tokens go back
-// to degradedSem even if originally acquired from normalSem — the slot is
-// simply freed; over-counting in normalSem is benign because future acquires
-// use degradedSem).
 func (l *Limiter) Release() {
-	if l.degraded.Load() {
-		select {
-		case <-l.degradedSem:
-			return
-		default:
-		}
+	l.mu.Lock()
+	if l.inFlight > 0 {
+		l.inFlight--
 	}
-	// Try the (currently) active semaphore first; fall back to the other to
-	// avoid leaking a token if Degrade happened between Acquire and Release.
-	select {
-	case <-l.normalSem:
-		return
-	default:
-	}
-	select {
-	case <-l.degradedSem:
-		return
-	default:
-	}
+	close(l.waitCh)
+	l.waitCh = make(chan struct{})
+	l.mu.Unlock()
 }
 
 // Degrade permanently lowers the concurrency cap to HTTPDegradedParallel.
-// Subsequent Acquire calls use the smaller semaphore. Idempotent — calling
-// multiple times is a no-op after the first.
-//
-// Per ADR §9 this fires on any 5xx response (gateway / app error); the
-// conservative over-reaction cost is "deploy gets slower", the under-reaction
-// cost is "continuous 5xx storms waste upload attempts".
 func (l *Limiter) Degrade() {
-	l.degraded.Store(true)
+	l.mu.Lock()
+	l.degraded = true
+	l.mu.Unlock()
 }
 
-// IsDegraded returns whether Degrade has been called. Useful for tests.
+// IsDegraded returns whether Degrade has been called.
 func (l *Limiter) IsDegraded() bool {
-	return l.degraded.Load()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.degraded
 }

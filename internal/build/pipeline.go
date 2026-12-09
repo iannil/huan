@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/iannil/huan/internal/config"
 	"github.com/iannil/huan/internal/content"
@@ -352,10 +353,10 @@ func renderMarkdownWithCache(pg *content.Page, sc *shortcode.Registry, md *markd
 }
 
 func markdownContentKey(raw, expanded string, markup [sha256.Size]byte) markdownKey {
-	rawHash := sha256.Sum256([]byte(raw))
+	rawHash := sha256.Sum256(unsafe.Slice(unsafe.StringData(raw), len(raw)))
 	expandedHash := rawHash
 	if expanded != raw {
-		expandedHash = sha256.Sum256([]byte(expanded))
+		expandedHash = sha256.Sum256(unsafe.Slice(unsafe.StringData(expanded), len(expanded)))
 	}
 	return markdownKey{rawHash, expandedHash, markup}
 }
@@ -409,8 +410,32 @@ func (p *pipeline) cleanPublishDir() error {
 	if err := os.Rename(p.opts.OutputDir, trash); err != nil {
 		return output.CleanPublishDir(p.opts.OutputDir)
 	}
-	p.cleanupWg.Go(func() { _ = os.RemoveAll(trash) })
+	p.cleanupWg.Go(func() { removeDirParallel(trash, min(p.workerCount(), 8)) })
 	return nil
+}
+
+func removeDirParallel(root string, workers int) {
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) <= 1 || workers <= 1 {
+		_ = os.RemoveAll(root)
+		return
+	}
+	// Flatten one extra level if a single top-level dir (e.g. posts/) holds most files.
+	targets := make([]string, 0, len(entries))
+	for _, e := range entries {
+		sub := filepath.Join(root, e.Name())
+		if e.IsDir() {
+			if subEntries, serr := os.ReadDir(sub); serr == nil && len(subEntries) > 32 {
+				for _, se := range subEntries {
+					targets = append(targets, filepath.Join(sub, se.Name()))
+				}
+				continue
+			}
+		}
+		targets = append(targets, sub)
+	}
+	runWorkers(len(targets), workers, func(i int) { _ = os.RemoveAll(targets[i]) })
+	_ = os.RemoveAll(root)
 }
 
 func (p *pipeline) waitCleanup() { p.cleanupWg.Wait() }
@@ -520,13 +545,28 @@ func (p *pipeline) renderFeedsAndSpecials() {
 		cp.Scratch = tmpl.NewScratch()
 		searchHC = &cp
 	}
-	p.renderFeedsAndSpecialsWith(hc, searchHC)
+	p.renderFeedsAndSpecialsWith(hc, searchHC, nil)
 }
 
-func (p *pipeline) renderFeedsAndSpecialsWith(homeCtx, searchHomeCtx *tmpl.Context) {
+func (p *pipeline) hasTaxonomyPathCollision() bool {
+	for _, pg := range p.site.Pages {
+		if strings.HasPrefix(pg.URL, "/tags/") || strings.HasPrefix(pg.URL, "/categories/") {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *pipeline) renderFeedsAndSpecialsWith(homeCtx, searchHomeCtx *tmpl.Context, pagesDone <-chan struct{}) {
+	waitCollision := func() {
+		if pagesDone != nil && p.hasTaxonomyPathCollision() {
+			<-pagesDone
+		}
+	}
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		p.measureVoid("feeds/taxonomy", func() {
+			waitCollision()
 			taxCtx := BuildTaxonomyContext(p.siteCtx, p.lookup, p.site, p.cfg)
 			if taxCtx == nil {
 				return
@@ -545,6 +585,7 @@ func (p *pipeline) renderFeedsAndSpecialsWith(homeCtx, searchHomeCtx *tmpl.Conte
 	})
 	wg.Go(func() {
 		p.measureVoid("feeds/empty categories", func() {
+			waitCollision()
 			catCtx := BuildEmptyTaxonomyContext(p.siteCtx, "Categories", "categories")
 			p.renderTo("_default/terms.html", catCtx, "categories/index.html", "")
 			p.renderTo("_default/rss.xml", catCtx, "categories/index.xml", "")

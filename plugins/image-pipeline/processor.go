@@ -158,15 +158,15 @@ func scaleToFit(img image.Image, maxDim int) image.Image {
 	bounds := img.Bounds()
 	w := bounds.Dx()
 	h := bounds.Dy()
-	if w <= maxDim && h <= maxDim {
+	if w <= 0 || h <= 0 || maxDim <= 0 || (w <= maxDim && h <= maxDim) {
 		return img
 	}
 	if w > h {
 		return resizeWidth(img, maxDim)
 	}
-	// Portrait: scale by height
+	// Portrait: scale by height, clamping width >= 1 to prevent 0-width images.
 	newH := maxDim
-	newW := w * maxDim / h
+	newW := max(w*maxDim/h, 1)
 	dst := image.NewRGBA(image.Rect(0, 0, newW, newH))
 	draw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, img.Bounds(), draw.Over, nil)
 	return dst
@@ -177,10 +177,10 @@ func resizeWidth(img image.Image, targetWidth int) image.Image {
 	bounds := img.Bounds()
 	w := bounds.Dx()
 	h := bounds.Dy()
-	if w == targetWidth {
+	if w <= 0 || h <= 0 || targetWidth <= 0 || w == targetWidth {
 		return img
 	}
-	newH := h * targetWidth / w
+	newH := max(h*targetWidth/w, 1)
 	dst := image.NewRGBA(image.Rect(0, 0, targetWidth, newH))
 	draw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, img.Bounds(), draw.Over, nil)
 	return dst

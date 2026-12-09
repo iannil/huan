@@ -3,11 +3,18 @@ package plugin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html/template"
 	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
+	"strings"
+	"sync"
 )
 
 type (
@@ -157,4 +164,102 @@ func Find[T any](r *Registry) (out []T) {
 		}
 	}
 	return out
+}
+
+// CollectHTMLFiles walks outputDir recursively and returns every .html file.
+func CollectHTMLFiles(outputDir string) ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(outputDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(strings.ToLower(d.Name()), ".html") {
+			files = append(files, p)
+		}
+		return nil
+	})
+	return files, err
+}
+
+// RunIncrementalHTML walks or selects changed .html files under outputDir and runs
+// process(ctx, filePath, outputDir) across up to workers goroutines (1 = sequential).
+// When process returns unsettled=true or err!=nil, the file's slash-relative path is
+// recorded in OutputReport.Unsettled.
+func RunIncrementalHTML(ctx context.Context, outputDir string, delta OutputDelta, workers int, logf func(string, ...any), tag string, process func(context.Context, string, string) (bool, error)) (OutputReport, error) {
+	var files []string
+	if delta.Full {
+		var err error
+		if files, err = CollectHTMLFiles(outputDir); err != nil {
+			if logf != nil {
+				logf("%s: scan %s: %v\n", tag, outputDir, err)
+			}
+			return OutputReport{}, fmt.Errorf("scan %s: %w", outputDir, err)
+		}
+	} else {
+		for _, rel := range delta.Changed {
+			if !strings.HasSuffix(strings.ToLower(path.Base(rel)), ".html") {
+				continue
+			}
+			fp := filepath.Join(outputDir, filepath.FromSlash(rel))
+			if info, err := os.Stat(fp); errors.Is(err, fs.ErrNotExist) || (err == nil && info.IsDir()) {
+				continue
+			}
+			files = append(files, fp)
+		}
+	}
+	relSlash := func(fp string) string {
+		if rel, err := filepath.Rel(outputDir, fp); err == nil {
+			return filepath.ToSlash(rel)
+		}
+		return filepath.ToSlash(fp)
+	}
+	if workers <= 0 {
+		workers = min(max(runtime.GOMAXPROCS(0), 1), 6)
+	}
+	var (
+		wg     sync.WaitGroup
+		mu     sync.Mutex
+		failed []string
+		sem    = make(chan struct{}, workers)
+	)
+	for _, fp := range files {
+		select {
+		case <-ctx.Done():
+			if logf != nil {
+				logf("%s: cancelled\n", tag)
+			}
+			wg.Wait()
+			sort.Strings(failed)
+			return OutputReport{Unsettled: failed}, ctx.Err()
+		default:
+		}
+		if workers == 1 {
+			unsettled, err := process(ctx, fp, outputDir)
+			if err != nil && logf != nil {
+				logf("%s: %s: %v\n", tag, fp, err)
+			}
+			if err != nil || unsettled {
+				failed = append(failed, relSlash(fp))
+			}
+			continue
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(filePath string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			unsettled, err := process(ctx, filePath, outputDir)
+			if err != nil && logf != nil {
+				logf("%s: %s: %v\n", tag, filePath, err)
+			}
+			if err != nil || unsettled {
+				mu.Lock()
+				failed = append(failed, relSlash(filePath))
+				mu.Unlock()
+			}
+		}(fp)
+	}
+	wg.Wait()
+	sort.Strings(failed)
+	return OutputReport{Unsettled: failed}, nil
 }

@@ -703,6 +703,8 @@ func setScalarField(node *yaml.Node, val any, keys ...string) {
 				next = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 			}
 			node.Content = append(node.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, next)
+		} else if idx < len(keys)-1 && next.Kind != yaml.MappingNode {
+			next.Kind, next.Tag, next.Value, next.Content = yaml.MappingNode, "!!map", "", nil
 		}
 		node = next
 	}
@@ -804,6 +806,38 @@ func relFromRoot(root, target string) string {
 	rel, _ := filepath.Rel(root, target)
 	return rel
 }
+func verifyPathChain(absRoot, cand string, depth int) error {
+	if depth > 16 {
+		return fmt.Errorf("symlink loop or excessive depth")
+	}
+	for cur := cand; ; cur = filepath.Dir(cur) {
+		if resolved, rerr := filepath.EvalSymlinks(cur); rerr == nil {
+			if escapesRoot(absRoot, resolved) {
+				return fmt.Errorf("symlink escapes root")
+			}
+		} else if info, lerr := os.Lstat(cur); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			target, readErr := os.Readlink(cur)
+			if readErr != nil {
+				return fmt.Errorf("unreadable symlink")
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(cur), target)
+			}
+			cleanTarget := filepath.Clean(target)
+			if escapesRoot(absRoot, cleanTarget) {
+				return fmt.Errorf("dangling symlink escapes root")
+			}
+			if err := verifyPathChain(absRoot, cleanTarget, depth+1); err != nil {
+				return err
+			}
+		}
+		if parent := filepath.Dir(cur); cur == absRoot || parent == cur || escapesRoot(absRoot, parent) {
+			break
+		}
+	}
+	return nil
+}
+
 func confineToRoot(root, rel string, allowRoot bool) (string, error) {
 	absRoot, err := resolvedRoot(root)
 	if err != nil {
@@ -816,26 +850,8 @@ func confineToRoot(root, rel string, allowRoot bool) (string, error) {
 	if r, _ := filepath.Rel(absRoot, cand); !allowRoot && (r == "." || r == "") {
 		return "", fmt.Errorf("root path not allowed")
 	}
-	for cur := cand; ; cur = filepath.Dir(cur) {
-		if resolved, rerr := filepath.EvalSymlinks(cur); rerr == nil {
-			if escapesRoot(absRoot, resolved) {
-				return "", fmt.Errorf("symlink escapes root")
-			}
-		} else if info, lerr := os.Lstat(cur); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-			target, readErr := os.Readlink(cur)
-			if readErr != nil {
-				return "", fmt.Errorf("unreadable symlink")
-			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(cur), target)
-			}
-			if escapesRoot(absRoot, filepath.Clean(target)) {
-				return "", fmt.Errorf("dangling symlink escapes root")
-			}
-		}
-		if parent := filepath.Dir(cur); cur == absRoot || parent == cur || escapesRoot(absRoot, parent) {
-			break
-		}
+	if err := verifyPathChain(absRoot, cand, 0); err != nil {
+		return "", err
 	}
 	return cand, nil
 }

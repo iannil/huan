@@ -50,31 +50,55 @@ var (
 		if err != nil {
 			return "", err
 		}
-		if fi, serr := os.Stat(p); serr == nil {
-			key := fmt.Sprintf("huan-exehash-%x.json", sha256.Sum256([]byte(p)))
-			cachePath := filepath.Join(os.TempDir(), key)
-			var cached struct {
-				Size  int64  `json:"size"`
-				ModNS int64  `json:"mod"`
-				Hash  string `json:"hash"`
-			}
+		return cachedFileSHA256(p)
+	})
+)
+
+func cachedFileSHA256(p string) (string, error) {
+	fi, serr := os.Stat(p)
+	if serr != nil {
+		return release.SHA256File(p)
+	}
+	racy := !fi.ModTime().Before(time.Now().Add(-2 * time.Second))
+	key := fmt.Sprintf("huan-filehash-%d-%x.json", os.Getuid(), sha256.Sum256([]byte(p)))
+	cachePath := filepath.Join(os.TempDir(), key)
+	var cached struct {
+		Size  int64  `json:"size"`
+		ModNS int64  `json:"mod"`
+		Hash  string `json:"hash"`
+	}
+	if !racy {
+		if lfi, lerr := os.Lstat(cachePath); lerr == nil && lfi.Mode().IsRegular() {
 			if raw, rerr := os.ReadFile(cachePath); rerr == nil && json.Unmarshal(raw, &cached) == nil &&
 				cached.Size == fi.Size() && cached.ModNS == fi.ModTime().UnixNano() && len(cached.Hash) == 64 {
 				return cached.Hash, nil
 			}
-			h, herr := release.SHA256File(p)
-			if herr != nil {
-				return "", herr
-			}
-			cached.Size, cached.ModNS, cached.Hash = fi.Size(), fi.ModTime().UnixNano(), h
-			if out, merr := json.Marshal(cached); merr == nil {
-				_ = os.WriteFile(cachePath, out, 0o600)
-			}
-			return h, nil
 		}
-		return release.SHA256File(p)
-	})
-)
+	}
+	h, herr := release.SHA256File(p)
+	if herr != nil {
+		return "", herr
+	}
+	if !racy {
+		cached.Size, cached.ModNS, cached.Hash = fi.Size(), fi.ModTime().UnixNano(), h
+		if out, merr := json.Marshal(cached); merr == nil {
+			if tf, terr := os.CreateTemp(os.TempDir(), fmt.Sprintf("huan-fh-%d-*", os.Getuid())); terr == nil {
+				tmp := tf.Name()
+				if _, werr := tf.Write(out); werr == nil && tf.Close() == nil && os.Chmod(tmp, 0o600) == nil {
+					if lfi, lerr := os.Lstat(cachePath); os.IsNotExist(lerr) || (lerr == nil && lfi.Mode().IsRegular()) {
+						_ = os.Rename(tmp, cachePath)
+					} else {
+						_ = os.Remove(tmp)
+					}
+				} else {
+					_ = tf.Close()
+					_ = os.Remove(tmp)
+				}
+			}
+		}
+	}
+	return h, nil
+}
 
 type (
 	siteBuildEnv struct {
@@ -311,7 +335,7 @@ func snapshotPluginIDs(reg *plugin.Registry, pluginsDir string) ([]snapshot.Plug
 		if soPath == "" {
 			return nil, fmt.Errorf("plugin %q: cannot identify its .so (no %s in $HUAN_HOME/plugins or %s)", p.Name(), soFile, pluginsDir)
 		}
-		sum, err := release.SHA256File(soPath)
+		sum, err := cachedFileSHA256(soPath)
 		if err != nil {
 			return nil, fmt.Errorf("hash plugin %q: %w", p.Name(), err)
 		}

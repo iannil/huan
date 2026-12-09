@@ -49,6 +49,10 @@ func (g *Gen) Bool() bool {
 	return g.R.IntN(2) == 1
 }
 
+func (g *Gen) Intn(n int) int { return g.R.IntN(n) }
+
+func (g *Gen) Ident(n int) string { return g.FromAlphabet(asciiLower, n, n) }
+
 func (g *Gen) IntRange(lo, hi int) int {
 	if hi <= lo {
 		return lo

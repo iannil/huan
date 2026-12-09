@@ -716,7 +716,11 @@ func (e *IncrementalEngine) applyIncrementalLocked(start time.Time, parsed []par
 		cp := *src
 		cp.Scratch = tmpl.NewScratch()
 		if withData {
-			cp.Data = &tmpl.DataAccessor{Pages: src.RegularPages}
+			var plural string
+			if da, ok := src.Data.(*tmpl.DataAccessor); ok && da != nil {
+				plural = da.Plural
+			}
+			cp.Data = &tmpl.DataAccessor{Pages: src.RegularPages, Plural: plural}
 		}
 		return &cp
 	}

@@ -78,6 +78,9 @@ type (
 		queueMu      sync.Mutex
 		busy         bool
 		pendingFn    func() error
+		pendingFiles map[string]struct{}
+		pendingFull  bool
+		pendingCtx   context.Context
 		themeManager *theme.Manager
 		engine       *build.IncrementalEngine
 	}
@@ -94,7 +97,9 @@ type (
 	}
 	Serving struct {
 		opts    ServingOptions
+		mu      sync.Mutex
 		httpSrv *http.Server
+		stopped bool
 	}
 	WatcherOptions struct {
 		SourceDir string
@@ -315,32 +320,83 @@ func (b *Builder) QueueBuild(ctx context.Context, buildFn func() error) error {
 	}
 	b.busy = true
 	b.queueMu.Unlock()
-	cur := buildFn
+	return b.drainBuilds(buildFn)
+}
+
+func (b *Builder) drainBuilds(first func() error) error {
+	cur := first
 	var lastErr error
-	defer func() { b.queueMu.Lock(); b.busy, b.pendingFn = false, nil; b.queueMu.Unlock() }()
+	defer func() {
+		b.queueMu.Lock()
+		b.busy, b.pendingFn, b.pendingFull, b.pendingFiles, b.pendingCtx = false, nil, false, nil, nil
+		b.queueMu.Unlock()
+	}()
 	for {
 		if err := cur(); err != nil {
 			lastErr = err
 		}
 		b.queueMu.Lock()
-		next := b.pendingFn
+		var next func() error
+		if b.pendingFull {
+			pctx := b.pendingCtx
+			b.pendingFull, b.pendingFiles, b.pendingCtx = false, nil, nil
+			next = func() error { return b.executeFullBuild(pctx) }
+		} else if len(b.pendingFiles) > 0 {
+			pctx := b.pendingCtx
+			files := make([]string, 0, len(b.pendingFiles))
+			for f := range b.pendingFiles {
+				files = append(files, f)
+			}
+			slices.Sort(files)
+			b.pendingFiles, b.pendingCtx = nil, nil
+			next = func() error { return b.IncrementalBuild(pctx, files) }
+		} else if b.pendingFn != nil {
+			next = b.pendingFn
+			b.pendingFn = nil
+		}
 		if next == nil {
 			b.busy = false
 			b.queueMu.Unlock()
 			return lastErr
 		}
-		b.pendingFn = nil
 		b.queueMu.Unlock()
 		cur = next
 	}
 }
+
+func (b *Builder) queueCoalesced(ctx context.Context, full bool, files []string) error {
+	b.queueMu.Lock()
+	if b.busy {
+		if full || len(files) == 0 {
+			b.pendingFull = true
+		} else {
+			if b.pendingFiles == nil {
+				b.pendingFiles = make(map[string]struct{}, len(files))
+			}
+			for _, f := range files {
+				b.pendingFiles[f] = struct{}{}
+			}
+		}
+		b.pendingCtx = ctx
+		b.queueMu.Unlock()
+		return nil
+	}
+	b.busy = true
+	b.queueMu.Unlock()
+	if full || len(files) == 0 {
+		return b.drainBuilds(func() error { return b.executeFullBuild(ctx) })
+	}
+	cp := slices.Clone(files)
+	return b.drainBuilds(func() error { return b.IncrementalBuild(ctx, cp) })
+}
+
 func (b *Builder) HandleContentChanged(ctx context.Context, event eventbus.Event) error {
 	if payload, ok := event.Payload.(map[string]any); ok {
 		if files, _ := payload["changed_files"].([]string); len(files) > 0 {
-			return b.QueueBuild(ctx, func() error { return b.IncrementalBuild(ctx, files) })
+			return b.queueCoalesced(ctx, false, files)
 		}
 	}
-	return b.FullBuild(ctx)
+	return b.queueCoalesced(ctx, true, nil)
 }
 func (b *Builder) IncrementalBuild(ctx context.Context, changedFiles []string) error {
 	if build.HasTemplateChanges(changedFiles, b.opts.SourceDir) || b.engine == nil || len(changedFiles) == 0 {
@@ -406,16 +462,27 @@ func (s *Serving) Start(ctx context.Context) error {
 			s.jitFallback(w, r)
 		}
 	})
-	s.httpSrv = &http.Server{Addr: fmt.Sprintf("%s:%s", s.opts.Bind, s.opts.Port), Handler: mux}
-	s.opts.Logf("serving: listening on %s", s.httpSrv.Addr)
-	if s.opts.TLSCert != "" && s.opts.TLSKey != "" {
-		return s.httpSrv.ListenAndServeTLS(s.opts.TLSCert, s.opts.TLSKey)
+	srv := &http.Server{Addr: fmt.Sprintf("%s:%s", s.opts.Bind, s.opts.Port), Handler: mux}
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return http.ErrServerClosed
 	}
-	return s.httpSrv.ListenAndServe()
+	s.httpSrv = srv
+	s.mu.Unlock()
+	s.opts.Logf("serving: listening on %s", srv.Addr)
+	if s.opts.TLSCert != "" && s.opts.TLSKey != "" {
+		return srv.ListenAndServeTLS(s.opts.TLSCert, s.opts.TLSKey)
+	}
+	return srv.ListenAndServe()
 }
 func (s *Serving) Shutdown(ctx context.Context) error {
-	if s.httpSrv != nil {
-		return s.httpSrv.Shutdown(ctx)
+	s.mu.Lock()
+	s.stopped = true
+	srv := s.httpSrv
+	s.mu.Unlock()
+	if srv != nil {
+		return srv.Shutdown(ctx)
 	}
 	return nil
 }

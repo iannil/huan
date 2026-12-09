@@ -308,7 +308,9 @@ func GuessKindFromURL(loc string) string {
 	pathPart := loc
 	if strings.HasPrefix(loc, "http://") || strings.HasPrefix(loc, "https://") {
 		// Find the path after the host
-		for i := 8; i < len(loc); i++ {
+		pathPart = "/"
+		schemeEnd := strings.Index(loc, "://") + 3
+		for i := schemeEnd; i < len(loc); i++ {
 			if loc[i] == '/' {
 				pathPart = loc[i:]
 				break

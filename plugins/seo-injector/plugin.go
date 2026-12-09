@@ -2,73 +2,15 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
-	"runtime"
-	"sort"
 	"strings"
-	"sync"
 
 	"github.com/iannil/huan/pkg/plugin"
 )
 
-// collectHTMLFiles walks outputDir recursively and returns every .html file at
-// any depth (root level included). It replaces filepath.Glob("**/*.html"),
-// which — because Go's Glob has no recursive ** — matched only files exactly
-// one directory deep, silently skipping root and nested pages.
-func collectHTMLFiles(outputDir string) ([]string, error) {
-	var files []string
-	err := filepath.WalkDir(outputDir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !d.IsDir() && isHTMLName(d.Name()) {
-			files = append(files, path)
-		}
-		return nil
-	})
-	return files, err
-}
-
-// isHTMLName is the eligibility filter shared by the full walk
-// (collectHTMLFiles) and the incremental selection (changedHTMLFiles).
-func isHTMLName(name string) bool {
-	return strings.HasSuffix(strings.ToLower(name), ".html")
-}
-
-// changedHTMLFiles maps delta.Changed (slash paths relative to outputDir) to
-// the absolute paths a full walk would also have returned. Paths that no
-// longer exist or are directories are skipped; any other stat error keeps
-// the path so processFile reports it.
-func changedHTMLFiles(outputDir string, changed []string) []string {
-	var files []string
-	for _, rel := range changed {
-		if !isHTMLName(path.Base(rel)) {
-			continue
-		}
-		filePath := filepath.Join(outputDir, filepath.FromSlash(rel))
-		info, err := os.Stat(filePath)
-		if errors.Is(err, fs.ErrNotExist) || (err == nil && info.IsDir()) {
-			continue
-		}
-		files = append(files, filePath)
-	}
-	return files
-}
-
-// relSlash returns filePath relative to outputDir as a slash path, the form
-// OutputReport.Unsettled expects.
-func relSlash(outputDir, filePath string) string {
-	rel, err := filepath.Rel(outputDir, filePath)
-	if err != nil {
-		return filepath.ToSlash(filePath)
-	}
-	return filepath.ToSlash(rel)
-}
+var collectHTMLFiles = plugin.CollectHTMLFiles
 
 // Config is the SEO injector configuration from huan.yaml plugins.seo_injector.*
 type Config struct {
@@ -181,77 +123,15 @@ func (p *SEOInjector) PluginMetadata() plugin.PluginMeta {
 
 // OnOutputWritten scans the output directory for HTML files and injects missing SEO meta tags.
 func (p *SEOInjector) OnOutputWritten(ctx context.Context, outputDir string) error {
-	_, _ = p.processAll(ctx, outputDir)
+	_, _ = p.ProcessOutput(ctx, outputDir, plugin.OutputDelta{Full: true})
 	return nil // collection-not-interruption: log warning, don't abort
 }
 
-// ProcessOutput implements plugin.IncrementalPostBuildHook. A full delta runs
-// the same code as OnOutputWritten. An incremental delta processes only the
-// changed HTML files: the result for one file depends only on its bytes, its
-// path relative to outputDir and the config, so unchanged files still hold
-// the previous build's result. The plugin derives no files of its own, so
-// delta.Removed needs no action. Files that could not be processed are
-// reported as unsettled.
+// ProcessOutput implements plugin.IncrementalPostBuildHook.
 func (p *SEOInjector) ProcessOutput(ctx context.Context, outputDir string, delta plugin.OutputDelta) (plugin.OutputReport, error) {
-	if delta.Full {
-		unsettled, err := p.processAll(ctx, outputDir)
-		return plugin.OutputReport{Unsettled: unsettled}, err
-	}
-	unsettled, err := p.processFiles(ctx, outputDir, changedHTMLFiles(outputDir, delta.Changed))
-	return plugin.OutputReport{Unsettled: unsettled}, err
-}
-
-// processAll is the full run shared by OnOutputWritten and a full
-// ProcessOutput: walk outputDir and process every HTML file. It returns the
-// files that could not be processed and a non-nil error when the scan failed
-// or ctx was cancelled.
-func (p *SEOInjector) processAll(ctx context.Context, outputDir string) ([]string, error) {
-	entries, err := collectHTMLFiles(outputDir)
-	if err != nil {
-		p.logf("seo-injector: scan %s: %v\n", outputDir, err)
-		return nil, fmt.Errorf("scan %s: %w", outputDir, err)
-	}
-	return p.processFiles(ctx, outputDir, entries)
-}
-
-// processFiles runs processFile over files concurrently. It returns the
-// files whose processing failed, as sorted slash paths relative to
-// outputDir, and ctx.Err() when ctx was cancelled before all files were
-// started.
-func (p *SEOInjector) processFiles(ctx context.Context, outputDir string, files []string) ([]string, error) {
-	// Files are independent read-modify-write units; cap concurrency to avoid APFS lock thrashing.
-	maxWorkers := min(max(runtime.GOMAXPROCS(0), 1), 6)
-	sem := make(chan struct{}, maxWorkers)
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var failed []string
-
-	for _, filePath := range files {
-		select {
-		case <-ctx.Done():
-			p.logf("seo-injector: cancelled\n")
-			wg.Wait()
-			sort.Strings(failed)
-			return failed, ctx.Err()
-		default:
-		}
-
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(filePath string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			if err := p.processFile(filePath, outputDir); err != nil {
-				p.logf("seo-injector: %s: %v\n", filePath, err)
-				mu.Lock()
-				failed = append(failed, relSlash(outputDir, filePath))
-				mu.Unlock()
-			}
-		}(filePath)
-	}
-	wg.Wait()
-	sort.Strings(failed)
-	return failed, nil
+	return plugin.RunIncrementalHTML(ctx, outputDir, delta, 0, p.logf, "seo-injector", func(_ context.Context, fp, out string) (bool, error) {
+		return false, p.processFile(fp, out)
+	})
 }
 
 // processFile reads, injects, and writes a single HTML file.

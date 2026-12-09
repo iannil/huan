@@ -30,7 +30,7 @@ import (
 )
 
 const (
-	persistentMagic      = "HUANIS09"
+	persistentMagic      = "HUANIS10"
 	persistentFileName   = "incstate.bin"
 	persistentRacyNS     = 2_000_000_000
 	maxPersistentChanged = 16
@@ -116,21 +116,39 @@ func langStateFile(code string) string {
 }
 
 type sharedStaticScan struct {
-	watchDirs []fileStamp
-	files     []fileStamp
-	hashes    [][16]byte
-	valid     []bool
+	watchDirs  []fileStamp
+	files      []fileStamp
+	hashes     [][16]byte
+	valid      []bool
+	hasSymlink bool
 }
 
 func scanSharedStatics(srcAbs string, racyCutoff int64, workers int, preDirs, preFiles []fileStamp) *sharedStaticScan {
 	staticAbs := filepath.Join(srcAbs, "static")
 	watchDirs, files := preDirs, preFiles
+	hasSym := false
 	if len(watchDirs) == 0 && len(files) == 0 {
-		walkStamps(srcAbs, staticAbs, &watchDirs, nil, false)
-		if len(watchDirs) == 0 {
-			return &sharedStaticScan{}
+		if walkStamps(srcAbs, staticAbs, &watchDirs, nil, false) {
+			hasSym = true
 		}
-		walkStamps(staticAbs, staticAbs, nil, &files, false)
+		if len(watchDirs) == 0 {
+			return &sharedStaticScan{hasSymlink: hasSym}
+		}
+		if walkStamps(staticAbs, staticAbs, nil, &files, false) {
+			hasSym = true
+		}
+	} else {
+		// Check if pre-scanned static dir contains any symlinks (fail-closed).
+		_ = filepath.WalkDir(staticAbs, func(_ string, d fs.DirEntry, err error) error {
+			if err == nil && d.Type()&os.ModeSymlink != 0 {
+				hasSym = true
+				return filepath.SkipAll
+			}
+			return nil
+		})
+	}
+	if hasSym {
+		return &sharedStaticScan{hasSymlink: true}
 	}
 	if len(watchDirs) == 0 {
 		return &sharedStaticScan{}
@@ -139,9 +157,6 @@ func scanSharedStatics(srcAbs string, racyCutoff int64, workers int, preDirs, pr
 	valid := make([]bool, len(files))
 	runWorkers(len(files), min(max(workers, 1), 8), func(i int) {
 		sf := files[i]
-		// Untouched static assets (ModNS < racyCutoff) never need their content
-		// hashed during full build: scanModified only hashes them if Size or
-		// ModNS changes later, in which case zero hash safely triggers copy.
 		if sf.ModNS < racyCutoff {
 			valid[i] = true
 			return
@@ -174,7 +189,12 @@ func saveMultiLangPersistentState(opts Options, masterCfg *config.Config, specs 
 		langs = append(langs, specs[i].code)
 	}
 	shared := scanSharedStatics(canonicalAbs(opts.SourceDir), racyCutoff, runtime.GOMAXPROCS(0), preDirs, preFiles)
+	if shared.hasSymlink {
+		_ = os.Remove(filepath.Join(snapDir, persistentFileName))
+		return nil
+	}
 	errs := make([]error, len(specs))
+	saved := make([]bool, len(specs))
 	var wg sync.WaitGroup
 	for i := range specs {
 		p := specs[i].pipe
@@ -182,12 +202,17 @@ func saveMultiLangPersistentState(opts Options, masterCfg *config.Config, specs 
 		lp := filepath.Join(snapDir, langStateFile(specs[i].code))
 		wg.Go(func() {
 			errs[i] = savePersistentStateFileWithStatics(p, lp, hdr, shared)
+			saved[i] = errs[i] == nil && fileStatOK(lp)
 		})
 	}
 	wg.Wait()
-	for _, err := range errs {
+	for i, err := range errs {
 		if err != nil {
 			return err
+		}
+		if !saved[i] {
+			_ = os.Remove(filepath.Join(snapDir, persistentFileName))
+			return nil
 		}
 	}
 	return writePersistentState(filepath.Join(snapDir, persistentFileName), &persistentState{
@@ -228,10 +253,26 @@ func savePersistentStateFileWithStatics(p *pipeline, statePath string, hdr snaps
 	if listBody {
 		st.Flags |= pfListBodyMetrics
 	}
+	if cfgInfo, lerr := os.Lstat(filepath.Join(srcAbs, "huan.yaml")); lerr == nil && cfgInfo.Mode()&os.ModeSymlink != 0 {
+		_ = os.Remove(statePath)
+		return nil
+	}
 	if fi, _, h, ok := readRegularAndHash(filepath.Join(srcAbs, "huan.yaml")); ok {
 		st.Watch = append(st.Watch, fileStamp{"huan.yaml", fi.Size(), fi.ModTime().UnixNano(), h})
 	} else {
 		st.AbsentDeps = append(st.AbsentDeps, "huan.yaml")
+	}
+	themesDir := filepath.Join(srcAbs, "themes")
+	if tfi, terr := os.Lstat(themesDir); terr == nil {
+		if tfi.Mode()&os.ModeSymlink != 0 {
+			_ = os.Remove(statePath)
+			return nil
+		}
+		if tfi.IsDir() {
+			st.Watch = append(st.Watch, fileStamp{"themes", -1, tfi.ModTime().UnixNano(), dirEntriesHash(themesDir)})
+		}
+	} else {
+		st.AbsentDeps = append(st.AbsentDeps, "themes")
 	}
 	depRoots := []string{"layouts", "i18n", "data"}
 	if themeName != "" {
@@ -247,10 +288,16 @@ func savePersistentStateFileWithStatics(p *pipeline, statePath string, hdr snaps
 			st.AbsentDeps = append(st.AbsentDeps, filepath.ToSlash(sub))
 			continue
 		}
-		walkStamps(srcAbs, full, &st.Watch, &st.Watch, true)
+		if walkStamps(srcAbs, full, &st.Watch, &st.Watch, true) {
+			_ = os.Remove(statePath)
+			return nil
+		}
 	}
 	contentAbs := filepath.Join(srcAbs, "content")
-	walkStamps(contentAbs, contentAbs, &st.ContentDirs, nil, false)
+	if walkStamps(contentAbs, contentAbs, &st.ContentDirs, nil, false) {
+		_ = os.Remove(statePath)
+		return nil
+	}
 	type pageEntry struct {
 		ok   bool
 		meta pageMeta
@@ -323,6 +370,10 @@ func savePersistentStateFileWithStatics(p *pipeline, statePath string, hdr snaps
 	if shared == nil {
 		shared = scanSharedStatics(srcAbs, p.now.UnixNano()-persistentRacyNS, p.workerCount(), nil, nil)
 	}
+	if shared.hasSymlink {
+		_ = os.Remove(statePath)
+		return nil
+	}
 	if len(shared.watchDirs) > 0 {
 		st.Watch = append(st.Watch, shared.watchDirs...)
 		st.Flags |= pfHasStatic
@@ -358,9 +409,29 @@ func savePersistentStateFileWithStatics(p *pipeline, statePath string, hdr snaps
 	return writePersistentState(statePath, st)
 }
 
-func walkStamps(baseAbs, dirAbs string, dirs, files *[]fileStamp, hashFiles bool) {
+func dirEntriesHash(dir string) [16]byte {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return [16]byte{}
+	}
+	var buf []byte
+	for _, e := range entries {
+		buf = append(buf, e.Name()...)
+		buf = append(buf, 0)
+	}
+	return hash128(buf)
+}
+
+func walkStamps(baseAbs, dirAbs string, dirs, files *[]fileStamp, hashFiles bool) (hasSymlink bool) {
 	_ = filepath.WalkDir(dirAbs, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || (d.IsDir() && dirs == nil) || (!d.IsDir() && files == nil) {
+		if err != nil {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			hasSymlink = true
+			return filepath.SkipAll
+		}
+		if (d.IsDir() && dirs == nil) || (!d.IsDir() && files == nil) {
 			return nil
 		}
 		fi, err := d.Info()
@@ -369,7 +440,7 @@ func walkStamps(baseAbs, dirAbs string, dirs, files *[]fileStamp, hashFiles bool
 			return nil
 		}
 		if d.IsDir() {
-			*dirs = append(*dirs, fileStamp{Rel: filepath.ToSlash(rel), Size: -1, ModNS: fi.ModTime().UnixNano()})
+			*dirs = append(*dirs, fileStamp{Rel: filepath.ToSlash(rel), Size: -1, ModNS: fi.ModTime().UnixNano(), Hash: dirEntriesHash(path)})
 		} else if fi.Mode().IsRegular() {
 			var h [16]byte
 			if hashFiles {
@@ -381,6 +452,7 @@ func walkStamps(baseAbs, dirAbs string, dirs, files *[]fileStamp, hashFiles bool
 		}
 		return nil
 	})
+	return hasSymlink
 }
 
 type (
@@ -426,9 +498,12 @@ func TryPersistentIncremental(opts Options, snapDir string, hdr snapshot.Header)
 		if cfg, err = config.Load(opts.SourceDir); err != nil {
 			return fallback("config_error")
 		}
-		if opts.BaseURLOverride != "" {
-			cfg.BaseURL = opts.BaseURLOverride
-		}
+	} else if opts.BaseURLOverride != "" {
+		cp := *cfg
+		cfg = &cp
+	}
+	if opts.BaseURLOverride != "" {
+		cfg.BaseURL = opts.BaseURLOverride
 	}
 	if r := persistentEligible(opts, cfg); r != "" || cfg.BaseURL != st.BaseURL {
 		return fallback(r + "ineligible")
@@ -493,6 +568,9 @@ func TryPersistentIncremental(opts Options, snapDir string, hdr snapshot.Header)
 		if reason != "" {
 			return fallback(reason)
 		}
+		if len(targets) > 1 && strictI18nEnabled() && len(t.validPages) > 0 {
+			return fallback("strict_i18n")
+		}
 		totalChanges += len(t.validPages) + len(t.validStatics)
 	}
 	if totalChanges == 0 {
@@ -501,18 +579,26 @@ func TryPersistentIncremental(opts Options, snapDir string, hdr snapshot.Header)
 
 	// Phase 2: apply staged writes and persist updated state.
 	var written, affectedURLs []string
+	anyCommitted := false
 	for _, t := range targets {
 		if len(t.validPages) == 0 && len(t.validStatics) == 0 {
 			continue
 		}
 		w, urls, fb, cerr := commitPersistentLang(t, srcAbs, snapDir, start)
 		if fb != "" {
+			if anyCommitted {
+				_ = snapshot.MarkInProgress(snapDir)
+			}
 			return fallback(fb)
 		}
 		written, affectedURLs = append(written, w...), append(affectedURLs, urls...)
 		if cerr != nil {
+			if anyCommitted || len(w) > 0 {
+				_ = snapshot.MarkInProgress(snapDir)
+			}
 			return stage3Err(cerr, written, affectedURLs)
 		}
+		anyCommitted = true
 	}
 	return true, IncrementalRebuildResult{Mode: "stage3", WrittenFiles: written, AffectedURLs: affectedURLs, Duration: time.Since(start)}, nil
 }
@@ -600,11 +686,18 @@ func commitPersistentLang(t *stagedLang, srcAbs, snapDir string, start time.Time
 		refs = newAssetRefs()
 		onRewrite = refs.record
 	}
+	mutated := false
+	markMutatedErr := func(fb string, err error) ([]string, []string, string, error) {
+		if mutated {
+			_ = snapshot.MarkInProgress(snapDir)
+		}
+		return written, affectedURLs, fb, err
+	}
 	writer := newConfiguredWriter(opts.OutputDir, cfg, opts.MinifyOverride, onRewrite)
 	if len(t.validPages) > 0 {
 		tmpls, terr := tmpl.LoadAllTemplates(srcAbs, cfg.BaseURL, opts.ThemeManager)
 		if terr != nil {
-			return nil, nil, "template_load_error", nil
+			return markMutatedErr("template_load_error", nil)
 		}
 		langCode := ""
 		if t.multiLang {
@@ -620,19 +713,23 @@ func commitPersistentLang(t *stagedLang, srcAbs, snapDir string, start time.Time
 				continue
 			}
 			outs, rerr := renderLeafOutputs(renderer, writer, opts, cfg, st.PageStrs[vp.idx*4+3], tmpl.NewContext(vp.pg, siteCtx, cfg), vp.pg, vp.data)
+			if len(outs) > 0 {
+				mutated = true
+			}
 			if rerr != nil {
-				return nil, nil, "", rerr
+				return markMutatedErr("", rerr)
 			}
 			written, affectedURLs = append(written, outs...), append(affectedURLs, vp.pg.URL)
-			if cfg.AI.ContentAPI && vp.pg.Section != "" && vp.pg.Build.List != "never" {
+			if cfg.AI.ContentAPI && !vp.pg.Draft && vp.pg.Section != "" && vp.pg.Build.List != "never" {
 				apiRel := "api/" + vp.pg.Section + ".json"
 				patched, ok := patchSectionAPIFile(filepath.Join(opts.OutputDir, filepath.FromSlash(apiRel)), vp.pg, cfg)
 				if !ok {
-					_ = snapshot.MarkInProgress(snapDir)
-					return nil, nil, "content_api_patch_miss", nil
+					mutated = true
+					return markMutatedErr("content_api_patch_miss", nil)
 				}
+				mutated = true
 				if werr := writer.WriteBytesPath(apiRel, patched); werr != nil {
-					return nil, nil, "", werr
+					return markMutatedErr("", werr)
 				}
 				written = append(written, apiRel)
 			}
@@ -640,14 +737,15 @@ func commitPersistentLang(t *stagedLang, srcAbs, snapDir string, start time.Time
 	}
 	for _, vs := range t.validStatics {
 		dest := cmp.Or(st.Statics[vs.idx].Dest, st.Statics[vs.idx].Rel)
+		mutated = true
 		if werr := writer.WriteBytesPath(dest, vs.data); werr != nil {
-			return nil, nil, "", werr
+			return markMutatedErr("", werr)
 		}
 		written = append(written, dest)
 	}
 	if cerr := runIncrementalPostChecks(opts, written, refs); cerr != nil {
-		_ = snapshot.MarkInProgress(snapDir)
-		return written, affectedURLs, "", cerr
+		mutated = true
+		return markMutatedErr("", cerr)
 	}
 	if fi, serr := os.Stat(opts.OutputDir); serr == nil {
 		st.OutputRootMod = fi.ModTime().UnixNano()
@@ -706,7 +804,11 @@ func verifyWatchAndContentDirs(srcAbs, contentAbs string, st *persistentState, k
 	for _, w := range st.Watch {
 		p := joinRel(srcAbs, w.Rel)
 		if w.Size < 0 {
-			if fi, err := os.Stat(p); err != nil || !fi.IsDir() || fi.ModTime().UnixNano() != w.ModNS {
+			fi, err := os.Lstat(p)
+			if err != nil || !fi.IsDir() || fi.ModTime().UnixNano() != w.ModNS {
+				return false
+			}
+			if fi.ModTime().UnixNano() >= racyCutoff && dirEntriesHash(p) != w.Hash {
 				return false
 			}
 		} else {
@@ -723,11 +825,11 @@ func verifyWatchAndContentDirs(srcAbs, contentAbs string, st *persistentState, k
 	}
 	var dirty []string
 	for _, d := range st.ContentDirs {
-		fi, err := os.Stat(joinRel(contentAbs, d.Rel))
+		fi, err := os.Lstat(joinRel(contentAbs, d.Rel))
 		if err != nil || !fi.IsDir() {
 			return false
 		}
-		if fi.ModTime().UnixNano() != d.ModNS {
+		if fi.ModTime().UnixNano() != d.ModNS || fi.ModTime().UnixNano() >= racyCutoff {
 			dirty = append(dirty, d.Rel)
 		}
 	}

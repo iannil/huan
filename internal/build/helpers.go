@@ -349,30 +349,67 @@ func cjkWordCount(w string) int {
 
 func hugoCountWord(word string) int {
 	word = strings.TrimSpace(word)
-	if word == "" || word == ">" || hugoHTMLTagRe.MatchString(word) || hugoHTMLAttrRe.MatchString(word) {
+	if word == "" || word == ">" {
 		return 0
 	}
-	return cjkWordCount(StripHTMLTagsForSummary(word))
+	if strings.IndexByte(word, '<') >= 0 || strings.IndexByte(word, '>') >= 0 || strings.IndexByte(word, '=') >= 0 {
+		if hugoHTMLTagRe.MatchString(word) || hugoHTMLAttrRe.MatchString(word) {
+			return 0
+		}
+		word = StripHTMLTagsForSummary(word)
+	}
+	return cjkWordCount(word)
 }
 
 func StripHTMLTagsForSummary(s string) string {
+	if strings.IndexByte(s, '<') < 0 && strings.IndexByte(s, '>') < 0 {
+		return s
+	}
 	var sb strings.Builder
+	sb.Grow(len(s))
 	inTag := false
-	for _, r := range s {
-		if r == '<' {
+	segStart := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '<' {
+			if !inTag && i > segStart {
+				sb.WriteString(s[segStart:i])
+			}
 			inTag = true
-		} else if r == '>' {
-			inTag = false
-		} else if !inTag {
-			sb.WriteRune(r)
+		} else if c == '>' {
+			if inTag {
+				inTag = false
+				segStart = i + 1
+			} else {
+				if i > segStart {
+					sb.WriteString(s[segStart:i])
+				}
+				segStart = i + 1
+			}
 		}
+	}
+	if !inTag && segStart < len(s) {
+		sb.WriteString(s[segStart:])
 	}
 	return sb.String()
 }
 
 func CountWordsInPlain(s string) (count int) {
-	for _, w := range strings.Fields(s) {
-		count += cjkWordCount(w)
+	inWord := false
+	start := 0
+	for i, r := range s {
+		if unicode.IsSpace(r) {
+			if inWord {
+				count += cjkWordCount(s[start:i])
+				inWord = false
+			}
+		} else if !inWord {
+			start = i
+			inWord = true
+		}
+	}
+	if inWord {
+		count += cjkWordCount(s[start:])
 	}
 	return count
 }

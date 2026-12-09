@@ -2,6 +2,19 @@
 
 All notable changes to `huan` are documented in this file.
 
+## v0.15.3 (2026-12-09)
+
+### Highlights
+
+- **Sub-Second Cold Full Build (`zhurongshuo` 1.18–1.21s → ~0.90–0.94s) & Warm Rebuild Fix (`CachedFullRebuild2500` 1,003ms → 715.6ms, -28.7%)**:
+  - Parallelized `cleanPublishDir` trash removal (`removeDirParallel`) to eliminate APFS VFS lock contention with concurrent page writes.
+  - Fused `output.Canonify` from 3 linear scans into a single pass (verified against `FuzzCanonifyMatchesReference`), added zero-alloc fast paths for `hugoCountWord`, `StripHTMLTagsForSummary`, `CountWordsInPlain`, and `markdownContentKey`, pooled `renderWorker.buf` (`bytes.Buffer`), and reused `cachedFileSHA256` for `.so` plugin hashing.
+- **25 Verified Round-4 Implicit-Invariant Fixes & 12 New `TestProp_R4_*` Suites (80 Total `TestProp_*`)**:
+  - **Output & Build (12 fixes)**: Fixed `Writer.confinedPath` permanently skipping symlink checks when `publishDir` did not exist on first write; guarded APFS `tryCloneDir` (`scanCloneableDir`) against symlinks and missing stats; surfaced `flushPack` Close/Rename errors; preserved MRU→LRU order on `HMP1` `loadPack`; eliminated overlapped `renderPages`/`renderFeedsAndSpecialsWith` race on `tags/index.html` collisions; enforced `HUAN_STRICT_I18N` and `snapshot.MarkInProgress` on mid-commit errors in Stage-3; watched `themes/` directory, fail-closed on symlinked inputs, and added `dirEntriesHash` racy-mtime checks (`HUANIS10`); UID-isolated atomic `cachedFileSHA256` with 2s racy guard; preserved `.Data.Plural` on Stage-2 dirty tag re-renders; fixed `--baseURL` override with `CfgOverride` and draft `ContentAPI` patching.
+  - **Core & Plugins (13 fixes)**: Blocked indirect dangling symlinks in `admin.confineToRoot` (`verifyPathChain`); converted non-mapping intermediates in `admin.setScalarField`; guarded unexported struct fields in `template.extractField` and string literals in `replaceDottedFuncs`; eliminated torn reads in `content.LoadDirWithCache` and double-slash URLs on empty sanitized slugs; fixed unregistered outer block shortcodes corrupting nested registered blocks; coalesced `daemon.Builder` pending files/full builds and guarded `Serving.httpSrv`; moved `plugin.LifecycleManager` event publishing outside lock, added hot-load subscriptions, and prevented `Reload`/`Unload` resurrection; eliminated cross-semaphore token theft in `cloudflare.Limiter`; prevented divide-by-zero panics on extreme aspect-ratio images in `image-pipeline`; fixed slashless home URL classification in `sitemap-enhancer`.
+- **Shared HTML Plugin Harness**:
+  - Extracted `pkg/plugin.CollectHTMLFiles` and `pkg/plugin.RunIncrementalHTML`, removing 370 duplicated lines across `seo-injector`, `html-injector`, and `diagram-renderer` (`plugins/` net -358 LOC).
+
 ## v0.15.2 (2026-12-09)
 
 ### Highlights

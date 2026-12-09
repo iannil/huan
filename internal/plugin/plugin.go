@@ -332,14 +332,25 @@ func (m *LifecycleManager) SetCapabilityDetector(fn func(Plugin) string) {
 	m.detectCapabilityFn = fn
 	m.mu.Unlock()
 }
-func (m *LifecycleManager) trackLoaded(ctx context.Context, p Plugin, source, soPath string) {
+
+type pendingPluginEvent struct {
+	topic   eventbus.EventType
+	payload map[string]any
+}
+
+func (m *LifecycleManager) trackLoadedLocked(p Plugin, source, soPath string) pendingPluginEvent {
 	name := p.Name()
 	m.loaded[name] = &loadedPlugin{plugin: p, source: source, soPath: soPath, loadedAt: time.Now()}
 	payload := map[string]any{"name": name, "source": source}
 	if soPath != "" {
 		payload["path"] = soPath
 	}
-	m.publish(ctx, eventbus.EventPluginLoaded, payload)
+	return pendingPluginEvent{topic: eventbus.EventPluginLoaded, payload: payload}
+}
+func (m *LifecycleManager) publishBatch(ctx context.Context, events []pendingPluginEvent) {
+	for _, ev := range events {
+		m.publish(ctx, ev.topic, ev.payload)
+	}
 }
 func (m *LifecycleManager) removeLoadedLocked(name string) {
 	m.unsubscribePluginEvents(name)
@@ -348,14 +359,16 @@ func (m *LifecycleManager) removeLoadedLocked(name string) {
 }
 func (m *LifecycleManager) Start(ctx context.Context) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	var events []pendingPluginEvent
 	for _, p := range m.registry.All() {
 		if _, exists := m.loaded[p.Name()]; !exists {
-			m.trackLoaded(ctx, p, "compiled", "")
+			events = append(events, m.trackLoadedLocked(p, "compiled", ""))
 		}
 	}
 	results, err := m.loader.ScanAndLoad()
 	if err != nil {
+		m.mu.Unlock()
+		m.publishBatch(ctx, events)
 		m.publish(ctx, eventbus.EventPluginError, map[string]any{"error": err.Error()})
 		return fmt.Errorf("lifecycle: scan plugins: %w", err)
 	}
@@ -368,10 +381,10 @@ func (m *LifecycleManager) Start(ctx context.Context) error {
 	for _, res := range results {
 		if name := res.Plugin.Name(); func() bool { _, ok := m.registry.Get(name); return ok }() {
 			fmt.Fprintf(os.Stderr, "huan: plugin %q: name conflict with compiled plugin, skipping\n", name)
-			m.publish(ctx, eventbus.EventPluginError, map[string]any{"name": name, "error": "name conflict with compiled plugin"})
+			events = append(events, pendingPluginEvent{eventbus.EventPluginError, map[string]any{"name": name, "error": "name conflict with compiled plugin"}})
 		} else {
 			_ = m.registry.Register(res.Plugin)
-			m.trackLoaded(ctx, res.Plugin, "loaded", res.Path)
+			events = append(events, m.trackLoadedLocked(res.Plugin, "loaded", res.Path))
 		}
 	}
 	m.watchCtx, m.watchCancel = context.WithCancel(ctx)
@@ -385,6 +398,8 @@ func (m *LifecycleManager) Start(ctx context.Context) error {
 	for _, p := range m.registry.All() {
 		m.subscribePluginEvents(p)
 	}
+	m.mu.Unlock()
+	m.publishBatch(ctx, events)
 	return nil
 }
 func (m *LifecycleManager) Stop() {
@@ -494,13 +509,22 @@ func (m *LifecycleManager) Reload(name, newSO string, pluginCfg map[string]any) 
 		m.mu.Unlock()
 		return err
 	}
-	oldPlugin, oldSO := lp.plugin, lp.soPath
+	oldPlugin, oldSO, expectedLP := lp.plugin, lp.soPath, lp
 	m.unsubscribePluginEvents(name)
 	m.registry.Unregister(name)
 	m.mu.Unlock()
+	stillPresent := func() bool {
+		return m.loaded[name] == expectedLP
+	}
 	defer func() {
 		if err != nil {
-			_ = m.registerLoaded(oldPlugin, oldSO, false)
+			m.mu.Lock()
+			if stillPresent() {
+				_ = m.registry.Register(oldPlugin)
+				m.loaded[oldPlugin.Name()] = &loadedPlugin{plugin: oldPlugin, source: "loaded", soPath: oldSO, loadedAt: time.Now()}
+				m.subscribePluginEvents(oldPlugin)
+			}
+			m.mu.Unlock()
 		}
 	}()
 	newPlugin, err := m.loader.LoadPlugin(cleanPath, pluginCfg)
@@ -510,9 +534,18 @@ func (m *LifecycleManager) Reload(name, newSO string, pluginCfg map[string]any) 
 	if newName := newPlugin.Name(); newName != name {
 		return fmt.Errorf("reload: plugin name changed from %q to %q (use Unload+Load instead)", name, newName)
 	}
-	if err = m.registerLoaded(newPlugin, cleanPath, false); err != nil {
+	m.mu.Lock()
+	if !stillPresent() {
+		m.mu.Unlock()
+		return ErrPluginNotFound
+	}
+	if err = m.registry.Register(newPlugin); err != nil {
+		m.mu.Unlock()
 		return fmt.Errorf("reload: register %q: %w (rolled back)", newPlugin.Name(), err)
 	}
+	m.loaded[newPlugin.Name()] = &loadedPlugin{plugin: newPlugin, source: "loaded", soPath: cleanPath, loadedAt: time.Now()}
+	m.subscribePluginEvents(newPlugin)
+	m.mu.Unlock()
 	m.publish(context.Background(), eventbus.EventPluginReloaded, map[string]any{"old_name": name, "new_name": newPlugin.Name(), "path": cleanPath})
 	return nil
 }
@@ -618,10 +651,11 @@ func (w *PluginWatcher) Start(ctx context.Context) error {
 	}
 }
 func (w *PluginWatcher) handleCreateOrModify() {
+	var events []pendingPluginEvent
 	w.manager.mu.Lock()
-	defer w.manager.mu.Unlock()
 	entries, err := os.ReadDir(w.dir)
 	if err != nil {
+		w.manager.mu.Unlock()
 		w.logf("plugin watcher: read dir: %v\n", err)
 		return
 	}
@@ -642,21 +676,26 @@ func (w *PluginWatcher) handleCreateOrModify() {
 			w.logf("plugin watcher: %q: name conflict, skipping\n", p.Name())
 		} else {
 			_ = w.manager.registry.Register(p)
-			w.manager.trackLoaded(context.Background(), p, "loaded", soPath)
+			events = append(events, w.manager.trackLoadedLocked(p, "loaded", soPath))
+			w.manager.subscribePluginEvents(p)
 			w.logf("plugin watcher: loaded %q from %s\n", p.Name(), soPath)
 		}
 	}
+	w.manager.mu.Unlock()
+	w.manager.publishBatch(context.Background(), events)
 }
 func (w *PluginWatcher) handleRemove() {
+	var events []pendingPluginEvent
 	w.manager.mu.Lock()
-	defer w.manager.mu.Unlock()
 	for name, lp := range w.manager.loaded {
 		if lp.source == "loaded" {
 			if _, err := os.Stat(lp.soPath); err != nil {
 				w.manager.removeLoadedLocked(name)
-				w.manager.publish(context.Background(), eventbus.EventPluginUnloaded, map[string]any{"name": name})
+				events = append(events, pendingPluginEvent{eventbus.EventPluginUnloaded, map[string]any{"name": name}})
 				w.logf("plugin watcher: unloaded %q (%s removed)\n", name, lp.soPath)
 			}
 		}
 	}
+	w.manager.mu.Unlock()
+	w.manager.publishBatch(context.Background(), events)
 }

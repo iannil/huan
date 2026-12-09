@@ -428,14 +428,11 @@ func LoadDirWithCache(contentDir string, cache *ParseCache, observe func(path st
 			if p, ok := cache.get(it.key); ok {
 				page = p
 			} else if it.cachedHit {
-				data, err := os.ReadFile(it.path)
-				if err != nil {
-					return pages, fmt.Errorf("read %s: %w", it.path, err)
+				var perr error
+				if page, perr = parsePageBytes(it.path, it.data); perr != nil {
+					return pages, perr
 				}
-				if page, err = parsePageBytes(it.path, data); err != nil {
-					return pages, err
-				}
-				cache.put(parseCacheKey{it.key.path, sha256.Sum256(data)}, page)
+				cache.put(it.key, page)
 			}
 		}
 		if it.err != nil {
@@ -695,7 +692,9 @@ func computePageMeta(p *Page) {
 				safe = append(safe, s)
 			}
 		}
-		seg = strings.Join(safe, "/")
+		if len(safe) > 0 {
+			seg = strings.Join(safe, "/")
+		}
 	}
 	if dir == "." {
 		p.URL = "/" + seg + "/"

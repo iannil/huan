@@ -221,6 +221,37 @@ func (d *markdownDisk) packPath() string {
 	return filepath.Join(d.dir, "pack-"+hex.EncodeToString(ns[:8])+".mdpack")
 }
 
+func appendMarkdownVal(buf []byte, v markdownValue) []byte {
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(v.WordCount))
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v.HTML)))
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v.Plain)))
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v.Summary)))
+	buf = append(buf, v.HTML...)
+	buf = append(buf, v.Plain...)
+	return append(buf, v.Summary...)
+}
+
+func readMarkdownVal(data []byte, off int) (markdownValue, int, bool) {
+	if off+16 > len(data) {
+		return markdownValue{}, 0, false
+	}
+	wc := int(int32(binary.LittleEndian.Uint32(data[off : off+4])))
+	hLen := int(binary.LittleEndian.Uint32(data[off+4 : off+8]))
+	pLen := int(binary.LittleEndian.Uint32(data[off+8 : off+12]))
+	sLen := int(binary.LittleEndian.Uint32(data[off+12 : off+16]))
+	off += 16
+	if wc < 0 || hLen < 0 || pLen < 0 || sLen < 0 || off+hLen+pLen+sLen > len(data) {
+		return markdownValue{}, 0, false
+	}
+	v := markdownValue{
+		HTML:      string(data[off : off+hLen]),
+		Plain:     string(data[off+hLen : off+hLen+pLen]),
+		Summary:   string(data[off+hLen+pLen : off+hLen+pLen+sLen]),
+		WordCount: wc,
+	}
+	return v, off + hLen + pLen + sLen, true
+}
+
 func (c *MarkdownCache) loadPack() {
 	data, err := os.ReadFile(c.disk.packPath())
 	if err != nil || len(data) < 8 || string(data[0:4]) != markdownPackMagic {
@@ -228,31 +259,33 @@ func (c *MarkdownCache) loadPack() {
 	}
 	count := int(binary.LittleEndian.Uint32(data[4:8]))
 	off := 8
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[markdownKey]*list.Element, count)
+	}
 	for range count {
-		if off+sha256.Size*3+16 > len(data) {
+		if off+sha256.Size*3 > len(data) {
 			return
 		}
 		var k markdownKey
 		copy(k.Raw[:], data[off:off+32])
 		copy(k.Expanded[:], data[off+32:off+64])
 		copy(k.Markup[:], data[off+64:off+96])
-		off += 96
-		wc := int(int32(binary.LittleEndian.Uint32(data[off : off+4])))
-		hLen := int(binary.LittleEndian.Uint32(data[off+4 : off+8]))
-		pLen := int(binary.LittleEndian.Uint32(data[off+8 : off+12]))
-		sLen := int(binary.LittleEndian.Uint32(data[off+12 : off+16]))
-		off += 16
-		if wc < 0 || hLen < 0 || pLen < 0 || sLen < 0 || off+hLen+pLen+sLen > len(data) {
+		v, nextOff, ok := readMarkdownVal(data, off+96)
+		if !ok {
 			return
 		}
-		v := markdownValue{
-			HTML:      string(data[off : off+hLen]),
-			Plain:     string(data[off+hLen : off+hLen+pLen]),
-			Summary:   string(data[off+hLen+pLen : off+hLen+pLen+sLen]),
-			WordCount: wc,
+		off = nextOff
+		sz := v.size()
+		if c.maxBytes > 0 && (sz > c.maxBytes || c.bytes+sz > c.maxBytes) {
+			continue
 		}
-		off += hLen + pLen + sLen
-		c.putMemoryValue(k, v, true)
+		if _, dup := c.entries[k]; dup {
+			continue
+		}
+		c.entries[k] = c.lru.PushBack(markdownEntry{key: k, value: v})
+		c.bytes += sz
 	}
 }
 
@@ -277,22 +310,20 @@ func (c *MarkdownCache) flushPack() error {
 		buf = append(buf, ent.key.Raw[:]...)
 		buf = append(buf, ent.key.Expanded[:]...)
 		buf = append(buf, ent.key.Markup[:]...)
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(ent.value.WordCount))
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(ent.value.HTML)))
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(ent.value.Plain)))
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(ent.value.Summary)))
-		buf = append(buf, ent.value.HTML...)
-		buf = append(buf, ent.value.Plain...)
-		buf = append(buf, ent.value.Summary...)
+		buf = appendMarkdownVal(buf, ent.value)
 	}
 	f, err := os.CreateTemp(c.disk.dir, ".mdpack-*")
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
-	if _, err = f.Write(buf); err == nil && f.Close() == nil && os.Rename(tmp, c.disk.packPath()) == nil {
-		c.disk.dirty.Store(false)
-		return nil
+	if _, err = f.Write(buf); err == nil {
+		if err = f.Close(); err == nil {
+			if err = os.Rename(tmp, c.disk.packPath()); err == nil {
+				c.disk.dirty.Store(false)
+				return nil
+			}
+		}
 	}
 	_ = f.Close()
 	_ = os.Remove(tmp)
@@ -331,19 +362,10 @@ func (d *markdownDisk) path(id [sha256.Size]byte) string {
 func (d *markdownDisk) limit() int64 { return min(d.maxBytes, maxMarkdownDiskEntry) }
 
 func encodeMarkdownDiskRec(id [sha256.Size]byte, v markdownValue) []byte {
-	n := markdownDiskHdrBytes + len(v.HTML) + len(v.Plain) + len(v.Summary)
-	b := make([]byte, n)
-	copy(b[0:4], markdownDiskMagic)
-	copy(b[4:36], id[:])
-	binary.LittleEndian.PutUint32(b[36:40], uint32(v.WordCount))
-	binary.LittleEndian.PutUint32(b[40:44], uint32(len(v.HTML)))
-	binary.LittleEndian.PutUint32(b[44:48], uint32(len(v.Plain)))
-	binary.LittleEndian.PutUint32(b[48:52], uint32(len(v.Summary)))
-	off := markdownDiskHdrBytes
-	off += copy(b[off:], v.HTML)
-	off += copy(b[off:], v.Plain)
-	copy(b[off:], v.Summary)
-	return b
+	b := make([]byte, 0, markdownDiskHdrBytes+len(v.HTML)+len(v.Plain)+len(v.Summary))
+	b = append(b, markdownDiskMagic...)
+	b = append(b, id[:]...)
+	return appendMarkdownVal(b, v)
 }
 
 func decodeMarkdownDiskRec(data []byte, wantID [sha256.Size]byte) (markdownValue, bool) {
@@ -355,20 +377,8 @@ func decodeMarkdownDiskRec(data []byte, wantID [sha256.Size]byte) (markdownValue
 	if gotID != wantID {
 		return markdownValue{}, false
 	}
-	wc := int(int32(binary.LittleEndian.Uint32(data[36:40])))
-	hLen := int(binary.LittleEndian.Uint32(data[40:44]))
-	pLen := int(binary.LittleEndian.Uint32(data[44:48]))
-	sLen := int(binary.LittleEndian.Uint32(data[48:52]))
-	if wc < 0 || hLen < 0 || pLen < 0 || sLen < 0 || markdownDiskHdrBytes+hLen+pLen+sLen != len(data) {
-		return markdownValue{}, false
-	}
-	off := markdownDiskHdrBytes
-	html := string(data[off : off+hLen])
-	off += hLen
-	plain := string(data[off : off+pLen])
-	off += pLen
-	summary := string(data[off : off+sLen])
-	return markdownValue{HTML: html, Plain: plain, Summary: summary, WordCount: wc}, true
+	v, nextOff, ok := readMarkdownVal(data, 36)
+	return v, ok && nextOff == len(data)
 }
 
 func (d *markdownDisk) load(key markdownKey) (markdownValue, bool) {

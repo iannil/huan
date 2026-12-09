@@ -77,7 +77,7 @@ func (r *Registry) Expand(body string, page *content.Page, site *content.Site) (
 			}
 			handler, ok := r.handlers[name]
 			if !ok {
-				pos = endIdx
+				pos = openEnd
 				continue
 			}
 			out, err := handler(&Context{Params: parseParams(argsStr), Inner: inner, Page: page, Site: site})

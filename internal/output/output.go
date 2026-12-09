@@ -44,15 +44,16 @@ var (
 
 type (
 	Writer struct {
-		mu                              sync.Mutex
-		pathLocks                       [256]sync.Mutex
-		publishDir, absPub, resolvedPub string
-		pubOnce                         sync.Once
-		ioSem                           chan struct{}
-		minifier                        *Minifier
-		canonOpts                       *CanonifyOptions
-		dirs, verifiedDirs              sync.Map
-		written, failures, bytes        atomic.Int64
+		mu                       sync.Mutex
+		pathLocks                [256]sync.Mutex
+		publishDir, absPub       string
+		resolvedPub              atomic.Pointer[string]
+		pubOnce                  sync.Once
+		ioSem                    chan struct{}
+		minifier                 *Minifier
+		canonOpts                *CanonifyOptions
+		dirs, verifiedDirs       sync.Map
+		written, failures, bytes atomic.Int64
 	}
 	recordedPayload struct {
 		str   string
@@ -101,6 +102,33 @@ func URLToFilePath(url, publishDir string) string {
 	return filepath.Join(publishDir, "index.html")
 }
 
+func (w *Writer) resolvePubDir() string {
+	if p := w.resolvedPub.Load(); p != nil {
+		return *p
+	}
+	if r, err := filepath.EvalSymlinks(w.absPub); err == nil {
+		w.resolvedPub.Store(&r)
+		return r
+	}
+	// Resolve deepest existing ancestor so confinement holds even before publishDir is created.
+	cur := w.absPub
+	var tail []string
+	for {
+		if r, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				r = filepath.Join(r, tail[i])
+			}
+			return r
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return w.absPub
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
 func (w *Writer) confinedPath(relPath string) (string, error) {
 	w.pubOnce.Do(func() {
 		if abs, err := filepath.Abs(w.publishDir); err == nil {
@@ -109,7 +137,7 @@ func (w *Writer) confinedPath(relPath string) (string, error) {
 			w.absPub = filepath.Clean(w.publishDir)
 		}
 		if r, err := filepath.EvalSymlinks(w.absPub); err == nil {
-			w.resolvedPub = r
+			w.resolvedPub.Store(&r)
 		}
 	})
 	fullPath := PathToFilePath(relPath, w.publishDir)
@@ -121,29 +149,34 @@ func (w *Writer) confinedPath(relPath string) (string, error) {
 	if rel, err := filepath.Rel(w.absPub, absFull); err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+sep) {
 		return "", fmt.Errorf("output path %q escapes publish directory", relPath)
 	}
+	resolvedPub := w.resolvePubDir()
 	absDir := filepath.Dir(absFull)
-	if w.resolvedPub != "" {
-		if openNoFollowFlag == 0 {
-			if info, err := os.Lstat(absFull); err == nil && info.Mode()&os.ModeSymlink != 0 {
-				return "", fmt.Errorf("output path %q targets a symlink", relPath)
-			}
+	if openNoFollowFlag == 0 {
+		if info, err := os.Lstat(absFull); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("output path %q targets a symlink", relPath)
 		}
-		if _, verified := w.verifiedDirs.Load(absDir); !verified {
-			for check := absDir; check != w.absPub && strings.HasPrefix(check, w.absPub+sep); check = filepath.Dir(check) {
-				if _, ok := w.verifiedDirs.Load(check); ok {
-					break
-				}
-				if _, lerr := os.Lstat(check); lerr != nil {
-					continue
-				}
-				if rc, err := filepath.EvalSymlinks(check); err == nil {
-					if r2, rerr := filepath.Rel(w.resolvedPub, rc); rerr != nil || r2 == ".." || strings.HasPrefix(r2, ".."+sep) {
-						return "", fmt.Errorf("output path %q escapes publish directory via symlink", relPath)
-					}
-					w.verifiedDirs.Store(check, struct{}{})
-					break
-				}
+	}
+	if _, verified := w.verifiedDirs.Load(absDir); !verified {
+		for check := absDir; check != w.absPub && strings.HasPrefix(check, w.absPub+sep); check = filepath.Dir(check) {
+			if _, ok := w.verifiedDirs.Load(check); ok {
+				break
 			}
+			info, lerr := os.Lstat(check)
+			if lerr != nil {
+				continue
+			}
+			rc, err := filepath.EvalSymlinks(check)
+			if err != nil {
+				if info.Mode()&os.ModeSymlink != 0 {
+					return "", fmt.Errorf("output path %q escapes publish directory via symlink", relPath)
+				}
+				continue
+			}
+			if r2, rerr := filepath.Rel(resolvedPub, rc); rerr != nil || r2 == ".." || strings.HasPrefix(r2, ".."+sep) {
+				return "", fmt.Errorf("output path %q escapes publish directory via symlink", relPath)
+			}
+			w.verifiedDirs.Store(check, struct{}{})
+			break
 		}
 	}
 	return fullPath, nil
@@ -290,8 +323,42 @@ func (w *Writer) CopyStatic(srcDir string, excludes []string) error {
 	return cmp.Or(w.recordFail(walkErr), firstErr)
 }
 
+func scanCloneableDir(src string) (files, totalBytes int64, ok bool) {
+	ok = true
+	err := filepath.WalkDir(src, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			ok = false
+			return filepath.SkipAll
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			ok = false
+			return filepath.SkipAll
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			ok = false
+			return filepath.SkipAll
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			ok = false
+			return filepath.SkipAll
+		}
+		files++
+		totalBytes += info.Size()
+		return nil
+	})
+	return files, totalBytes, ok && err == nil
+}
+
 func (w *Writer) tryCloneDir(src, relPath string) bool {
 	if openNoFollowFlag == 0 {
+		return false
+	}
+	files, totalBytes, ok := scanCloneableDir(src)
+	if !ok {
 		return false
 	}
 	var cloned bool
@@ -305,6 +372,8 @@ func (w *Writer) tryCloneDir(src, relPath string) bool {
 		}
 		if err := cloneFile(src, dst); err == nil {
 			w.dirs.Store(dst, struct{}{})
+			w.written.Add(files)
+			w.bytes.Add(totalBytes)
 			cloned = true
 		}
 		return nil
@@ -462,19 +531,23 @@ func applyCanonifyOutsideCode(html, base string, obs func(string)) string {
 }
 
 func canonifySegment(html, base string, obs func(string)) string {
-	html = rewriteCanonifyAttributes(html, base, 0, obs)
-	html = rewriteCanonifyAttributes(html, base, 1, obs)
-	if strings.Contains(base, "$") {
-		return canonifyBareRootRe.ReplaceAllString(html, "${1}"+base+"/${2}")
+	if strings.Contains(base, "$") || strings.Contains(base, "href") || strings.Contains(base, "src") {
+		html = rewriteCanonifyAttributesSinglePass(html, base, 0, obs)
+		html = rewriteCanonifyAttributesSinglePass(html, base, 1, obs)
+		if strings.Contains(base, "$") {
+			return canonifyBareRootRe.ReplaceAllString(html, "${1}"+base+"/${2}")
+		}
+		return rewriteCanonifyAttributesSinglePass(html, base, 2, obs)
 	}
-	return rewriteCanonifyAttributes(html, base, 2, obs)
+	return rewriteCanonifyAttributesSinglePass(html, base, 3, obs)
 }
 
 func canonifySpace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'
 }
 
-func rewriteCanonifyAttributes(html, base string, mode uint8, obs func(string)) string {
+// mode: 0=quoted only, 1=unquoted path, 2=bare root, 3=fused single pass.
+func rewriteCanonifyAttributesSinglePass(html, base string, mode uint8, obs func(string)) string {
 	var sb strings.Builder
 	copied, changed := 0, false
 	for pos := 0; pos < len(html); {
@@ -492,8 +565,10 @@ func rewriteCanonifyAttributes(html, base string, mode uint8, obs func(string)) 
 		} else {
 			continue
 		}
-		if mode == 0 {
+		hadSpace := false
+		if mode == 0 || mode == 3 {
 			for cur < len(html) && canonifySpace(html[cur]) {
+				hadSpace = true
 				cur++
 			}
 		}
@@ -501,22 +576,24 @@ func rewriteCanonifyAttributes(html, base string, mode uint8, obs func(string)) 
 			continue
 		}
 		cur++
-		if mode == 0 {
+		if mode == 0 || mode == 3 {
 			for cur < len(html) && canonifySpace(html[cur]) {
+				hadSpace = true
 				cur++
 			}
-			if cur >= len(html) || html[cur] != '"' {
-				continue
-			}
-			cur++
 		}
-		if cur >= len(html) || html[cur] != '/' {
+		if cur >= len(html) {
 			continue
 		}
-		pathStart, valueEnd := cur, cur+1
-		cur++
-		switch mode {
-		case 0:
+		var pathStart, valueEnd int
+		var nested string
+		if (mode == 0 || mode == 3) && html[cur] == '"' {
+			cur++
+			if cur >= len(html) || html[cur] != '/' {
+				continue
+			}
+			pathStart = cur
+			cur++
 			end := strings.IndexByte(html[cur:], '"')
 			if end < 0 {
 				pos = len(html)
@@ -528,23 +605,38 @@ func rewriteCanonifyAttributes(html, base string, mode uint8, obs func(string)) 
 				continue
 			}
 			valueEnd = cur - 1
-		case 1:
-			for cur < len(html) && !canonifySpace(html[cur]) && html[cur] != '"' && html[cur] != '/' && html[cur] != '>' {
-				cur++
+			if mode == 3 {
+				sub := html[pathStart:cur]
+				if strings.Contains(sub, "href=") || strings.Contains(sub, "src=") {
+					nested = rewriteCanonifyAttributesSinglePass(rewriteCanonifyAttributesSinglePass(sub, base, 1, obs), base, 2, obs)
+				}
 			}
-			if cur == pathStart+1 {
-				continue
-			}
-			pos, valueEnd = cur, cur
-			for valueEnd < len(html) && !canonifySpace(html[valueEnd]) && html[valueEnd] != '"' && html[valueEnd] != '>' {
-				valueEnd++
-			}
-		case 2:
-			if cur >= len(html) || (!canonifySpace(html[cur]) && html[cur] != '>') {
-				continue
-			}
+		} else if mode != 0 && !hadSpace && html[cur] == '/' {
+			pathStart = cur
 			cur++
-			pos, valueEnd = cur, cur-1
+			if cur < len(html) && (canonifySpace(html[cur]) || html[cur] == '>') {
+				if mode == 1 {
+					continue
+				}
+				cur++
+				pos, valueEnd = cur, cur-1
+			} else {
+				if mode == 2 {
+					continue
+				}
+				for cur < len(html) && !canonifySpace(html[cur]) && html[cur] != '"' && html[cur] != '/' && html[cur] != '>' {
+					cur++
+				}
+				if cur == pathStart+1 {
+					continue
+				}
+				pos, valueEnd = cur, cur
+				for valueEnd < len(html) && !canonifySpace(html[valueEnd]) && html[valueEnd] != '"' && html[valueEnd] != '>' {
+					valueEnd++
+				}
+			}
+		} else {
+			continue
 		}
 		if obs != nil {
 			obs(html[pathStart:valueEnd])
@@ -555,7 +647,11 @@ func rewriteCanonifyAttributes(html, base string, mode uint8, obs func(string)) 
 		}
 		sb.WriteString(html[copied:pathStart])
 		sb.WriteString(base)
-		sb.WriteString(html[pathStart:cur])
+		if nested != "" {
+			sb.WriteString(nested)
+		} else {
+			sb.WriteString(html[pathStart:cur])
+		}
 		copied = cur
 	}
 	if !changed {

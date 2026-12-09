@@ -133,6 +133,7 @@ type (
 	renderWorker struct {
 		tmpl *template.Template
 		site *SiteContext
+		buf  bytes.Buffer
 	}
 	Loader struct {
 		themeDir, layoutsDir string
@@ -618,12 +619,18 @@ func (r *Renderer) Render(templateName string, ctx *Context) (string, error) {
 		}
 	}
 	worker.site = ctx.Site
-	defer func() { worker.site = nil; r.workers.Put(worker) }()
-	var buf strings.Builder
-	if err := worker.tmpl.ExecuteTemplate(&buf, templateName, ctx); err != nil {
+	worker.buf.Reset()
+	defer func() {
+		worker.site = nil
+		if worker.buf.Cap() > 256<<10 {
+			worker.buf = bytes.Buffer{}
+		}
+		r.workers.Put(worker)
+	}()
+	if err := worker.tmpl.ExecuteTemplate(&worker.buf, templateName, ctx); err != nil {
 		return "", fmt.Errorf("execute %s: %w", templateName, err)
 	}
-	return buf.String(), nil
+	return worker.buf.String(), nil
 }
 func (r *Renderer) newWorker() (*renderWorker, error) {
 	cloned, err := r.tmpl.Clone()
@@ -789,14 +796,52 @@ func replaceDottedFuncs(content string) string {
 		}
 		out.WriteString(content[i : i+open])
 		i += open
-		closeIdx := strings.Index(content[i+2:], "}}")
-		if closeIdx < 0 {
-			out.WriteString(content[i:])
+		// Scan action respecting double-quoted and backtick string literals.
+		segStart := i
+		j := i + 2
+		foundClose := false
+		for j < len(content) {
+			ch := content[j]
+			if ch == '"' || ch == '`' {
+				out.WriteString(dottedFuncReplacer.Replace(content[segStart:j]))
+				litStart := j
+				j++
+				if ch == '"' {
+					for j < len(content) {
+						if content[j] == '\\' && j+1 < len(content) {
+							j += 2
+							continue
+						}
+						if content[j] == '"' {
+							j++
+							break
+						}
+						j++
+					}
+				} else {
+					for j < len(content) && content[j] != '`' {
+						j++
+					}
+					if j < len(content) {
+						j++
+					}
+				}
+				out.WriteString(content[litStart:j])
+				segStart = j
+				continue
+			}
+			if ch == '}' && j+1 < len(content) && content[j+1] == '}' {
+				out.WriteString(dottedFuncReplacer.Replace(content[segStart : j+2]))
+				i = j + 2
+				foundClose = true
+				break
+			}
+			j++
+		}
+		if !foundClose {
+			out.WriteString(content[segStart:])
 			break
 		}
-		end := i + closeIdx + 4
-		out.WriteString(dottedFuncReplacer.Replace(content[i:end]))
-		i = end
 	}
 	return out.String()
 }
@@ -1269,7 +1314,7 @@ func extractField(item interface{}, key string) interface{} {
 			return nil
 		}
 		f := rv.FieldByName(p)
-		if !f.IsValid() {
+		if !f.IsValid() || !f.CanInterface() {
 			return nil
 		}
 		cur = f.Interface()

@@ -107,9 +107,13 @@ func runBuildPipeline(opts Options, inputs *buildInputs) (*pipeline, error) {
 		cp2.Scratch = tmpl.NewScratch()
 		pageHomeCtx = &cp2
 	}
-	renderWg.Go(func() { p.measureVoid("pages render + write", p.renderPages) })
+	pagesDone := make(chan struct{})
 	renderWg.Go(func() {
-		p.measureVoid("feeds + specials", func() { p.renderFeedsAndSpecialsWith(pageHomeCtx, searchHomeCtx) })
+		defer close(pagesDone)
+		p.measureVoid("pages render + write", p.renderPages)
+	})
+	renderWg.Go(func() {
+		p.measureVoid("feeds + specials", func() { p.renderFeedsAndSpecialsWith(pageHomeCtx, searchHomeCtx, pagesDone) })
 	})
 	renderWg.Wait()
 	if err := opts.Timings.Measure(p.timingScope, "static + finalize", p.copyStaticAndFinalize); err != nil {
