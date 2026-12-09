@@ -2,6 +2,14 @@
 
 All notable changes to `huan` are documented in this file.
 
+## v0.15.10 (2026-12-09)
+
+### Highlights
+
+- **Activate In-Place Content-Hash Diff Full Builds (`zhurongshuo` `--full` 2.34s → `439 ms` core / `478 ms` CLI total!)**:
+  - Wired `Options.AllowInPlaceDiff` from `cmd/huan/build.go` (`snap.reason != snapshot.ReasonInProgress`) so `BuildMultiSite` activates `buildLanguagesInPlace` even after `startBuildSnapshot` marks the current build `in-progress`, while still failing closed after any previously interrupted build.
+  - On `zhurongshuo` (2,889 pages bilingual + all 7 `.so` plugins), `--full` rebuilds drop to **`439–499 ms` core / `478–555 ms` CLI total** (`pages render + write` `547 ms → 198 ms`), with `Stage-3` incremental at **`12.67 ms`**.
+
 ## v0.15.9 (2026-12-09)
 
 ### Highlights

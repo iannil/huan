@@ -32,7 +32,7 @@ type (
 		ParseCache                                                                          *content.ParseCache
 		SourceDir, OutputDir, LiveReloadURL, BaseURLOverride, StaticRoot, PersistentSnapDir string
 		IncludeDrafts, IncludeFuture, IncludeExpired, InjectLiveReload                      bool
-		CheckStaticParity, ParallelLanguages, DetachTrashCleanup                            bool
+		CheckStaticParity, ParallelLanguages, DetachTrashCleanup, AllowInPlaceDiff          bool
 		MinifyOverride                                                                      *bool
 		Logf                                                                                func(format string, args ...any)
 		CfgOverride                                                                         *config.Config

@@ -102,13 +102,13 @@ func cachedFileSHA256(p string) (string, error) {
 
 type (
 	siteBuildEnv struct {
-		cfg                                                                          *config.Config
-		sourceDir, outputDir, baseURLOverride, pluginsDir                            string
-		includeDrafts, includeFuture, includeExpired, parallelLanguages, detachTrash bool
-		minifyOverride                                                               *bool
-		reg                                                                          *plugin.Registry
-		themeMgr                                                                     *theme.Manager
-		pluginsLoaded                                                                bool
+		cfg                                                                                           *config.Config
+		sourceDir, outputDir, baseURLOverride, pluginsDir                                             string
+		includeDrafts, includeFuture, includeExpired, parallelLanguages, detachTrash, allowInPlace    bool
+		minifyOverride                                                                                *bool
+		reg                                                                                           *plugin.Registry
+		themeMgr                                                                                      *theme.Manager
+		pluginsLoaded                                                                                 bool
 	}
 	buildSnapshot struct {
 		cmd              *cobra.Command
@@ -180,7 +180,7 @@ func (e *siteBuildEnv) buildOpts(outputDir string, timings *build.Timings, mc *b
 		IncludeDrafts: e.includeDrafts, IncludeFuture: e.includeFuture, IncludeExpired: e.includeExpired,
 		BaseURLOverride: e.baseURLOverride, MinifyOverride: e.minifyOverride, PluginRegistry: e.reg, ThemeManager: e.themeMgr,
 		ParallelLanguages: e.cfg.IsMultiLanguage() && e.parallelLanguages, DetachTrashCleanup: e.detachTrash,
-		PersistentSnapDir: pSnapDir, PersistentHeader: pHeader,
+		AllowInPlaceDiff: e.allowInPlace, PersistentSnapDir: pSnapDir, PersistentHeader: pHeader,
 	}
 }
 func runBuild(cmd *cobra.Command, _ []string) (buildErr error) {
@@ -250,6 +250,7 @@ func runBuild(cmd *cobra.Command, _ []string) (buildErr error) {
 		pSnapDir, pHeader := "", (*snapshot.Header)(nil)
 		if snap != nil && snap.disabled == "" {
 			pSnapDir, pHeader = snap.dir, &snap.hdr
+			env.allowInPlace = snap.reason != snapshot.ReasonInProgress
 		}
 		if err = runSiteBuild(env, env.outputDir, timings, mc, func(format string, args ...any) { fmt.Fprintf(cmd.OutOrStdout(), format, args...) }, os.Stdout, pSnapDir, pHeader); err != nil {
 			return err

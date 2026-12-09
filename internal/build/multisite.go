@@ -89,7 +89,7 @@ func buildMultiSite(opts Options, captureEngines bool) (*MultiSiteResult, *confi
 		outIndexPath = filepath.Join(opts.PersistentSnapDir, "outindex.bin")
 	}
 	var prevOutIdx *output.InPlaceIndex
-	if opts.ParallelLanguages && len(specs) > 1 && outIndexPath != "" && fileStatOK(opts.OutputDir) && !snapshot.InProgress(opts.PersistentSnapDir) {
+	if opts.ParallelLanguages && len(specs) > 1 && outIndexPath != "" && opts.AllowInPlaceDiff && fileStatOK(opts.OutputDir) {
 		if idx, ierr := output.ReadInPlaceIndex(outIndexPath); ierr == nil && len(idx.Entries) > 0 {
 			prevOutIdx = idx
 		}
@@ -237,17 +237,18 @@ func buildLanguagesInPlace(opts Options, masterCfg *config.Config, specs []langu
 	wg.Wait()
 	for i, err := range errs {
 		if err != nil {
+			_ = os.Remove(outIndexPath)
 			return fmt.Errorf("build language %s: %w", specs[i].code, err)
 		}
 	}
 	merged := collectMultiLangInPlace(specs)
 	if err := output.RemoveStaleInPlace(opts.OutputDir, prevIdx.Entries, merged); err != nil {
+		_ = os.Remove(outIndexPath)
 		return fmt.Errorf("remove stale in-place outputs: %w", err)
 	}
 	if err := output.WriteInPlaceIndex(outIndexPath, &output.InPlaceIndex{BuildStartNS: buildStart.UnixNano(), Entries: merged}); err != nil {
 		return err
 	}
-	_ = snapshot.ClearInProgress(opts.PersistentSnapDir)
 	return nil
 }
 
