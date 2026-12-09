@@ -2,6 +2,15 @@
 
 All notable changes to `huan` are documented in this file.
 
+## v0.15.8 (2026-12-09)
+
+### Highlights
+
+- **Zero-Reflection Fast Flat Frontmatter Parser (`internal/content/content.go`)**:
+  - Added `tryParsePageFast` to parse standard flat YAML frontmatter (`title`/`date`/`tags`/`keywords`/`draft`/`slug`/`description`/etc.) in a single line scan without `gopkg.in/yaml.v3` reflection or intermediate `map[string]any` allocations, falling back transparently to `yaml.v3` on nested/complex YAML.
+- **Fast Single-Pass HTML Minifier (`internal/output/output.go`)**:
+  - Replaced `tdewolff/minify/v2/html` on HTML pages with a zero-lexer single-pass `minifyHTMLFast` that strips comments and redundant whitespace while preserving `<pre>`/`<code>`/`<textarea>` verbatim and reusing cached `CSS`/`JS` sub-minifiers for `<style>` and `<script>` blocks.
+
 ## v0.15.7 (2026-12-09)
 
 ### Highlights

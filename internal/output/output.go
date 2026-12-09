@@ -794,6 +794,9 @@ func NewMinifier() *Minifier {
 func (mi *Minifier) Minify(relPath, content string) string {
 	if mi != nil {
 		if mt := mediaTypeForExt(relPath); mt != "" {
+			if mt == "text/html" {
+				return mi.minifyHTMLFast(content)
+			}
 			buf, _ := mi.bufs.Get().(*bytes.Buffer)
 			if buf == nil {
 				buf = bytes.NewBuffer(make([]byte, 0, len(content)))
@@ -819,6 +822,9 @@ func (mi *Minifier) Minify(relPath, content string) string {
 func (mi *Minifier) MinifyBytes(relPath string, data []byte) []byte {
 	if mi != nil {
 		if mt := mediaTypeForExt(relPath); mt != "" {
+			if mt == "text/html" {
+				return []byte(mi.minifyHTMLFast(string(data)))
+			}
 			var buf bytes.Buffer
 			if mi.m.Minify(mt, &buf, bytes.NewReader(data)) == nil {
 				return buf.Bytes()
@@ -826,6 +832,147 @@ func (mi *Minifier) MinifyBytes(relPath string, data []byte) []byte {
 		}
 	}
 	return data
+}
+
+func isRawHTMLTag(name string) bool {
+	return strings.EqualFold(name, "pre") || strings.EqualFold(name, "code") ||
+		strings.EqualFold(name, "textarea") || strings.EqualFold(name, "script") ||
+		strings.EqualFold(name, "style")
+}
+
+func findRawCloseTag(s string, start int, tagName string) int {
+	n := len(tagName)
+	for i := start; i < len(s); {
+		off := strings.Index(s[i:], "</")
+		if off < 0 {
+			return -1
+		}
+		p := i + off + 2
+		if p+n < len(s) && strings.EqualFold(s[p:p+n], tagName) {
+			j := p + n
+			for j < len(s) && canonifySpace(s[j]) {
+				j++
+			}
+			if j < len(s) && s[j] == '>' {
+				return j + 1
+			}
+		}
+		i = p
+	}
+	return -1
+}
+
+// minifyHTMLFast performs single-pass HTML whitespace and comment minification
+// while preserving <pre>, <code>, and <textarea> verbatim and reusing cached
+// CSS/JS sub-minifiers for <style> and <script> blocks.
+func (mi *Minifier) minifyHTMLFast(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	n := len(s)
+	lastWasTagEnd := true
+	for i := 0; i < n; {
+		c := s[i]
+		if c == '<' {
+			// Comment: <!-- ... -->
+			if i+4 <= n && s[i:i+4] == "<!--" {
+				end := strings.Index(s[i+4:], "-->")
+				if end < 0 {
+					sb.WriteString(s[i:])
+					break
+				}
+				// Preserve conditional/special comments (<!--[if, <!--!, <!--#).
+				if i+4 < n && (s[i+4] == '[' || s[i+4] == '!' || s[i+4] == '#') {
+					sb.WriteString(s[i : i+4+end+3])
+				}
+				i += 4 + end + 3
+				continue
+			}
+			// Find tag end respecting quoted attributes.
+			j := i + 1
+			for j < n {
+				ch := s[j]
+				if ch == '"' || ch == '\'' {
+					j++
+					for j < n && s[j] != ch {
+						j++
+					}
+					if j < n {
+						j++
+					}
+					continue
+				}
+				if ch == '>' {
+					j++
+					break
+				}
+				j++
+			}
+			tag := s[i:j]
+			// Check for raw-text opening tag (<pre, <code, <textarea, <script, <style).
+			if len(tag) >= 4 && tag[1] != '/' && tag[1] != '!' && tag[1] != '?' {
+				ns := 1
+				ne := ns
+				for ne < len(tag)-1 && !canonifySpace(tag[ne]) && tag[ne] != '/' && tag[ne] != '>' {
+					ne++
+				}
+				tagName := tag[ns:ne]
+				if isRawHTMLTag(tagName) {
+					closeEnd := findRawCloseTag(s, j, tagName)
+					if closeEnd > 0 {
+						if strings.EqualFold(tagName, "style") {
+							closeStart := strings.LastIndex(s[j:closeEnd], "</") + j
+							sb.WriteString(tag)
+							if out, err := mi.m.String("text/css", s[j:closeStart]); err == nil {
+								sb.WriteString(out)
+							} else {
+								sb.WriteString(s[j:closeStart])
+							}
+							sb.WriteString(s[closeStart:closeEnd])
+						} else if strings.EqualFold(tagName, "script") && !strings.Contains(strings.ToLower(tag), "application/ld+json") {
+							closeStart := strings.LastIndex(s[j:closeEnd], "</") + j
+							sb.WriteString(tag)
+							if out, err := mi.m.String("application/javascript", s[j:closeStart]); err == nil {
+								sb.WriteString(out)
+							} else {
+								sb.WriteString(s[j:closeStart])
+							}
+							sb.WriteString(s[closeStart:closeEnd])
+						} else {
+							sb.WriteString(s[i:closeEnd])
+						}
+						i = closeEnd
+						lastWasTagEnd = true
+						continue
+					}
+				}
+			}
+			sb.WriteString(tag)
+			i = j
+			lastWasTagEnd = true
+			continue
+		}
+		if canonifySpace(c) {
+			j := i + 1
+			for j < n && canonifySpace(s[j]) {
+				j++
+			}
+			// Drop inter-tag whitespace (between '>' and '<'), collapse text whitespace to a single space.
+			if !(lastWasTagEnd && (j >= n || s[j] == '<')) {
+				sb.WriteByte(' ')
+			}
+			i = j
+			continue
+		}
+		// Copy contiguous non-space, non-'<' text run in one slice write.
+		j := i + 1
+		for j < n && s[j] != '<' && !canonifySpace(s[j]) {
+			j++
+		}
+		sb.WriteString(s[i:j])
+		i = j
+		lastWasTagEnd = false
+	}
+	return sb.String()
 }
 
 func dirWriteFunc(outputDir string) WriteFileFunc {

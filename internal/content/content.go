@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -285,6 +286,9 @@ func ParseFrontmatter(data []byte) (map[string]interface{}, string, error) {
 }
 
 func LoadPageFromFrontmatterData(data []byte, relPath string) (*Page, error) {
+	if p, ok := tryParsePageFast(data, relPath); ok {
+		return p, nil
+	}
 	fm, body, err := ParseFrontmatter(data)
 	if err != nil {
 		return nil, fmt.Errorf("LoadPageFromFrontmatterData parse %s: %w", relPath, err)
@@ -293,11 +297,229 @@ func LoadPageFromFrontmatterData(data []byte, relPath string) (*Page, error) {
 }
 
 func parsePageBytes(path string, data []byte) (*Page, error) {
+	if p, ok := tryParsePageFast(data, ""); ok {
+		return p, nil
+	}
 	fm, body, err := ParseFrontmatter(data)
 	if err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 	return loadPageFromFrontmatter(fm, body, ""), nil
+}
+
+// tryParsePageFast parses simple flat YAML frontmatter without reflection or
+// map allocation, returning (nil, false) on any complex/ambiguous YAML so the
+// caller falls back to yaml.v3.
+func tryParsePageFast(data []byte, relPath string) (*Page, bool) {
+	trimmed := bytes.TrimSpace(data)
+	rest, ok := bytes.CutPrefix(trimmed, []byte(frontmatterDelim))
+	if !ok {
+		return loadPageFromFrontmatter(nil, string(trimmed), relPath), true
+	}
+	if r, ok := bytes.CutPrefix(rest, []byte("\r\n")); ok {
+		rest = r
+	} else if r, ok := bytes.CutPrefix(rest, []byte("\n")); ok {
+		rest = r
+	} else {
+		return loadPageFromFrontmatter(nil, string(trimmed), relPath), true
+	}
+	fmEnd, bodyStart := -1, -1
+	for pos := 0; pos <= len(rest); {
+		line, next := rest[pos:], len(rest)
+		if nl := bytes.IndexByte(line, '\n'); nl >= 0 {
+			line, next = line[:nl], pos+nl+1
+		}
+		if bytes.Equal(bytes.TrimRight(line, " \t\r"), []byte(frontmatterDelim)) {
+			fmEnd, bodyStart = pos, next
+			break
+		}
+		if next == len(rest) {
+			break
+		}
+		pos = next
+	}
+	if fmEnd < 0 {
+		return nil, false
+	}
+	p := &Page{RawContent: strings.TrimSpace(string(rest[bodyStart:])), RelPath: relPath, Version: versionCounter.Add(1)}
+	fm := string(rest[:fmEnd])
+	var listKey string
+	var lastmodRaw string
+	for pos := 0; pos < len(fm); {
+		nl := strings.IndexByte(fm[pos:], '\n')
+		var line string
+		if nl < 0 {
+			line, pos = fm[pos:], len(fm)
+		} else {
+			line, pos = fm[pos:pos+nl], pos+nl+1
+		}
+		line = strings.TrimRight(line, "\r")
+		trim := strings.TrimSpace(line)
+		if trim == "" || trim[0] == '#' {
+			continue
+		}
+		if line[0] == ' ' || line[0] == '\t' || line[0] == '-' {
+			if listKey != "" && strings.HasPrefix(trim, "- ") {
+				item, ok := parseFastScalar(strings.TrimSpace(trim[2:]))
+				if !ok {
+					return nil, false
+				}
+				if listKey == "tags" {
+					p.Tags = append(p.Tags, item)
+				} else if listKey == "keywords" {
+					p.Keywords = append(p.Keywords, item)
+				}
+				continue
+			}
+			// Nested mapping/list under another key: fall back to yaml.v3.
+			return nil, false
+		}
+		listKey = ""
+		colon := strings.IndexByte(line, ':')
+		if colon <= 0 {
+			return nil, false
+		}
+		key := strings.TrimSpace(line[:colon])
+		rawVal := strings.TrimSpace(line[colon+1:])
+		if key == "build" || key == "cascade" || key == "sitemap" {
+			return nil, false
+		}
+		if rawVal == "" {
+			if key == "tags" || key == "keywords" {
+				listKey = key
+			}
+			continue
+		}
+		if rawVal[0] == '|' || rawVal[0] == '>' || rawVal[0] == '&' || rawVal[0] == '*' || rawVal[0] == '{' {
+			return nil, false
+		}
+		switch key {
+		case "tags", "keywords":
+			items, ok := parseFastInlineSlice(rawVal)
+			if !ok {
+				return nil, false
+			}
+			if key == "tags" {
+				p.Tags = items
+			} else {
+				p.Keywords = items
+			}
+		case "draft", "hidden":
+			switch strings.ToLower(rawVal) {
+			case "true":
+				if key == "draft" {
+					p.Draft = true
+				} else {
+					p.Hidden = true
+				}
+			case "false":
+			default:
+				return nil, false
+			}
+		case "weight":
+			w, err := strconv.Atoi(rawVal)
+			if err != nil {
+				return nil, false
+			}
+			p.Weight = w
+		case "title", "description", "author", "image", "featured_image", "slug", "type", "date", "publishDate", "expiryDate", "lastmod":
+			val, ok := parseFastScalar(rawVal)
+			if !ok {
+				return nil, false
+			}
+			// Match yaml.v3 + strField normalization for unquoted ISO dates.
+			if (key == "date" || key == "publishDate" || key == "expiryDate" || key == "lastmod") && rawVal[0] != '"' && rawVal[0] != '\'' {
+				if t := parseDate(val); !t.IsZero() {
+					val = t.Format("2006-01-02T15:04:05Z07:00")
+				}
+			}
+			switch key {
+			case "title":
+				p.Title = val
+			case "description":
+				p.Description = val
+			case "author":
+				p.Author = val
+			case "image":
+				p.Image = val
+			case "featured_image":
+				p.FeaturedImage = val
+			case "slug":
+				p.Slug = val
+			case "type":
+				p.Type = val
+			case "date":
+				p.Date = val
+			case "publishDate":
+				p.PublishDate = val
+			case "expiryDate":
+				p.ExpiryDate = val
+			case "lastmod":
+				lastmodRaw = val
+			}
+		default:
+			// Unknown flat scalar/inline list is ignored by loadPageFromFrontmatter;
+			// only bail out if it starts a multi-line or complex construct (handled above).
+		}
+	}
+	p.DateParsed, p.PublishDateParsed, p.ExpiryDateParsed = parseDate(p.Date), parseDate(p.PublishDate), parseDate(p.ExpiryDate)
+	if p.PublishDateParsed.IsZero() {
+		p.PublishDateParsed = p.DateParsed
+	}
+	p.Lastmod, p.LastmodParsed = p.Date, p.DateParsed
+	if lastmodRaw != "" {
+		p.Lastmod, p.LastmodParsed = lastmodRaw, parseDate(lastmodRaw)
+	}
+	return p, true
+}
+
+func parseFastScalar(raw string) (string, bool) {
+	if raw == "" {
+		return "", true
+	}
+	if raw[0] == '"' {
+		if len(raw) < 2 || raw[len(raw)-1] != '"' || strings.ContainsAny(raw[1:len(raw)-1], `\"`) {
+			return "", false
+		}
+		return raw[1 : len(raw)-1], true
+	}
+	if raw[0] == '\'' {
+		if len(raw) < 2 || raw[len(raw)-1] != '\'' || strings.IndexByte(raw[1:len(raw)-1], '\'') >= 0 {
+			return "", false
+		}
+		return raw[1 : len(raw)-1], true
+	}
+	// Plain unquoted scalar: bail on inline comments, flow indicators, or null literals.
+	if strings.Contains(raw, " #") || raw[0] == '[' || raw[0] == '{' || raw == "null" || raw == "~" {
+		return "", false
+	}
+	return raw, true
+}
+
+func parseFastInlineSlice(raw string) ([]string, bool) {
+	if len(raw) < 2 || raw[0] != '[' || raw[len(raw)-1] != ']' {
+		return nil, false
+	}
+	inner := strings.TrimSpace(raw[1 : len(raw)-1])
+	if inner == "" {
+		return []string{}, true
+	}
+	if strings.ContainsAny(inner, `\'[]`) {
+		return nil, false
+	}
+	var out []string
+	for part := range strings.SplitSeq(inner, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		v, ok := parseFastScalar(part)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, v)
+	}
+	return out, true
 }
 
 func loadPageFromFrontmatter(fm map[string]interface{}, body, relPath string) *Page {
