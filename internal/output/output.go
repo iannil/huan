@@ -55,6 +55,7 @@ type (
 		dirs, verifiedDirs       sync.Map
 		written, failures, bytes atomic.Int64
 		freshDir                 bool
+		htmlTransforms           []func(relPath, html string) (string, error)
 	}
 	recordedPayload struct {
 		str   string
@@ -92,6 +93,9 @@ func NewWriterWithMinify(publishDir string) *Writer {
 }
 func (w *Writer) SetCanonify(opts CanonifyOptions) { w.canonOpts = &opts }
 func (w *Writer) SetFreshDir(fresh bool)           { w.freshDir = fresh }
+func (w *Writer) SetHTMLTransforms(fns ...func(relPath, html string) (string, error)) {
+	w.htmlTransforms = fns
+}
 func CleanPublishDir(publishDir string) error      { return os.RemoveAll(publishDir) }
 func PathToFilePath(rel, publishDir string) string {
 	return filepath.Join(publishDir, strings.TrimPrefix(rel, "/"))
@@ -194,10 +198,17 @@ func (w *Writer) Write(relPath, content string) error {
 	if w.minifier != nil {
 		content = w.minifier.Minify(relPath, content)
 	}
-	if w.canonOpts != nil && mediaTypeForExt(relPath) == "text/html" {
-		opts := *w.canonOpts
-		opts.IsHome = relPath == "index.html" || (strings.HasPrefix(relPath, "page/") && strings.HasSuffix(relPath, "/index.html"))
-		content = Canonify(content, opts)
+	if mediaTypeForExt(relPath) == "text/html" {
+		if w.canonOpts != nil {
+			opts := *w.canonOpts
+			opts.IsHome = relPath == "index.html" || (strings.HasPrefix(relPath, "page/") && strings.HasSuffix(relPath, "/index.html"))
+			content = Canonify(content, opts)
+		}
+		for _, fn := range w.htmlTransforms {
+			if out, err := fn(relPath, content); err == nil {
+				content = out
+			}
+		}
 	}
 	return w.writePayload(relPath, recordedPayload{str: content, isStr: true})
 }

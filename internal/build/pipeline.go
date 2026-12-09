@@ -54,8 +54,10 @@ type (
 		assetRefs    *assetRefs
 		siteCtx      *tmpl.SiteContext
 		lookup       map[*content.Page]*tmpl.Context
-		pageErrors   atomic.Int64
-		extraErrors  atomic.Int64
+		pageErrors    atomic.Int64
+		extraErrors   atomic.Int64
+		inMemoryHooks map[string]bool
+		staticCopied  bool
 	}
 	buildInputs struct {
 		pages       []*content.Page
@@ -167,6 +169,9 @@ func (p *pipeline) runOnOutputWritten() {
 		p.logf("  WARN: hook %s %s: %v\n", name, kind, err)
 	}
 	for _, h := range p.opts.PluginRegistry.All() {
+		if p.inMemoryHooks[h.Name()] {
+			continue
+		}
 		stage := "static + finalize/hook " + h.Name()
 		if ih, ok := h.(pkgplugin.IncrementalPostBuildHook); ok {
 			delta := pkgplugin.OutputDelta{Full: true}
@@ -398,6 +403,21 @@ func (p *pipeline) setupTemplatesAndWriter() error {
 	p.writer = newConfiguredWriter(p.opts.OutputDir, p.cfg, nil, p.assetRefs.record)
 	if !p.noClean && p.cfg.ShouldCleanPublishDir() && !sameDir(p.opts.OutputDir, p.opts.SourceDir) {
 		p.writer.SetFreshDir(true)
+	}
+	if p.opts.PluginRegistry != nil {
+		var transforms []func(string, string) (string, error)
+		for _, h := range p.opts.PluginRegistry.All() {
+			if th, ok := h.(pkgplugin.HTMLTransformHook); ok {
+				if p.inMemoryHooks == nil {
+					p.inMemoryHooks = make(map[string]bool)
+				}
+				p.inMemoryHooks[h.Name()] = true
+				transforms = append(transforms, th.TransformHTML)
+			}
+		}
+		if len(transforms) > 0 {
+			p.writer.SetHTMLTransforms(transforms...)
+		}
 	}
 	return nil
 }
@@ -669,8 +689,39 @@ func (p *pipeline) renderTo(tmplName string, ctx *tmpl.Context, rel, warnLabel s
 	}
 }
 
+func (p *pipeline) staticCanOverlap() bool {
+	// Overlap CopyStatic with renderPages when no static file can collide with rendered HTML/XML/JSON
+	// and no plugin requires post-write HTML transforms on static HTML files.
+	checkDir := func(dir string) bool {
+		if !fileStatOK(dir) {
+			return true
+		}
+		ok := true
+		_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			ext := strings.ToLower(filepath.Ext(d.Name()))
+			if ext == ".html" || ext == ".htm" || ext == ".xml" || ext == ".json" {
+				ok = false
+				return filepath.SkipAll
+			}
+			return nil
+		})
+		return ok
+	}
+	if themeName := DetectThemeName(p.opts.SourceDir); themeName != "" {
+		if !checkDir(filepath.Join(p.opts.SourceDir, "themes", themeName, "static")) {
+			return false
+		}
+	}
+	return checkDir(filepath.Join(p.opts.SourceDir, "static"))
+}
+
 func (p *pipeline) copyStaticAndFinalize() error {
-	p.measureVoid("static copy", p.copyStatic)
+	if !p.staticCopied {
+		p.measureVoid("static copy", p.copyStatic)
+	}
 	p.result.Errors += int(p.extraErrors.Load())
 	p.result.FilesWritten, p.result.BytesWritten = p.writer.Stats()
 	p.logf("Build complete.\n")

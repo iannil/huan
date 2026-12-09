@@ -49,6 +49,13 @@ type (
 		Plugin
 		OnOutputWritten(ctx context.Context, outputDir string) error
 	}
+	// HTMLTransformHook is an optional capability for post-build plugins that can
+	// transform rendered HTML in-memory right before Writer.Write persists it,
+	// eliminating a second full-directory disk read/write pass during full builds.
+	HTMLTransformHook interface {
+		Plugin
+		TransformHTML(relPath, html string) (string, error)
+	}
 	OutputDelta struct {
 		Full             bool
 		Changed, Removed []string

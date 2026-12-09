@@ -2,6 +2,15 @@
 
 All notable changes to `huan` are documented in this file.
 
+## v0.15.7 (2026-12-09)
+
+### Highlights
+
+- **In-Memory Pre-Write `HTMLTransformHook` (`pkg/plugin`, `internal/output`, `internal/build`, `plugins/seo-injector`)**:
+  - Added optional `pkg/plugin.HTMLTransformHook` capability so `seo-injector` transforms rendered HTML in-memory inside `Writer.Write` right before persisting to disk, eliminating the entire post-write `WalkDir` + 2,889-file disk re-read pass (~85–90 ms saved on `zhurongshuo`).
+- **Overlapped `CopyStatic` Execution (`internal/build/build.go`, `pipeline.go`)**:
+  - Overlapped `copyStatic` concurrently with `renderPages` and `renderFeedsAndSpecials` whenever `static/` contains no colliding `.html`/`.xml`/`.json` files (~65–85 ms saved on wall-clock time).
+
 ## v0.15.6 (2026-12-09)
 
 ### Highlights

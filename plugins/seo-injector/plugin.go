@@ -134,6 +134,26 @@ func (p *SEOInjector) ProcessOutput(ctx context.Context, outputDir string, delta
 	})
 }
 
+// TransformHTML implements plugin.HTMLTransformHook, performing SEO meta tag
+// injection in-memory right before Writer.Write persists the file.
+func (p *SEOInjector) TransformHTML(relPath, src string) (string, error) {
+	rel := filepath.ToSlash(strings.TrimPrefix(relPath, "/"))
+	opts := &InjectOptions{
+		DescriptionMaxLength: p.cfg.DescriptionMaxLength,
+		DefaultOGImage:       p.cfg.DefaultOGImage,
+		InjectOG:             p.cfg.InjectOG,
+		InjectTwitter:        p.cfg.InjectTwitter,
+		PageURL:              "/" + rel,
+		PageKind:             p.guessKind(rel),
+	}
+	analysis, done := analyzeHTMLFast(src, opts)
+	if done {
+		return src, nil
+	}
+	opts.PageTitle = analysis.title
+	return injectHTML(src, opts, analysis)
+}
+
 // processFile reads, injects, and writes a single HTML file.
 func (p *SEOInjector) processFile(filePath, outputDir string) error {
 	opts := &InjectOptions{
@@ -213,4 +233,7 @@ func (p *SEOInjector) guessKind(relPath string) string {
 }
 
 // Ensure compile-time interface satisfaction.
-var _ plugin.IncrementalPostBuildHook = (*SEOInjector)(nil)
+var (
+	_ plugin.IncrementalPostBuildHook = (*SEOInjector)(nil)
+	_ plugin.HTMLTransformHook        = (*SEOInjector)(nil)
+)

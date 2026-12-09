@@ -116,6 +116,10 @@ func runBuildPipeline(opts Options, inputs *buildInputs) (*pipeline, error) {
 	renderWg.Go(func() {
 		p.measureVoid("feeds + specials", func() { p.renderFeedsAndSpecialsWith(pageHomeCtx, searchHomeCtx, pagesDone) })
 	})
+	if p.staticCanOverlap() {
+		p.staticCopied = true
+		renderWg.Go(func() { p.measureVoid("static copy", p.copyStatic) })
+	}
 	renderWg.Wait()
 	if err := opts.Timings.Measure(p.timingScope, "static + finalize", p.copyStaticAndFinalize); err != nil {
 		return p, err
