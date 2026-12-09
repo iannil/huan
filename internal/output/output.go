@@ -56,6 +56,7 @@ type (
 		written, failures, bytes atomic.Int64
 		freshDir                 bool
 		htmlTransforms           []func(relPath, html string) (string, error)
+		inPlace                  *inPlaceState
 	}
 	recordedPayload struct {
 		str   string
@@ -225,12 +226,27 @@ func (w *Writer) WriteBytes(relPath string, data []byte) error {
 }
 
 func (w *Writer) writePayload(relPath string, p recordedPayload) error {
+	var hash [16]byte
+	if w.inPlace != nil {
+		if p.isStr {
+			hash = hash128String(p.str)
+		} else {
+			hash = hash128Bytes(p.bytes)
+		}
+	}
 	return w.withPathLock(relPath, func(fullPath string) error {
-		return w.emitFile(fullPath, p.size(), func(dst string) error {
+		if w.trySkipInPlace(relPath, fullPath, p.size(), hash) {
+			return nil
+		}
+		if err := w.emitFile(fullPath, p.size(), func(dst string) error {
 			return retryPermission(dst, func() error {
 				return p.writeFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|openNoFollowFlag, 0644)
 			})
-		})
+		}); err != nil {
+			return err
+		}
+		w.recordInPlaceWritten(relPath, fullPath, p.size(), hash)
+		return nil
 	})
 }
 
@@ -373,7 +389,7 @@ func scanCloneableDir(src string) (files, totalBytes int64, ok bool) {
 }
 
 func (w *Writer) tryCloneDir(src, relPath string) bool {
-	if openNoFollowFlag == 0 {
+	if openNoFollowFlag == 0 || w.inPlace != nil {
 		return false
 	}
 	files, totalBytes, ok := scanCloneableDir(src)
@@ -406,6 +422,25 @@ func (w *Writer) copyFile(src, relPath string) error {
 
 func (w *Writer) copyFileSized(src, relPath string, size int64) error {
 	return w.withPathLock(relPath, func(dst string) error {
+		if w.inPlace != nil {
+			data, err := os.ReadFile(src)
+			if err != nil {
+				return w.recordFail(fmt.Errorf("read %s: %w", src, err))
+			}
+			sz, h := int64(len(data)), hash128Bytes(data)
+			if w.trySkipInPlace(relPath, dst, sz, h) {
+				return nil
+			}
+			if err := w.emitFile(dst, sz, func(t string) error {
+				return retryPermission(t, func() error {
+					return recordedPayload{bytes: data}.writeFile(t, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|openNoFollowFlag, 0644)
+				})
+			}); err != nil {
+				return err
+			}
+			w.recordInPlaceWritten(relPath, dst, sz, h)
+			return nil
+		}
 		if size < 0 {
 			info, err := os.Stat(src)
 			if err != nil {

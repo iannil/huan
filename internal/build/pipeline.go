@@ -383,6 +383,9 @@ func sameDir(a, b string) bool {
 }
 
 func (p *pipeline) setupTemplatesAndWriter() error {
+	if p.opts.inPlaceNoClean {
+		p.noClean = true
+	}
 	if !p.noClean && p.cfg.ShouldCleanPublishDir() && !sameDir(p.opts.OutputDir, p.opts.SourceDir) {
 		if err := p.opts.Timings.Measure(p.timingScope, "setup templates + writer/cleanup", p.cleanPublishDir); err != nil {
 			return fmt.Errorf("clean publish dir: %w", err)
@@ -418,6 +421,18 @@ func (p *pipeline) setupTemplatesAndWriter() error {
 		if len(transforms) > 0 {
 			p.writer.SetHTMLTransforms(transforms...)
 		}
+	}
+	if p.opts.inPlaceRecord {
+		var neverSkip map[string]bool
+		if p.opts.PluginRegistry != nil {
+			for _, h := range p.opts.PluginRegistry.All() {
+				if !p.inMemoryHooks[h.Name()] {
+					neverSkip = map[string]bool{".xml": true}
+					break
+				}
+			}
+		}
+		p.writer.EnableInPlaceIndex(p.opts.inPlacePrev, p.opts.inPlacePrefix, p.opts.inPlaceSkip, neverSkip)
 	}
 	return nil
 }

@@ -2,6 +2,14 @@
 
 All notable changes to `huan` are documented in this file.
 
+## v0.15.9 (2026-12-09)
+
+### Highlights
+
+- **In-Place Content-Hash Diff Full Builds (`HUANOI01` `outindex.bin`)**:
+  - Added compact binary `InPlaceIndex` (`internal/output/inplace.go`) and wired parallel in-place skip-unchanged full builds into `BuildMultiSite` (`internal/build/multisite.go`, `pipeline.go`).
+  - When rebuilding into an existing publish directory with a valid `outindex.bin`, files whose rendered bytes and on-disk `Lstat` match are skipped (0 `open`/`mkdir`/`write`/`unlink` syscalls), changed/new files are written in place, and stale files are safely removed with macOS case-alias (`os.SameFile`) and `in-progress` crash guards.
+
 ## v0.15.8 (2026-12-09)
 
 ### Highlights

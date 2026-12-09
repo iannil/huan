@@ -13,6 +13,7 @@ import (
 	"github.com/iannil/huan/internal/build/snapshot"
 	"github.com/iannil/huan/internal/config"
 	"github.com/iannil/huan/internal/content"
+	"github.com/iannil/huan/internal/output"
 	"github.com/iannil/huan/internal/plugin"
 	tmpl "github.com/iannil/huan/internal/template"
 	"github.com/iannil/huan/internal/theme"
@@ -46,6 +47,9 @@ type (
 		MaxWorkers                                                                          int
 		Engine                                                                              *IncrementalEngine
 		PersistentHeader                                                                    *snapshot.Header
+		inPlacePrev                                                                         *output.InPlaceIndex
+		inPlacePrefix                                                                       string
+		inPlaceRecord, inPlaceSkip, inPlaceNoClean                                          bool
 	}
 	RenderPageFunc func(pg *content.Page) (string, error)
 	Result         struct {

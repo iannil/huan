@@ -12,8 +12,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iannil/huan/internal/build/snapshot"
 	"github.com/iannil/huan/internal/config"
 	"github.com/iannil/huan/internal/content"
+	"github.com/iannil/huan/internal/output"
 )
 
 type (
@@ -82,11 +84,41 @@ func buildMultiSite(opts Options, captureEngines bool) (*MultiSiteResult, *confi
 	result := &MultiSiteResult{}
 	var trashWg sync.WaitGroup
 	defer trashWg.Wait()
-	if opts.ParallelLanguages && len(specs) > 1 {
+	outIndexPath := ""
+	if opts.PersistentSnapDir != "" && masterCfg.ShouldCleanPublishDir() && !sameDir(opts.OutputDir, opts.SourceDir) {
+		outIndexPath = filepath.Join(opts.PersistentSnapDir, "outindex.bin")
+	}
+	var prevOutIdx *output.InPlaceIndex
+	if opts.ParallelLanguages && len(specs) > 1 && outIndexPath != "" && fileStatOK(opts.OutputDir) && !snapshot.InProgress(opts.PersistentSnapDir) {
+		if idx, ierr := output.ReadInPlaceIndex(outIndexPath); ierr == nil && len(idx.Entries) > 0 {
+			prevOutIdx = idx
+		}
+	}
+	if opts.ParallelLanguages && len(specs) > 1 && prevOutIdx != nil {
+		if err := opts.Timings.Measure("multi", "parallel in-place language builds", func() error {
+			return buildLanguagesInPlace(opts, masterCfg, specs, inputs, prevOutIdx, outIndexPath, multiStart)
+		}); err != nil {
+			return result, nil, nil, nil, err
+		}
+	} else if opts.ParallelLanguages && len(specs) > 1 {
+		if outIndexPath != "" {
+			for i := range specs {
+				specs[i].opts.inPlaceRecord = true
+				if !specs[i].isDefault {
+					specs[i].opts.inPlacePrefix = specs[i].urlPrefix
+				}
+			}
+		}
 		if err := opts.Timings.Measure("multi", "parallel language builds", func() error {
 			return buildLanguagesParallel(opts, masterCfg, specs, inputs, &trashWg)
 		}); err != nil {
 			return result, nil, nil, nil, err
+		}
+		if outIndexPath != "" {
+			merged := collectMultiLangInPlace(specs)
+			if len(merged) > 0 {
+				_ = output.WriteInPlaceIndex(outIndexPath, &output.InPlaceIndex{BuildStartNS: multiStart.UnixNano(), Entries: merged})
+			}
 		}
 	} else {
 		if len(specs) > 2 {
@@ -158,6 +190,65 @@ func makeLanguageSpec(opts Options, masterCfg *config.Config, entry config.Langu
 		}
 	}
 	return languageSpec{code: code, isDefault: isDefault, urlPrefix: urlPrefix, opts: langOpts}
+}
+
+func collectMultiLangInPlace(specs []languageSpec) map[string]output.InPlaceEntry {
+	merged := make(map[string]output.InPlaceEntry, 4096)
+	for i := range specs {
+		if specs[i].pipe == nil || specs[i].pipe.writer == nil {
+			continue
+		}
+		for k, v := range specs[i].pipe.writer.CollectInPlaceEntries() {
+			merged[k] = v
+		}
+	}
+	return merged
+}
+
+func buildLanguagesInPlace(opts Options, masterCfg *config.Config, specs []languageSpec, inputs *buildInputs, prevIdx *output.InPlaceIndex, outIndexPath string, buildStart time.Time) error {
+	_ = snapshot.MarkInProgress(opts.PersistentSnapDir)
+	total := opts.MaxWorkers
+	if total <= 0 {
+		total = runtime.GOMAXPROCS(0)
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, len(specs))
+	for i := range specs {
+		if !specs[i].isDefault && specs[i].urlPrefix == "" {
+			return fmt.Errorf("language %s: non-default language needs baseURL prefix", specs[i].code)
+		}
+		specs[i].opts.OutputDir = langOutputDir(opts.OutputDir, specs[i].isDefault, specs[i].urlPrefix)
+		specs[i].opts.MaxWorkers = total
+		specs[i].opts.inPlacePrev = prevIdx
+		if !specs[i].isDefault {
+			specs[i].opts.inPlacePrefix = specs[i].urlPrefix
+		}
+		specs[i].opts.inPlaceRecord = true
+		specs[i].opts.inPlaceSkip = true
+		specs[i].opts.inPlaceNoClean = true
+		wg.Go(func() {
+			p, err := runBuildPipeline(specs[i].opts, inputs)
+			if p != nil {
+				specs[i].pipe, specs[i].result = p, p.result
+			}
+			errs[i] = err
+		})
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			return fmt.Errorf("build language %s: %w", specs[i].code, err)
+		}
+	}
+	merged := collectMultiLangInPlace(specs)
+	if err := output.RemoveStaleInPlace(opts.OutputDir, prevIdx.Entries, merged); err != nil {
+		return fmt.Errorf("remove stale in-place outputs: %w", err)
+	}
+	if err := output.WriteInPlaceIndex(outIndexPath, &output.InPlaceIndex{BuildStartNS: buildStart.UnixNano(), Entries: merged}); err != nil {
+		return err
+	}
+	_ = snapshot.ClearInProgress(opts.PersistentSnapDir)
+	return nil
 }
 
 func buildLanguagesParallel(opts Options, masterCfg *config.Config, specs []languageSpec, inputs *buildInputs, trashWg *sync.WaitGroup) error {
