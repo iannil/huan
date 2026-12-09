@@ -2,6 +2,19 @@
 
 All notable changes to `huan` are documented in this file.
 
+## v0.15.5 (2026-12-09)
+
+### Highlights
+
+- **Lazy `.so` Plugin Loading for Stage-3 No-Op**:
+  - Added `build.PeekPersistentPlugins` + `Options.EnsurePlugins` + `verifyLazyPluginHashes` in `cmd/huan/build.go` to skip `dlopen` of all `.so` plugins when `stage3-noop` detects zero changes, cutting end-to-end CLI no-op latency by ~3x.
+- **Detached Multi-Language Trash Cleanup (`DetachTrashCleanup`)**:
+  - Detached `/bin/rm -rf` of renamed previous `docs.trash-*` directories in CLI `huan build` (disabled during `--verify` and unit tests) so overwriting 12,000+ file publish dirs returns immediately after atomic swap.
+- **Pooled `partial` Buffers, Real `partialCached`, and AST-Verified Pure/Site-Invariant Partial Caching**:
+  - Replaced per-call `strings.Builder` allocations in `makePartialFunc` with a shared `bytes.Buffer` pool, implemented real `partialCached(name, ctx, variants...)`, and added AST-verified memoization in `internal/template` for pure scalar/dict partials (e.g. `icon.html`) and site-invariant partials.
+- **Zero-Parse `<head>` Fast Path in `seo-injector`**:
+  - Added `headHasAllMetaZeroParse` in `plugins/seo-injector` to scan `<meta>` tags in `<head>` directly without building an HTML DOM when all required tags are already present.
+
 ## v0.15.4 (2026-12-09)
 
 ### Highlights

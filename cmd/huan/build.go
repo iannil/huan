@@ -102,12 +102,13 @@ func cachedFileSHA256(p string) (string, error) {
 
 type (
 	siteBuildEnv struct {
-		cfg                                                             *config.Config
-		sourceDir, outputDir, baseURLOverride, pluginsDir               string
-		includeDrafts, includeFuture, includeExpired, parallelLanguages bool
-		minifyOverride                                                  *bool
-		reg                                                             *plugin.Registry
-		themeMgr                                                        *theme.Manager
+		cfg                                                                          *config.Config
+		sourceDir, outputDir, baseURLOverride, pluginsDir                            string
+		includeDrafts, includeFuture, includeExpired, parallelLanguages, detachTrash bool
+		minifyOverride                                                               *bool
+		reg                                                                          *plugin.Registry
+		themeMgr                                                                     *theme.Manager
+		pluginsLoaded                                                                bool
 	}
 	buildSnapshot struct {
 		cmd              *cobra.Command
@@ -158,12 +159,28 @@ func addBuildCacheFlags(cmd *cobra.Command) {
 		flagSpec{"noSnapshot", "", "disable the build snapshot (incremental builds) without disabling other caches", false},
 		flagSpec{"cacheDir", "", "build cache root (default: $HUAN_HOME/cache)", ""})
 }
+func (e *siteBuildEnv) ensurePlugins(cmd *cobra.Command, timings *build.Timings) {
+	if e.pluginsLoaded {
+		return
+	}
+	e.pluginsLoaded = true
+	_ = timings.Measure("cli", "registry + theme preparation", func() error {
+		reg, regErr := newPluginRegistry(e.cfg, e.sourceDir, e.pluginsDir)
+		if regErr != nil {
+			fmt.Fprintf(cmd.ErrOrStderr(), "huan: warning: plugin registry: %v\n", regErr)
+		}
+		e.reg, e.themeMgr = reg, initThemeManager(e.cfg, reg, os.Stderr)
+		return nil
+	})
+}
+
 func (e *siteBuildEnv) buildOpts(outputDir string, timings *build.Timings, mc *build.MarkdownCache, logf func(string, ...any), pSnapDir string, pHeader *snapshot.Header) build.Options {
 	return build.Options{
 		Timings: timings, MarkdownCache: mc, Logf: logf, SourceDir: e.sourceDir, OutputDir: outputDir,
 		IncludeDrafts: e.includeDrafts, IncludeFuture: e.includeFuture, IncludeExpired: e.includeExpired,
 		BaseURLOverride: e.baseURLOverride, MinifyOverride: e.minifyOverride, PluginRegistry: e.reg, ThemeManager: e.themeMgr,
-		ParallelLanguages: e.cfg.IsMultiLanguage() && e.parallelLanguages, PersistentSnapDir: pSnapDir, PersistentHeader: pHeader,
+		ParallelLanguages: e.cfg.IsMultiLanguage() && e.parallelLanguages, DetachTrashCleanup: e.detachTrash,
+		PersistentSnapDir: pSnapDir, PersistentHeader: pHeader,
 	}
 }
 func runBuild(cmd *cobra.Command, _ []string) (buildErr error) {
@@ -186,34 +203,43 @@ func runBuild(cmd *cobra.Command, _ []string) (buildErr error) {
 		}
 		return
 	})
-	step(&buildErr, "", func() (e error) { env, e = prepareSiteBuild(cmd, timings, sourceDir); return })
+	step(&buildErr, "", func() (e error) { env, e = prepareSiteBuildLazy(cmd, timings, sourceDir); return })
 	if buildErr != nil {
 		return buildErr
 	}
+	env.detachTrash = !verifyOn
 	doVerify := func(snapDir string) error {
 		if !verifyOn {
 			return nil
 		}
+		env.ensurePlugins(cmd, timings)
 		return timings.Measure("cli", "verify", func() error {
 			return verifyAgainstFull(env.outputDir, cleanBuildFunc(env), presenceOnly, snapDir, cmd.OutOrStdout())
 		})
 	}
 	return func() (err error) {
 		params := buildSnapshotParams(env.includeDrafts, env.includeFuture, env.includeExpired, env.baseURLOverride, env.minifyOverride)
-		if env.reg != nil && env.cfg.ShouldCleanPublishDir() && !snapshotFlagsDisable(cmd) && !flagBool(cmd, "full") {
-			if h, herr := snapshotHeader(env.cfg, env.reg, fallback(env.pluginsDir, plugin.DirFromSource(env.sourceDir)), params); herr == nil {
-				sd := snapshot.Dir(absOrClean(env.sourceDir), absOrClean(env.outputDir))
-				opts := env.buildOpts(env.outputDir, nil, nil, nil, "", nil)
-				opts.CfgOverride = env.cfg
-				if handled, res, incErr := build.TryPersistentIncremental(opts, sd, h); handled {
-					if incErr != nil {
-						return incErr
+		if env.cfg.ShouldCleanPublishDir() && !snapshotFlagsDisable(cmd) && !flagBool(cmd, "full") {
+			sd := snapshot.Dir(absOrClean(env.sourceDir), absOrClean(env.outputDir))
+			if wantPlugins, ok := build.PeekPersistentPlugins(sd); ok && verifyLazyPluginHashes(wantPlugins, fallback(env.pluginsDir, plugin.DirFromSource(env.sourceDir))) {
+				if h, herr := snapshotHeaderWithPlugins(env.cfg, wantPlugins, params); herr == nil {
+					opts := env.buildOpts(env.outputDir, nil, nil, nil, "", nil)
+					opts.CfgOverride = env.cfg
+					opts.EnsurePlugins = func() (*plugin.Registry, *theme.Manager) {
+						env.ensurePlugins(cmd, timings)
+						return env.reg, env.themeMgr
 					}
-					fmt.Fprintf(cmd.OutOrStdout(), "Snapshot: mode=incremental reason=- written=%d skipped=0 removed=0 (%s, %s)\n", len(res.WrittenFiles), res.Mode, res.Duration.Round(time.Microsecond))
-					return doVerify(sd)
+					if handled, res, incErr := build.TryPersistentIncremental(opts, sd, h); handled {
+						if incErr != nil {
+							return incErr
+						}
+						fmt.Fprintf(cmd.OutOrStdout(), "Snapshot: mode=incremental reason=- written=%d skipped=0 removed=0 (%s, %s)\n", len(res.WrittenFiles), res.Mode, res.Duration.Round(time.Microsecond))
+						return doVerify(sd)
+					}
 				}
 			}
 		}
+		env.ensurePlugins(cmd, timings)
 		var snap *buildSnapshot
 		if env.reg != nil {
 			snap = startBuildSnapshot(cmd, timings, buildSnapshotInput{cfg: env.cfg, reg: env.reg, themeMgr: env.themeMgr, pluginsDir: env.pluginsDir, sourceDir: env.sourceDir, outputDir: env.outputDir, params: params})
@@ -231,7 +257,25 @@ func runBuild(cmd *cobra.Command, _ []string) (buildErr error) {
 		return doVerify(pSnapDir)
 	}()
 }
-func prepareSiteBuild(cmd *cobra.Command, timings *build.Timings, source string) (*siteBuildEnv, error) {
+func verifyLazyPluginHashes(want []snapshot.PluginID, pluginsDir string) bool {
+	if len(want) == 0 {
+		return true
+	}
+	loader := plugin.NewLoader(pluginsDir)
+	for _, pid := range want {
+		soPath := loader.Resolve(plugin.SoFileName(pid.Name))
+		if soPath == "" {
+			return false
+		}
+		sum, err := cachedFileSHA256(soPath)
+		if err != nil || sum != pid.Hash {
+			return false
+		}
+	}
+	return true
+}
+
+func prepareSiteBuildLazy(cmd *cobra.Command, timings *build.Timings, source string) (*siteBuildEnv, error) {
 	var cfg *config.Config
 	if err := timings.Measure("cli", "config preparation", func() (err error) { cfg, err = config.Load(source); return }); err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
@@ -245,14 +289,15 @@ func prepareSiteBuild(cmd *cobra.Command, timings *build.Timings, source string)
 		m := flagBool(cmd, "minify")
 		env.minifyOverride = &m
 	}
-	_ = timings.Measure("cli", "registry + theme preparation", func() error {
-		reg, regErr := newPluginRegistry(cfg, source, env.pluginsDir)
-		if regErr != nil {
-			fmt.Fprintf(cmd.ErrOrStderr(), "huan: warning: plugin registry: %v\n", regErr)
-		}
-		env.reg, env.themeMgr = reg, initThemeManager(cfg, reg, os.Stderr)
-		return nil
-	})
+	return env, nil
+}
+
+func prepareSiteBuild(cmd *cobra.Command, timings *build.Timings, source string) (*siteBuildEnv, error) {
+	env, err := prepareSiteBuildLazy(cmd, timings, source)
+	if err != nil {
+		return nil, err
+	}
+	env.ensurePlugins(cmd, timings)
 	return env, nil
 }
 func runSiteBuild(env *siteBuildEnv, outputDir string, timings *build.Timings, mc *build.MarkdownCache, logf func(string, ...any), summary io.Writer, pSnapDir string, pHeader *snapshot.Header) error {

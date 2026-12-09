@@ -57,6 +57,121 @@ func hasAllRequiredMeta(existing map[string]bool, opts *InjectOptions) bool {
 	return true
 }
 
+// headHasAllMetaZeroParse scans <meta ...> tags in head without building an HTML DOM.
+// Returns true only when it can prove every required meta tag is present; any
+// comment or missing tag returns false so the caller falls back to html.Parse.
+func headHasAllMetaZeroParse(head string, opts *InjectOptions) bool {
+	if strings.Contains(head, "<!--") {
+		return false
+	}
+	var hasDesc, hasOGTitle, hasOGDesc, hasOGURL, hasOGType, hasOGImg, hasTWCard, hasTWTitle, hasTWDesc bool
+	mark := func(val string) {
+		switch val {
+		case "description":
+			hasDesc = true
+		case "og:title":
+			hasOGTitle = true
+		case "og:description":
+			hasOGDesc = true
+		case "og:url":
+			hasOGURL = true
+		case "og:type":
+			hasOGType = true
+		case "og:image":
+			hasOGImg = true
+		case "twitter:card":
+			hasTWCard = true
+		case "twitter:title":
+			hasTWTitle = true
+		case "twitter:description":
+			hasTWDesc = true
+		}
+	}
+	for i := 0; i < len(head); {
+		idx := strings.Index(head[i:], "<meta")
+		if idx < 0 {
+			break
+		}
+		start := i + idx + 5
+		if start >= len(head) {
+			break
+		}
+		c := head[start]
+		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+			i = start
+			continue
+		}
+		end := strings.IndexByte(head[start:], '>')
+		if end < 0 {
+			return false
+		}
+		tag := head[start : start+end]
+		i = start + end + 1
+		for p := 0; p < len(tag); {
+			for p < len(tag) && (tag[p] == ' ' || tag[p] == '\t' || tag[p] == '\n' || tag[p] == '\r' || tag[p] == '/') {
+				p++
+			}
+			ks := p
+			for p < len(tag) && tag[p] != '=' && tag[p] != ' ' && tag[p] != '\t' && tag[p] != '\n' && tag[p] != '\r' {
+				p++
+			}
+			key := tag[ks:p]
+			for p < len(tag) && (tag[p] == ' ' || tag[p] == '\t') {
+				p++
+			}
+			if p >= len(tag) || tag[p] != '=' {
+				continue
+			}
+			p++
+			for p < len(tag) && (tag[p] == ' ' || tag[p] == '\t') {
+				p++
+			}
+			if p >= len(tag) {
+				break
+			}
+			var val string
+			if tag[p] == '"' || tag[p] == '\'' {
+				q := tag[p]
+				p++
+				vs := p
+				for p < len(tag) && tag[p] != q {
+					p++
+				}
+				val = tag[vs:p]
+				if p < len(tag) {
+					p++
+				}
+			} else {
+				vs := p
+				for p < len(tag) && tag[p] != ' ' && tag[p] != '\t' && tag[p] != '\n' && tag[p] != '\r' {
+					p++
+				}
+				val = tag[vs:p]
+			}
+			if strings.EqualFold(key, "name") || strings.EqualFold(key, "property") {
+				mark(val)
+			}
+		}
+	}
+	if !hasDesc {
+		return false
+	}
+	if opts.InjectOG {
+		if !hasOGTitle || !hasOGDesc || !hasOGURL || !hasOGType {
+			return false
+		}
+		if opts.DefaultOGImage != "" && !hasOGImg {
+			return false
+		}
+	}
+	if opts.InjectTwitter {
+		if !hasTWCard || !hasTWTitle || !hasTWDesc {
+			return false
+		}
+	}
+	return true
+}
+
 // analyzeHTMLFast parses only up to </head> first; if all required meta tags are
 // already present in <head>, it avoids parsing the full HTML body.
 func analyzeHTMLFast(src string, opts *InjectOptions) (*htmlAnalysis, bool) {
@@ -66,6 +181,9 @@ func analyzeHTMLFast(src string, opts *InjectOptions) (*htmlAnalysis, bool) {
 	}
 	if headClose < 0 {
 		return nil, true // injectHTML requires </head>; nothing to inject
+	}
+	if headHasAllMetaZeroParse(src[:headClose], opts) {
+		return nil, true
 	}
 	headAnalysis := analyzeHTML(src[:headClose+7])
 	if hasAllRequiredMeta(headAnalysis.existing, opts) {

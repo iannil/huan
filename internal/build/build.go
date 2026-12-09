@@ -31,7 +31,7 @@ type (
 		ParseCache                                                                          *content.ParseCache
 		SourceDir, OutputDir, LiveReloadURL, BaseURLOverride, StaticRoot, PersistentSnapDir string
 		IncludeDrafts, IncludeFuture, IncludeExpired, InjectLiveReload                      bool
-		CheckStaticParity, ParallelLanguages                                                bool
+		CheckStaticParity, ParallelLanguages, DetachTrashCleanup                            bool
 		MinifyOverride                                                                      *bool
 		Logf                                                                                func(format string, args ...any)
 		CfgOverride                                                                         *config.Config
@@ -41,6 +41,7 @@ type (
 		AfterBuildSite                                                                      func(*content.Site) error
 		PluginRegistry                                                                      *plugin.Registry
 		ThemeManager                                                                        *theme.Manager
+		EnsurePlugins                                                                       func() (*plugin.Registry, *theme.Manager)
 		StaticExclude                                                                       []string
 		MaxWorkers                                                                          int
 		Engine                                                                              *IncrementalEngine

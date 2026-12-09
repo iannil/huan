@@ -472,6 +472,19 @@ type (
 	}
 )
 
+// PeekPersistentPlugins returns the plugin identities recorded in the previous
+// Stage-3 state header without loading any .so plugins.
+func PeekPersistentPlugins(snapDir string) ([]snapshot.PluginID, bool) {
+	if snapDir == "" || snapshot.InProgress(snapDir) {
+		return nil, false
+	}
+	st, err := readPersistentState(filepath.Join(snapDir, persistentFileName))
+	if err != nil {
+		return nil, false
+	}
+	return st.Header.Plugins, true
+}
+
 func TryPersistentIncremental(opts Options, snapDir string, hdr snapshot.Header) (bool, IncrementalRebuildResult, error) {
 	start := time.Now()
 	fallback := func(reason string) (bool, IncrementalRebuildResult, error) {
@@ -575,6 +588,16 @@ func TryPersistentIncremental(opts Options, snapDir string, hdr snapshot.Header)
 	}
 	if totalChanges == 0 {
 		return true, IncrementalRebuildResult{Mode: "stage3-noop", Duration: time.Since(start)}, nil
+	}
+	if opts.EnsurePlugins != nil && opts.PluginRegistry == nil {
+		reg, tm := opts.EnsurePlugins()
+		opts.PluginRegistry, opts.ThemeManager = reg, tm
+		for _, t := range targets {
+			t.opts.PluginRegistry, t.opts.ThemeManager = reg, tm
+		}
+		if r := persistentEligible(opts, cfg); r != "" {
+			return fallback(r + "ineligible")
+		}
 	}
 
 	// Phase 2: apply staged writes and persist updated state.

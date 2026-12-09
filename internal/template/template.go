@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"text/template/parse"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -126,9 +127,13 @@ type (
 		Pages PageSlice
 	}
 	Renderer struct {
-		tmpl    *template.Template
-		funcMap template.FuncMap
-		workers sync.Pool
+		tmpl                  *template.Template
+		funcMap               template.FuncMap
+		workers               sync.Pool
+		partialBufs           sync.Pool
+		partialCache          sync.Map
+		purePartials          map[string]bool
+		siteInvariantPartials map[string]bool
 	}
 	renderWorker struct {
 		tmpl *template.Template
@@ -245,7 +250,139 @@ func currentI18nBundle() I18nBundle {
 }
 func FuncMap(baseURL string) template.FuncMap { return FuncMapWithI18n(baseURL, nil) }
 func NewRenderer(t *template.Template, fm template.FuncMap) *Renderer {
-	return &Renderer{tmpl: t, funcMap: fm}
+	r := &Renderer{tmpl: t, funcMap: fm}
+	r.purePartials, r.siteInvariantPartials = analyzePartials(t)
+	return r
+}
+
+func analyzePartials(root *template.Template) (pure, siteInvariant map[string]bool) {
+	if root == nil {
+		return nil, nil
+	}
+	pure = make(map[string]bool)
+	siteInvariant = make(map[string]bool)
+	for _, t := range root.Templates() {
+		name, ok := strings.CutPrefix(t.Name(), "partials/")
+		if !ok || t.Tree == nil || t.Tree.Root == nil {
+			continue
+		}
+		isPure, isSiteOnly := true, true
+		var walk func(n parse.Node, dotDepth int)
+		walk = func(n parse.Node, dotDepth int) {
+			if n == nil || (!isPure && !isSiteOnly) {
+				return
+			}
+			switch nd := n.(type) {
+			case *parse.ListNode:
+				if nd != nil {
+					for _, c := range nd.Nodes {
+						walk(c, dotDepth)
+					}
+				}
+			case *parse.ActionNode:
+				walk(nd.Pipe, dotDepth)
+			case *parse.PipeNode:
+				if nd != nil {
+					for _, cmd := range nd.Cmds {
+						walk(cmd, dotDepth)
+					}
+				}
+			case *parse.CommandNode:
+				for _, arg := range nd.Args {
+					walk(arg, dotDepth)
+				}
+			case *parse.IdentifierNode:
+				switch nd.Ident {
+				case "now", "partial", "partialCached", "getenv":
+					isPure, isSiteOnly = false, false
+				}
+			case *parse.DotNode:
+				if dotDepth == 0 {
+					isSiteOnly = false
+				}
+			case *parse.FieldNode:
+				if dotDepth == 0 && (len(nd.Ident) == 0 || nd.Ident[0] != "Site") {
+					isSiteOnly = false
+				}
+			case *parse.ChainNode:
+				walk(nd.Node, dotDepth)
+			case *parse.IfNode:
+				walk(nd.Pipe, dotDepth)
+				walk(nd.List, dotDepth)
+				walk(nd.ElseList, dotDepth)
+			case *parse.WithNode:
+				walk(nd.Pipe, dotDepth)
+				walk(nd.List, dotDepth+1)
+				walk(nd.ElseList, dotDepth)
+			case *parse.RangeNode:
+				walk(nd.Pipe, dotDepth)
+				walk(nd.List, dotDepth+1)
+				walk(nd.ElseList, dotDepth)
+			case *parse.TemplateNode:
+				isPure, isSiteOnly = false, false
+			}
+		}
+		walk(t.Tree.Root, 0)
+		if isPure {
+			pure[name] = true
+		}
+		if isSiteOnly {
+			siteInvariant[name] = true
+		}
+	}
+	return pure, siteInvariant
+}
+
+func scalarPartialKey(name string, ctx interface{}) (string, bool) {
+	switch v := ctx.(type) {
+	case nil:
+		return "p\x00" + name + "\x00nil", true
+	case string:
+		return "p\x00" + name + "\x00s:" + v, true
+	case int:
+		return "p\x00" + name + "\x00i:" + strconv.Itoa(v), true
+	case bool:
+		return "p\x00" + name + "\x00b:" + strconv.FormatBool(v), true
+	case map[string]interface{}:
+		if len(v) > 4 {
+			return "", false
+		}
+		if len(v) == 1 {
+			for k, val := range v {
+				if s, ok := val.(string); ok {
+					return "p\x00" + name + "\x00m:" + k + "=" + s, true
+				}
+			}
+		}
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var b strings.Builder
+		b.WriteString("p\x00")
+		b.WriteString(name)
+		for _, k := range keys {
+			b.WriteByte('\x00')
+			b.WriteString(k)
+			b.WriteByte('=')
+			switch sv := v[k].(type) {
+			case string:
+				b.WriteString("s:")
+				b.WriteString(sv)
+			case int:
+				b.WriteString("i:")
+				b.WriteString(strconv.Itoa(sv))
+			case bool:
+				b.WriteString("b:")
+				b.WriteString(strconv.FormatBool(sv))
+			default:
+				return "", false
+			}
+		}
+		return b.String(), true
+	}
+	return "", false
 }
 func NewLoader(src, theme string, fm template.FuncMap) *Loader {
 	return NewLoaderWithTheme(src, filepath.Join(src, "layouts"), fm, nil, theme)
@@ -637,8 +774,72 @@ func (r *Renderer) newWorker() (*renderWorker, error) {
 	if err != nil {
 		return nil, fmt.Errorf("clone template: %w", err)
 	}
-	worker, partialFn := &renderWorker{tmpl: cloned}, makePartialFunc(cloned.Lookup)
-	perBuild := template.FuncMap{"partial": partialFn, "partialCached": partialFn, "site": func() *SiteContext { return worker.site }}
+	worker := &renderWorker{tmpl: cloned}
+	execPartial := func(name string, ctx interface{}) (template.HTML, error) {
+		t := cloned.Lookup("partials/" + name)
+		if t == nil {
+			return "", fmt.Errorf("partial not found: %s", name)
+		}
+		buf, _ := r.partialBufs.Get().(*bytes.Buffer)
+		if buf == nil {
+			buf = bytes.NewBuffer(make([]byte, 0, 1024))
+		} else {
+			buf.Reset()
+		}
+		err := t.Execute(buf, ctx)
+		out := template.HTML(buf.String())
+		if buf.Cap() <= 64<<10 {
+			r.partialBufs.Put(buf)
+		}
+		return out, err
+	}
+	partialFn := func(name string, ctx interface{}) (template.HTML, error) {
+		if r.siteInvariantPartials[name] {
+			if _, isCtx := ctx.(*Context); isCtx {
+				key := "s\x00" + name
+				if v, ok := r.partialCache.Load(key); ok {
+					return v.(template.HTML), nil
+				}
+				out, err := execPartial(name, ctx)
+				if err == nil {
+					r.partialCache.Store(key, out)
+				}
+				return out, err
+			}
+		}
+		if r.purePartials[name] {
+			if key, ok := scalarPartialKey(name, ctx); ok {
+				if v, hit := r.partialCache.Load(key); hit {
+					return v.(template.HTML), nil
+				}
+				out, err := execPartial(name, ctx)
+				if err == nil {
+					r.partialCache.Store(key, out)
+				}
+				return out, err
+			}
+		}
+		return execPartial(name, ctx)
+	}
+	partialCachedFn := func(name string, ctx interface{}, variants ...interface{}) (template.HTML, error) {
+		var kb strings.Builder
+		kb.WriteString("c\x00")
+		kb.WriteString(name)
+		for _, v := range variants {
+			kb.WriteByte('\x00')
+			kb.WriteString(fmt.Sprint(v))
+		}
+		key := kb.String()
+		if v, ok := r.partialCache.Load(key); ok {
+			return v.(template.HTML), nil
+		}
+		out, err := execPartial(name, ctx)
+		if err == nil {
+			r.partialCache.Store(key, out)
+		}
+		return out, err
+	}
+	perBuild := template.FuncMap{"partial": partialFn, "partialCached": partialCachedFn, "site": func() *SiteContext { return worker.site }}
 	for _, k := range []string{"i18n", "T", "absURL", "relURL", "absLangURL", "relLangURL"} {
 		if fn, ok := r.funcMap[k]; ok {
 			perBuild[k] = fn
@@ -721,7 +922,8 @@ func (l *Loader) LoadAll() (*template.Template, error) {
 		tmpl.Funcs(activeTheme.FuncMap())
 	}
 	partialFn := makePartialFunc(func(name string) *template.Template { return tmplRef.Lookup(name) })
-	tmpl.Funcs(template.FuncMap{"partial": partialFn, "partialCached": partialFn, "site": func() *SiteContext { return nil }})
+	partialCachedStub := func(name string, ctx interface{}, _ ...interface{}) (template.HTML, error) { return partialFn(name, ctx) }
+	tmpl.Funcs(template.FuncMap{"partial": partialFn, "partialCached": partialCachedStub, "site": func() *SiteContext { return nil }})
 	for name, content := range templates {
 		if _, err := tmpl.New(name).Parse(replaceDottedFuncs(content)); err != nil {
 			return nil, fmt.Errorf("parse template %s: %w", name, err)

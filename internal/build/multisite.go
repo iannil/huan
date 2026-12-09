@@ -190,17 +190,17 @@ func buildLanguagesParallel(opts Options, masterCfg *config.Config, specs []lang
 			return fmt.Errorf("build language %s: %w", specs[i].code, err)
 		}
 	}
-	return mergeStagedLanguageOutputsAsync(opts.OutputDir, opts.SourceDir, masterCfg.ShouldCleanPublishDir(), specs, trashWg)
+	return mergeStagedLanguageOutputsAsync(opts.OutputDir, opts.SourceDir, masterCfg.ShouldCleanPublishDir(), opts.DetachTrashCleanup, specs, trashWg)
 }
 
 func mergeStagedLanguageOutputs(finalDir, sourceDir string, cleanPublishDir bool, staged []languageSpec) error {
 	var wg sync.WaitGroup
-	err := mergeStagedLanguageOutputsAsync(finalDir, sourceDir, cleanPublishDir, staged, &wg)
+	err := mergeStagedLanguageOutputsAsync(finalDir, sourceDir, cleanPublishDir, false, staged, &wg)
 	wg.Wait()
 	return err
 }
 
-func mergeStagedLanguageOutputsAsync(finalDir, sourceDir string, cleanPublishDir bool, staged []languageSpec, trashWg *sync.WaitGroup) error {
+func mergeStagedLanguageOutputsAsync(finalDir, sourceDir string, cleanPublishDir, detachTrash bool, staged []languageSpec, trashWg *sync.WaitGroup) error {
 	var trash string
 	if cleanPublishDir && !sameDir(finalDir, sourceDir) {
 		if _, err := os.Stat(finalDir); err == nil {
@@ -240,6 +240,9 @@ func mergeStagedLanguageOutputsAsync(finalDir, sourceDir string, cleanPublishDir
 		}
 	}
 	if trash != "" {
+		if detachTrash && detachRemoveDir(trash) {
+			return nil
+		}
 		workers := min(max(runtime.GOMAXPROCS(0), 1), 12)
 		if trashWg != nil {
 			trashWg.Go(func() { removeDirParallel(trash, workers) })
