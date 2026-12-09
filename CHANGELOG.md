@@ -2,6 +2,14 @@
 
 All notable changes to `huan` are documented in this file.
 
+## v0.15.11 (2026-12-09)
+
+### Highlights
+
+- **Closing Property-Test Guardrails (`84` Total `TestProp_*` Suites)**:
+  - Added deterministic property tests locking the `v0.15.7–v0.15.10` fast paths: `TestProp_R5_TryParsePageFastMatchesYAMLv3`, `TestProp_R5_InPlaceIndex_SkipStaleAndSecondWriteInvariant`, `TestProp_R5_MinifyHTMLFast_PreservesRawTagsAndSpecialComments`, and `TestProp_R5_TransformHTMLMatchesOnOutputWritten`.
+  - Verified 0-byte equivalence on `zhurongshuo` (2,889 bilingual pages + all 7 `.so` plugins) via `huan build --full --verify` (`442 ms`) and `huan build --verify` (`10.97 ms`).
+
 ## v0.15.10 (2026-12-09)
 
 ### Highlights
