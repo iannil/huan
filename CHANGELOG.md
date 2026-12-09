@@ -2,6 +2,16 @@
 
 All notable changes to `huan` are documented in this file.
 
+## v0.15.6 (2026-12-09)
+
+### Highlights
+
+- **Sub-Second Pure Cold Full Build WITH All 7 `.so` Plugins (`zhurongshuo` 1.20–1.23s → `935–989 ms` core / `956 ms` CLI total)**:
+  - **Cached Sub-Minifiers & Pooled `Minifier` Buffers (`internal/output/output.go`)**: Wrapped `image/svg+xml`, `text/css`, and `application/javascript` sub-minifiers with `cachedSubMinifier` (`sync.Map` for snippets ≤8 KiB) to stop re-minifying identical inline `<svg>`/`<style>`/`<script>` blocks 30,000+ times per build, and pooled `Minifier.Minify` `bytes.Buffer`s.
+  - **`Writer.SetFreshDir` Fast Path & Darwin Write Concurrency (`internal/output/output.go`, `copyclone_darwin.go`, `internal/build/pipeline.go`)**: Skipped redundant `os.Lstat`/`EvalSymlinks` ancestor walks on newly cleaned/empty publish directories (preserving lexical confinement + `O_NOFOLLOW`), and tuned `defaultWriteConcurrency` to 12 on macOS.
+  - **8 KiB `<head>` Peek & Head-Only Injection in `seo-injector` (`plugins/seo-injector/`)**: Peeked only the first 8 KiB to prove all required SEO meta tags exist before falling back to `os.ReadFile`, and skipped full-body `html.Parse` when description tags are already present (`206 ms → 78–84 ms`, **2.5x faster**).
+  - **Reduced CLI GC / `madvise` Churn (`cmd/huan/build.go`)**: Raised default CLI `GOGC` from `200` to `400` when unset.
+
 ## v0.15.5 (2026-12-09)
 
 ### Highlights

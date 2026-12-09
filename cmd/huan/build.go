@@ -186,7 +186,7 @@ func (e *siteBuildEnv) buildOpts(outputDir string, timings *build.Timings, mc *b
 func runBuild(cmd *cobra.Command, _ []string) (buildErr error) {
 	defer startCPUProfile()()
 	if os.Getenv("GOGC") == "" {
-		debug.SetGCPercent(200)
+		debug.SetGCPercent(400)
 	}
 	timings, start := commandTimings(cmd), time.Now()
 	defer func() { reportTimings(cmd, timings, "build total", start, buildErr) }()

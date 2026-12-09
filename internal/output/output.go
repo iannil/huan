@@ -54,6 +54,7 @@ type (
 		canonOpts                *CanonifyOptions
 		dirs, verifiedDirs       sync.Map
 		written, failures, bytes atomic.Int64
+		freshDir                 bool
 	}
 	recordedPayload struct {
 		str   string
@@ -65,7 +66,10 @@ type (
 		IsHome    bool
 		OnRewrite func(urlPath string)
 	}
-	Minifier      struct{ m *minify.M }
+	Minifier struct {
+		m    *minify.M
+		bufs sync.Pool
+	}
 	WriteFileFunc func(relPath string, data []byte) error
 	ContentItem   struct {
 		Title       string   `json:"title"`
@@ -87,6 +91,7 @@ func NewWriterWithMinify(publishDir string) *Writer {
 	return &Writer{publishDir: publishDir, ioSem: globalIOSem, minifier: NewMinifier()}
 }
 func (w *Writer) SetCanonify(opts CanonifyOptions) { w.canonOpts = &opts }
+func (w *Writer) SetFreshDir(fresh bool)           { w.freshDir = fresh }
 func CleanPublishDir(publishDir string) error      { return os.RemoveAll(publishDir) }
 func PathToFilePath(rel, publishDir string) string {
 	return filepath.Join(publishDir, strings.TrimPrefix(rel, "/"))
@@ -148,6 +153,9 @@ func (w *Writer) confinedPath(relPath string) (string, error) {
 	absFull, sep := filepath.Clean(absFull), string(filepath.Separator)
 	if rel, err := filepath.Rel(w.absPub, absFull); err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+sep) {
 		return "", fmt.Errorf("output path %q escapes publish directory", relPath)
+	}
+	if w.freshDir {
+		return fullPath, nil
 	}
 	resolvedPub := w.resolvePubDir()
 	absDir := filepath.Dir(absFull)
@@ -410,11 +418,13 @@ func (w *Writer) ensureDir(dir string) error {
 		}
 	}
 	w.dirs.Store(dir, struct{}{})
-	if absDir := dir; filepath.IsAbs(absDir) {
-		w.verifiedDirs.Store(absDir, struct{}{})
-	} else if w.absPub != "" {
-		if a, err := filepath.Abs(dir); err == nil {
-			w.verifiedDirs.Store(a, struct{}{})
+	if !w.freshDir {
+		if absDir := dir; filepath.IsAbs(absDir) {
+			w.verifiedDirs.Store(absDir, struct{}{})
+		} else if w.absPub != "" {
+			if a, err := filepath.Abs(dir); err == nil {
+				w.verifiedDirs.Store(a, struct{}{})
+			}
 		}
 	}
 	return nil
@@ -726,14 +736,45 @@ func compactJSONPreservingOrder(s string) string {
 	return out.String()
 }
 
+type cachedSubMinifier struct {
+	inner minify.Minifier
+	cache sync.Map
+}
+
+func (c *cachedSubMinifier) Minify(m *minify.M, w io.Writer, r io.Reader, params map[string]string) error {
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	if len(params) == 0 && len(raw) <= 8192 {
+		key := string(raw)
+		if v, ok := c.cache.Load(key); ok {
+			_, err = w.Write(v.([]byte))
+			return err
+		}
+		var out bytes.Buffer
+		if err := c.inner.Minify(m, &out, bytes.NewReader(raw), params); err != nil {
+			return err
+		}
+		res := out.Bytes()
+		c.cache.Store(key, res)
+		_, err = w.Write(res)
+		return err
+	}
+	return c.inner.Minify(m, w, bytes.NewReader(raw), params)
+}
+
 func NewMinifier() *Minifier {
 	m := minify.New()
 	m.Add("text/html", &html.Minifier{KeepDocumentTags: true, KeepEndTags: true, KeepSpecialComments: true, KeepDefaultAttrVals: true})
-	m.Add("text/css", &css.Minifier{})
-	m.Add("application/javascript", &js.Minifier{})
-	m.Add("text/javascript", &js.Minifier{})
+	cssMin := &cachedSubMinifier{inner: &css.Minifier{}}
+	jsMin := &cachedSubMinifier{inner: &js.Minifier{}}
+	svgMin := &cachedSubMinifier{inner: &svg.Minifier{}}
+	m.Add("text/css", cssMin)
+	m.Add("application/javascript", jsMin)
+	m.Add("text/javascript", jsMin)
 	m.Add("application/json", &mjson.Minifier{})
-	m.Add("image/svg+xml", &svg.Minifier{})
+	m.Add("image/svg+xml", svgMin)
 	m.Add("application/xml", &xml.Minifier{})
 	m.Add("text/xml", &xml.Minifier{})
 	return &Minifier{m: m}
@@ -742,8 +783,22 @@ func NewMinifier() *Minifier {
 func (mi *Minifier) Minify(relPath, content string) string {
 	if mi != nil {
 		if mt := mediaTypeForExt(relPath); mt != "" {
-			if out, err := mi.m.String(mt, content); err == nil {
+			buf, _ := mi.bufs.Get().(*bytes.Buffer)
+			if buf == nil {
+				buf = bytes.NewBuffer(make([]byte, 0, len(content)))
+			} else {
+				buf.Reset()
+			}
+			err := mi.m.Minify(mt, buf, strings.NewReader(content))
+			if err == nil {
+				out := buf.String()
+				if buf.Cap() <= 256<<10 {
+					mi.bufs.Put(buf)
+				}
 				return out
+			}
+			if buf.Cap() <= 256<<10 {
+				mi.bufs.Put(buf)
 			}
 		}
 	}

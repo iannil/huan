@@ -396,6 +396,9 @@ func (p *pipeline) setupTemplatesAndWriter() error {
 	p.renderer = tmpl.NewRenderer(tmpls, tmpl.FuncMapWithI18n(p.cfg.BaseURL, p.i18nBundle))
 	p.assetRefs = newAssetRefs()
 	p.writer = newConfiguredWriter(p.opts.OutputDir, p.cfg, nil, p.assetRefs.record)
+	if !p.noClean && p.cfg.ShouldCleanPublishDir() && !sameDir(p.opts.OutputDir, p.opts.SourceDir) {
+		p.writer.SetFreshDir(true)
+	}
 	return nil
 }
 

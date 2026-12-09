@@ -173,7 +173,8 @@ func headHasAllMetaZeroParse(head string, opts *InjectOptions) bool {
 }
 
 // analyzeHTMLFast parses only up to </head> first; if all required meta tags are
-// already present in <head>, it avoids parsing the full HTML body.
+// already present in <head>, or if no description tag is missing (so body plainText
+// is not needed), it avoids parsing the full HTML body.
 func analyzeHTMLFast(src string, opts *InjectOptions) (*htmlAnalysis, bool) {
 	headClose := strings.Index(src, "</head>")
 	if headClose < 0 {
@@ -188,6 +189,12 @@ func analyzeHTMLFast(src string, opts *InjectOptions) (*htmlAnalysis, bool) {
 	headAnalysis := analyzeHTML(src[:headClose+7])
 	if hasAllRequiredMeta(headAnalysis.existing, opts) {
 		return headAnalysis, true
+	}
+	needBodyDesc := !headAnalysis.existing["description"] ||
+		(opts.InjectOG && !headAnalysis.existing["og:description"]) ||
+		(opts.InjectTwitter && !headAnalysis.existing["twitter:description"])
+	if !needBodyDesc {
+		return headAnalysis, false
 	}
 	return analyzeHTML(src), false
 }

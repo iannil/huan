@@ -136,6 +136,30 @@ func (p *SEOInjector) ProcessOutput(ctx context.Context, outputDir string, delta
 
 // processFile reads, injects, and writes a single HTML file.
 func (p *SEOInjector) processFile(filePath, outputDir string) error {
+	opts := &InjectOptions{
+		DescriptionMaxLength: p.cfg.DescriptionMaxLength,
+		DefaultOGImage:       p.cfg.DefaultOGImage,
+		InjectOG:             p.cfg.InjectOG,
+		InjectTwitter:        p.cfg.InjectTwitter,
+	}
+	// Fast path: peek only the first 8 KiB to check if </head> already contains
+	// every required SEO meta tag, avoiding reading and copying 30–100 KiB bodies.
+	if f, err := os.Open(filePath); err == nil {
+		var peek [8192]byte
+		n, rerr := f.Read(peek[:])
+		_ = f.Close()
+		if n > 0 && (rerr == nil || rerr.Error() == "EOF") {
+			headChunk := string(peek[:n])
+			headClose := strings.Index(headChunk, "</head>")
+			if headClose < 0 {
+				headClose = strings.Index(headChunk, "</HEAD>")
+			}
+			if headClose >= 0 && headHasAllMetaZeroParse(headChunk[:headClose], opts) {
+				return nil
+			}
+		}
+	}
+
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return fmt.Errorf("read: %w", err)
@@ -149,18 +173,9 @@ func (p *SEOInjector) processFile(filePath, outputDir string) error {
 	// Convert filesystem path to URL path. On Windows, use ToSlash.
 	urlPath := "/" + strings.ReplaceAll(rel, string(filepath.Separator), "/")
 
-	// Own one string for parsing and injection; converting twice copies the
-	// whole document twice. Parse only <head> first to skip full-body parsing
-	// when all required SEO meta tags are already present.
 	src := string(data)
-	opts := &InjectOptions{
-		DescriptionMaxLength: p.cfg.DescriptionMaxLength,
-		DefaultOGImage:       p.cfg.DefaultOGImage,
-		InjectOG:             p.cfg.InjectOG,
-		InjectTwitter:        p.cfg.InjectTwitter,
-		PageURL:              urlPath, // relative to site root; caller should prepend baseURL if needed
-		PageKind:             p.guessKind(rel),
-	}
+	opts.PageURL = urlPath
+	opts.PageKind = p.guessKind(rel)
 	analysis, done := analyzeHTMLFast(src, opts)
 	if done {
 		return nil
